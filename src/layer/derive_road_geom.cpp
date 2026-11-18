@@ -196,7 +196,9 @@ std::string road_geom_config_text() {
         // ROADS-12: elev.base outside coverage declines the stretches that need it; loop ways and over-wide bands decline the stretch.
         " geom-edge=ROADS-12"
         // ROADS-14: at a landed lane-add node the through pair's residual counts the added lanes at full width (gap-checked).
-        " landed-align=ROADS-14";
+        " landed-align=ROADS-14"
+        // ROADS-16: a landing's centre correction on a stretch whose ramps are scaled uses the served lengths (gap-checked).
+        " landed-centre=ROADS-16";
 }
 ContentHash RoadGeomDeriver::config_hash() const { return Sha256::of(road_geom_config_text()); }
 std::vector<InputTileRef> RoadGeomDeriver::inputs_for(const TileKey& target) const {

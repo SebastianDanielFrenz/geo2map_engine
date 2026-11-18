@@ -281,9 +281,18 @@ struct CrossSectionEndTrace {
     // ROADS stage 9 (diagnostics only): the same gap at that station with the landing offset 0 (the ramp's unshifted line;
     // INT32_MIN when no through way is abreast there)
     std::int32_t landing_raw_gap_at_worst_mm = 0;
+    // ROADS stage 16 (diagnostics only, never read back into geometry): the smallest sampled lane-edge gap over the served
+    // landing from gore_step_m on (the node station excluded; INT32_MAX when the landing is shorter than one step)
+    std::int32_t landing_min_gap_beyond_node_mm = 0;
     bool landing_no_outer_shoulder = false;                 // ROADS 3b: a landed end with no outer shoulder band to widen
     bool landing_shoulder_added = false;                    // ROADS 3c-2: ... and one was added there (the single arm has a shoulder)
     std::int32_t landing_centre_mm = 0;                     // ROADS 3b: counted-lane centre at the node before the landing (subtracted)
+    // ROADS stage 16: the centre was probed with the served (scaled) ramp lengths and differs from the unscaled probe's
+    bool landing_centre_scaled = false;
+    std::int32_t landing_centre_unscaled_mm = 0;            // ... the unscaled probe's centre in this resolve (stage 3b's probe)
+    bool landing_centre_dropped = false;                    // ... and the guard kept the unscaled result (the landing gap got worse)
+    std::int32_t landing_centre_gap_old_mm = 0;             // ... the guard's worst landing gap without / with the rule (mm)
+    std::int32_t landing_centre_gap_new_mm = 0;
     std::int32_t landing_width_mm = 0;                      // ROADS 3b: the landed width ramps' length (min of L and the far-end cap)
     bool landing_widths_skipped = false;                    // ROADS 3b: that length is below gore_step_m: no landing widths at this end
     std::int32_t far_trim_estimate_mm = 0;                  // ROADS 3c-3: the trim estimate at the stretch's far junction (0: none)

@@ -27,12 +27,17 @@
 //      the through lanes (the served trace's landing_min_gap_mm, after the clearance loop) is below -merge_lane.accept_min_gap_mm:
 //      kind lane-add or taper, the station of the worst gap from the node, the gap there with the landing offset 0 (the ramp's
 //      unshifted line; NA when no through way is abreast), where = at-node (station 0) or in-zone. Diagnostics only.
+//      ROADS stage 16 appends: old new node_gap_mm beyond_mm. old = the criterion above; new = min(R's lane-edge gap to T on S's
+//      normal at the node (the E record's measure, node_gap.h; NA when the tile serves no S/T/R triple there, then new = old),
+//      the trace's landing_min_gap_beyond_node_mm (gore_step_m on; NA when the landing is shorter)) below -accept_min_gap_mm.
+//      The record prints when either fires; worst/at are 0 and raw NA when only the new one does.
 //   HG node checked gap_known gap_mm dropped        (ROADS stage 9) every node whose ramp-side hint changed the through join
 //   RO node merge X Y deflX deflY geomT turnT refT nameT applied conflict T checked gapKnown gap dropped   (ROADS stage 10) every node whose roles were
 //      found: the two candidate arms and their deflections from S, the through arm by geometry and as each signal names it
 //      (S's turn:lanes / the arms' merge_to tokens, ref continuity, name continuity; 0 = undecided), whether the role-tag rule
 //      chose the roles, whether tokens and ref contradict, and the through arm used. Diagnostics only.
-//   LCSUM count_lane_add count_taper
+//   LCSUM count_lane_add count_taper                 (old criterion)
+//   LCSUM16 count_lane_add count_taper unmeasured    (ROADS stage 16 criterion; unmeasured = old-LC nodes without a node gap)
 //   RFSUM reason count landed_count
 #include "g2m/core/tile_key.h"
 #include "g2m/layer/road_cross_section.h"
@@ -41,6 +46,7 @@
 #include "g2m/layer/road_rules.h"
 #include "g2m/world/terrain_service.h"
 #include "g2m/world/ticket.h"
+#include "node_gap.h"
 
 #include <algorithm>
 #include <chrono>
@@ -52,6 +58,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace g2m;
@@ -181,7 +188,9 @@ int run_refusals(TerrainService& svc, const geo::UtmZone& zone, const double box
     const auto k0 = tile_key_at(zone, 2, box[0], box[1]), k1 = tile_key_at(zone, 2, box[2], box[3]);
     if (!k0 || !k1) return 1;
     std::map<std::string, std::pair<int, int>> sum;
-    std::pair<int, int> lc_sum{0, 0};   // LC records: lane-add, taper
+    std::pair<int, int> lc_sum{0, 0};   // LC records: lane-add, taper (the old criterion: the trace's worst gap incl. the node)
+    std::pair<int, int> lc_sum_new{0, 0};   // ROADS stage 16: S-normal gap at the node, the trace's worst beyond gore_step_m
+    int lc_no_node_gap = 0;             // ... old-criterion LC nodes whose at-node gap could not be measured (old value used)
     for (std::int32_t ty = k0->y; ty <= k1->y; ++ty)
         for (std::int32_t tx = k0->x; tx <= k1->x; ++tx) {
             TileKey key = *k0; key.x = tx; key.y = ty;
@@ -193,6 +202,18 @@ int run_refusals(TerrainService& svc, const geo::UtmZone& zone, const double box
                 continue;
             }
             const RoadGraph& G = geometry->source.graph;
+            // ROADS stage 16: (way, node, at_end) -> served entry, as the E record (spots.cpp) finds S, T and R at a node
+            std::map<std::tuple<std::int64_t, std::int64_t, bool>, std::size_t> at_node;
+            for (std::size_t i = 0; i < geometry->entries.size(); ++i) {
+                const auto& en = geometry->entries[i];
+                if (!en.cross_section || !en.profile) continue;
+                const RoadGraphWay* w = way_of(G, en.way_id);
+                if (!w) continue;
+                for (const bool e : {false, true}) {
+                    const std::uint32_t r = e ? en.stretch.end_ref : en.stretch.start_ref;
+                    if (r < w->node_ids.size()) at_node[{en.way_id, w->node_ids[r], e}] = i;
+                }
+            }
             const auto builder = RoadReferenceBuilder::make(G);
             if (!builder) { std::cerr << "builder failed " << tx << ' ' << ty << '\n'; continue; }
             for (const auto& node : G.nodes) {
@@ -214,6 +235,7 @@ int run_refusals(TerrainService& svc, const geo::UtmZone& zone, const double box
                 // the stretch fitted with the served limits) reports Landed at this node
                 bool landed = false, via_fit = false;
                 bool lc = false; std::int32_t lc_worst = 0, lc_at = 0, lc_raw = 0;
+                bool lc_new = false, node_gap_known = false; std::int32_t node_gap_mm = 0, beyond_mm = 0;
                 int reached = -1, clear_mm = -1;
                 std::string note = "-";
                 double stretch_len = -1;
@@ -244,6 +266,31 @@ int run_refusals(TerrainService& svc, const geo::UtmZone& zone, const double box
                         if (t.landing_clear) { reached = t.landing_clear_reached ? 1 : 0; clear_mm = t.landing_clear_mm; }
                         if (landed && t.landing_clear && t.landing_min_gap_mm < -ml.accept_min_gap_mm) {
                             lc = true; lc_worst = t.landing_min_gap_mm; lc_at = t.landing_min_gap_at_mm; lc_raw = t.landing_raw_gap_at_worst_mm;
+                        }
+                        // ROADS stage 16: the node judged on S's normal (the one cross line all three arms share), the rest of the
+                        // landing by the trace from gore_step_m on; without a served S/T/R triple at the node the old value stands
+                        if (landed && t.landing_clear) {
+                            const auto find = [&](std::int64_t way, bool e) {
+                                auto f = at_node.find({way, node.osm_id, e});
+                                if (f == at_node.end()) f = at_node.find({way, node.osm_id, !e});
+                                return f;
+                            };
+                            const auto ri = at_node.find({d.ramp_id, node.osm_id, at_end});
+                            const auto si = find(d.single_id, !at_end), ti = find(d.through_id, at_end);
+                            std::optional<double> g;
+                            if (ri != at_node.end() && si != at_node.end() && ti != at_node.end())
+                                g = census::node_lane_gap(geometry->entries[si->second], std::get<2>(si->first),
+                                                          geometry->entries[ti->second], std::get<2>(ti->first),
+                                                          geometry->entries[ri->second], at_end);
+                            beyond_mm = t.landing_min_gap_beyond_node_mm;
+                            if (g) {
+                                node_gap_known = true;
+                                node_gap_mm = static_cast<std::int32_t>(std::lround(*g * 1000.0));
+                                lc_new = std::min(node_gap_mm, beyond_mm) < -ml.accept_min_gap_mm;
+                            } else {
+                                lc_new = lc;
+                                if (lc) ++lc_no_node_gap;
+                            }
                         }
                     }
                 }
@@ -291,14 +338,21 @@ int run_refusals(TerrainService& svc, const geo::UtmZone& zone, const double box
                     std::printf("AL %lld %d %d %d %d %d %d %d\n", static_cast<long long>(node.osm_id), d.align_checked ? 1 : 0,
                                 d.align_applied ? 1 : 0, d.align_dropped ? 1 : 0, d.align_old_known ? 1 : 0, d.align_old_gap_mm,
                                 d.align_new_known ? 1 : 0, d.align_new_gap_mm);
-                if (lc) {
-                    (d.taper ? lc_sum.second : lc_sum.first) += 1;
-                    char raw_s[32];
-                    if (lc_raw == std::numeric_limits<std::int32_t>::min()) std::snprintf(raw_s, sizeof raw_s, "NA");
+                // LC: printed when either criterion fires. Fields 1-9 as before (the old criterion's worst gap, station, raw gap,
+                // at-node / in-zone; 0 0 NA when only the new one fires); ROADS stage 16 appends old 0/1, new 0/1, the S-normal gap at
+                // the node (NA: not measured) and the trace's worst gap beyond gore_step_m (NA: landing shorter than one step).
+                if (lc || lc_new) {
+                    if (lc) (d.taper ? lc_sum.second : lc_sum.first) += 1;
+                    if (lc_new) (d.taper ? lc_sum_new.second : lc_sum_new.first) += 1;
+                    char raw_s[32], ng_s[32], by_s[32];
+                    if (!lc || lc_raw == std::numeric_limits<std::int32_t>::min()) std::snprintf(raw_s, sizeof raw_s, "NA");
                     else std::snprintf(raw_s, sizeof raw_s, "%d", lc_raw);
-                    std::printf("LC %lld %lld %lld %lld %s %d %d %s %s\n", static_cast<long long>(node.osm_id), static_cast<long long>(d.single_id),
+                    if (node_gap_known) std::snprintf(ng_s, sizeof ng_s, "%d", node_gap_mm); else std::snprintf(ng_s, sizeof ng_s, "NA");
+                    if (beyond_mm == std::numeric_limits<std::int32_t>::max()) std::snprintf(by_s, sizeof by_s, "NA");
+                    else std::snprintf(by_s, sizeof by_s, "%d", beyond_mm);
+                    std::printf("LC %lld %lld %lld %lld %s %d %d %s %s %d %d %s %s\n", static_cast<long long>(node.osm_id), static_cast<long long>(d.single_id),
                                 static_cast<long long>(d.through_id), static_cast<long long>(d.ramp_id), d.taper ? "taper" : "lane-add",
-                                lc_worst, lc_at, raw_s, lc_at == 0 ? "at-node" : "in-zone");
+                                lc_worst, lc_at, raw_s, lc_at == 0 ? "at-node" : "in-zone", lc ? 1 : 0, lc_new ? 1 : 0, ng_s, by_s);
                 }
                 if (!d.roles) continue;
                 const RoadNodeArm* ra = nullptr;
@@ -317,6 +371,7 @@ int run_refusals(TerrainService& svc, const geo::UtmZone& zone, const double box
             }
         }
     std::printf("LCSUM %d %d\n", lc_sum.first, lc_sum.second);
+    std::printf("LCSUM16 %d %d %d\n", lc_sum_new.first, lc_sum_new.second, lc_no_node_gap);   // new criterion: lane-add, taper; unmeasured
     for (const auto& [r, c] : sum) std::printf("RFSUM %s %d %d\n", r.c_str(), c.first, c.second);
     return 0;
 }
