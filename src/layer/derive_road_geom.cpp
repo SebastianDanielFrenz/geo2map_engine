@@ -194,7 +194,9 @@ std::string road_geom_config_text() {
         // G2M-032: the added lane of a merge/exit node is full width at the node (no taper to zero under the link's landing).
         + " merge-lane-full=G2M-032 landing-widths=ROADS-3c merge-taper=ROADS-6r non-link-arms=ROADS-7b taper-bed=ROADS-8a landing-curv=ROADS-8a3 ramp-side-join=ROADS-8a4 hint-gap=ROADS-9 fork-role=ROADS-10r"
         // ROADS-12: elev.base outside coverage declines the stretches that need it; loop ways and over-wide bands decline the stretch.
-        " geom-edge=ROADS-12";
+        " geom-edge=ROADS-12"
+        // ROADS-14: at a landed lane-add node the through pair's residual counts the added lanes at full width (gap-checked).
+        " landed-align=ROADS-14";
 }
 ContentHash RoadGeomDeriver::config_hash() const { return Sha256::of(road_geom_config_text()); }
 std::vector<InputTileRef> RoadGeomDeriver::inputs_for(const TileKey& target) const {

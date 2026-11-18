@@ -197,6 +197,10 @@ struct MergeLaneRules {
     // turn:lanes (at a merge the arms' merge_to tokens) where they decide, else ref continuity where it decides, else the geometry
     // above; turn tokens and ref naming different arms leave the geometry (0 = off, only in rules built in code or set so).
     std::int32_t role_tag_max_deflection_deg = 0;
+    // ROADS stage 14: at a landed lane-add node the through pair takes the merge's lane mapping (the residual counts the added lanes
+    // at full width), kept only where the ramp's landing gap does not get worse and stays at least -accept_min_gap_mm. Not a rules
+    // file key: always on as loaded (the roads.geom config text carries its token); false only in rules built in code (tests).
+    bool landed_align = true;
     friend bool operator==(const MergeLaneRules&, const MergeLaneRules&) = default;
 };
 
