@@ -1315,6 +1315,7 @@ int cmd_bake(const Args& args) {
         }
     }
     options.pin = args.flag("pin");
+    options.keep_going = args.flag("keep-going");
 
     // Opened read_only (PLAN.md G2.0's TileStoreConfig::read_only): a bake
     // source is a finished, --pin'd release scope (never a store still
