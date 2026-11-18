@@ -1638,6 +1638,17 @@ void apply_clearance_landing(const RoadReferenceBuilder& builder, const RoadGrap
         t.landing_final_mm = static_cast<std::int32_t>(len);
         t.landing_min_gap_mm = static_cast<std::int32_t>(std::round(worst * 1000.0));
         t.landing_min_gap_at_mm = static_cast<std::int32_t>(at);
+        {   // ROADS stage 16, diagnostics only: the same gap from gore_step_m on (the census judges the node on S's normal)
+            set_landing(landing_mm, len);
+            double beyond = std::numeric_limits<double>::infinity();
+            for (std::int64_t d = step; d <= len; d += step) {
+                const auto g = gap(static_cast<double>(d) / 1000.0);
+                if (!g) break;
+                beyond = std::min(beyond, *g);
+            }
+            t.landing_min_gap_beyond_node_mm = std::isfinite(beyond) ? static_cast<std::int32_t>(std::round(beyond * 1000.0))
+                                                                     : std::numeric_limits<std::int32_t>::max();
+        }
         set_landing(0, len);   // diagnostics only: r is the gore pair's copy, never read back into xs
         const auto raw = gap(static_cast<double>(at) / 1000.0);
         t.landing_raw_gap_at_worst_mm = raw ? static_cast<std::int32_t>(std::round(*raw * 1000.0)) : std::numeric_limits<std::int32_t>::min();
