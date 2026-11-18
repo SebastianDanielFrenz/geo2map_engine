@@ -464,8 +464,10 @@ g2m_tiler index-hash --store STORE_DIR --scope SCOPE
 
 ```powershell
 g2m_tiler bake --store STORE_DIR --scope SCOPE --derived DERIVED_DIR `
-    --layers g2m.elev.base,g2m.terrain.height [--levels 0-6] [--jobs N] [--pin]
+    --layers g2m.elev.base,g2m.terrain.height [--levels 0-6] [--jobs N] [--pin] [--keep-going]
 ```
+
+Without `--keep-going` the bake stops with the first failing tile (exit 1; the failing level is still attempted in full first, and the tiles that worked stay in the derived store). With `--keep-going` it bakes every other tile, lists each failure (layer, level, key, x/y, message) in the JSON report's `"failures"` and on stderr, counts them per level (`"failed"`) and layer (`"failed_total"`), and exits 3 if any failed. The release id does not depend on the flag.
 
 `--store` must be a finished, `--pin`ned scope. The result does not depend on `--jobs`. Without `bake`, a consumer derives tiles on demand through `g2m::Server` into its own derived store (`racing_game` does this for the home region, store `S:\claude_code\geo2map_cache\home-r1\baked`). Levels a layer does not have are skipped (`roads.*` exist only at level 2). Naming `g2m.roads.graph` in `--layers` adds the road graph deriver to the release; naming `g2m.roads.geom` adds both; naming `g2m.terrain.carved` adds the carved deriver and both road derivers; naming `g2m.terrain.class` adds the class deriver and everything carved needs; naming `g2m.rail.geom` adds only the rail deriver (it needs `elev.base` and `src.osm`, not the road layers) (`src/import/bake.cpp`: `include_roads` / `include_geometry` / `include_carved` / `include_classes` / `include_rail`). Adding them changes the release id; terrain-only bakes keep the old one.
 

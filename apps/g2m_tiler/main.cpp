@@ -46,7 +46,9 @@
 //          needed this. --interior-only restricts to the region's interior
 //          tiles and fails (exit 1) if any of them carry NoData)
 //   bake --store DIR --scope SCOPE --derived DIR --layers L[,L...]
-//        [--levels LO-HI] [--jobs N] [--pin]
+//        [--levels LO-HI] [--jobs N] [--pin] [--keep-going]
+//        (--keep-going: a failing tile is listed in the report's
+//        "failures" and on stderr, the bake goes on, exit 3 if any failed)
 //        (PLAN.md G2.2: prebakes one or more built-in terrain layers -
 //        currently g2m.terrain.height - of `scope`'s local release, level-
 //        major, into a separate derived store at --derived. `--store` is
@@ -56,7 +58,8 @@
 //        resolver an on-demand server would use (PLAN.md decision 10), so
 //        the result is deterministic across --jobs.)
 //
-// Exit codes: 0 success, 1 usage/runtime error, 2 "not implemented yet".
+// Exit codes: 0 success, 1 usage/runtime error, 2 "not implemented yet",
+// 3 bake --keep-going finished with failed tiles.
 #include "cli_args.h"
 #include "rss.h"
 
@@ -248,7 +251,7 @@ int usage() {
                  "  diff-scopes --a DIR:SCOPE --b DIR:SCOPE\n"
                  "  check-dem-nodata --store DIR --scope SCOPE --resolved PATH [--interior-only]\n"
                  "  bake --store DIR --scope SCOPE --derived DIR --layers L[,L...]\n"
-                 "       [--levels LO-HI] [--jobs N] [--pin]\n";
+                 "       [--levels LO-HI] [--jobs N] [--pin] [--keep-going]\n";
     return 1;
 }
 
@@ -1351,23 +1354,37 @@ int cmd_bake(const Args& args) {
         const auto& l = report->layers[li];
         if (li > 0) json << ",";
         json << "{\"layer\":\"" << json_escape(l.layer) << "\",\"tiles_total\":" << l.tiles_total
+             << ",\"failed_total\":" << l.failed_total
              << ",\"container_bytes_total\":" << l.container_bytes_total << ",\"levels\":[";
         for (std::size_t vi = 0; vi < l.levels.size(); ++vi) {
             const auto& lv = l.levels[vi];
             if (vi > 0) json << ",";
-            json << "{\"level\":" << lv.level << ",\"tiles\":" << lv.tiles
+            json << "{\"level\":" << lv.level << ",\"tiles\":" << lv.tiles << ",\"failed\":" << lv.failed
                  << ",\"container_bytes\":" << lv.container_bytes << "}";
         }
         json << "]}";
     }
+    json << "],\"failures\":[";
+    for (std::size_t fi = 0; fi < report->failures.size(); ++fi) {
+        const auto& f = report->failures[fi];
+        if (fi > 0) json << ",";
+        json << "{\"layer\":\"" << json_escape(f.layer) << "\",\"level\":" << f.level << ",\"key\":" << f.key.packed()
+             << ",\"x\":" << f.key.x << ",\"y\":" << f.key.y << ",\"message\":\"" << json_escape(f.message) << "\"}";
+    }
     json << "]}";
     std::cout << json.str() << "\n";
+    for (const auto& f : report->failures) {
+        std::cerr << "g2m_tiler bake: failed " << f.layer << " level " << f.level << " key " << f.key.packed() << ": "
+                  << f.message << "\n";
+    }
 
     std::cerr << "g2m_tiler bake: scope=" << *scope << " release_id=" << report->release_id_hex
               << " layers=" << layers.size() << " levels=[" << options.min_level << "," << options.max_level
               << "] jobs=" << options.jobs << " wall=" << wall_s << "s peak RSS " << (peak_rss / (1024 * 1024))
-              << " MiB\n";
-    return 0;
+              << " MiB failed=" << report->failures.size() << "\n";
+    // --keep-going: every other tile is baked; a non-empty failure list
+    // still fails the run (exit 3, "baked with failures").
+    return report->failures.empty() ? 0 : 3;
 }
 
 } // namespace
@@ -1375,7 +1392,7 @@ int cmd_bake(const Args& args) {
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     const std::string command = argv[1];
-    const Args args = g2m_tiler::parse_args(argc, argv, 2, {"pin", "interior-only"});
+    const Args args = g2m_tiler::parse_args(argc, argv, 2, {"pin", "interior-only", "keep-going"});
 
     if (command == "find-admin") return cmd_find_admin(args);
     if (command == "resolve") return cmd_resolve(args);

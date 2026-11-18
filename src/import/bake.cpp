@@ -158,6 +158,11 @@ Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::strin
                     },
                     [&](std::size_t i, TileResponse&& resp) {
                         if (resp.meta.status != Status::Ok) {
+                            if (options.keep_going) {
+                                ++level_report.failed;
+                                report.failures.push_back(BakeFailure{layer, level, targets[i], resp.meta.message});
+                                return;
+                            }
                             if (!first_error) {
                                 first_error = make_error(ErrorCode::Io, "bake: " + layer + " level " +
                                                                                   std::to_string(level) + " key " +
@@ -174,6 +179,7 @@ Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::strin
             layer_report.levels.push_back(level_report);
             layer_report.tiles_total += level_report.tiles;
             layer_report.container_bytes_total += level_report.container_bytes;
+            layer_report.failed_total += level_report.failed;
         }
         report.layers.push_back(std::move(layer_report));
     }
