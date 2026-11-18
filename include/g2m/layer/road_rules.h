@@ -227,6 +227,7 @@ struct RoadRules {
     AddedLaneSide added_lane_side = AddedLaneSide::Right;
     std::int32_t cycle_lane_mm = 0, sidewalk_mm = 0;
     std::int32_t tagged_shoulder_mm = 0; // shoulder=* asks for a shoulder where the class has none
+    std::int32_t max_band_mm = 0;        // stage 12-3: a stretch with a wider cross-section band is declined (1..20000 mm)
     std::array<std::int32_t, 3> parking_mm{}; // indexed by ParkingOrientation
     std::array<TrafficCalmingRules, kProfileFeatureKindCount> traffic_calming{}; // indexed by ProfileFeatureKind
     JunctionRules junction;

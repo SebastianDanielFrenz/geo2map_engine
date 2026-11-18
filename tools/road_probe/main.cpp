@@ -18,6 +18,37 @@
 #include <algorithm>
 using namespace g2m;
 namespace {
+// --geom-declines (ROADS stage 12, diagnostic): every roads.geom tile of a scope; counts the stretch declines by message
+// (digits folded to N so "band width 22500 mm" groups) and the cross-section declines by code.
+int geom_declines(int argc, char** argv) {
+    if (argc != 4) { std::cerr << "usage: g2m_road_probe --geom-declines DERIVED_STORE SCOPE\n"; return 1; }
+    TileStoreConfig cfg; cfg.dir = argv[2]; cfg.read_only = true;
+    auto store = TileStore::open(cfg); if (!store) { std::cerr << store.error().message << '\n'; return 1; }
+    const std::string scope = argv[3];
+    auto index = (*store)->index(scope); if (!index) { std::cerr << index.error().message << '\n'; return 1; }
+    std::map<std::string, std::uint64_t> declines, xs; std::uint64_t tiles = 0, entries = 0, profiled = 0;
+    for (const auto& e : *index) {
+        if (e.layer != kRoadGeomLayer) continue;
+        auto tile = (*store)->get({scope, e.layer, e.key}); if (!tile || !*tile) { std::cerr << "read failed\n"; return 1; }
+        const auto body = decode_body((*tile)->body); if (!body) { std::cerr << body.error().message << '\n'; return 1; }
+        const auto geom = decode_road_geom(*body); if (!geom) { std::cerr << geom.error().message << '\n'; return 1; }
+        ++tiles;
+        for (const auto& en : geom->entries) {
+            ++entries; if (en.profile) ++profiled;
+            if (en.decline) {
+                std::string m = en.decline->message, f; for (std::size_t i = 0; i < m.size(); ++i) {
+                    if (m[i] >= '0' && m[i] <= '9') { f += 'N'; while (i + 1 < m.size() && ((m[i + 1] >= '0' && m[i + 1] <= '9') || m[i + 1] == '.')) ++i; }
+                    else f += m[i]; }
+                ++declines["code " + std::to_string(static_cast<int>(en.decline->code)) + " " + f];
+            }
+            if (en.cross_section_decline) ++xs["xs code " + std::to_string(static_cast<int>(en.cross_section_decline->code))];
+        }
+    }
+    std::cout << "tiles " << tiles << " entries " << entries << " profiled " << profiled << '\n';
+    for (const auto& [k, n] : declines) std::cout << n << "\t" << k << '\n';
+    for (const auto& [k, n] : xs) std::cout << n << "\t" << k << '\n';
+    return 0;
+}
 // --geom-deps (ROADS stage 11, diagnostic): for each roads.geom target, resolve its staged dependency set the way the
 // server does (discovery stages over the baked derived store: present = a row under the release scope, absent = none),
 // and print every absent input with the helper that names it, plus whether the raw DEM exists in the source store.
@@ -119,6 +150,7 @@ int geom_deps(int argc, char** argv) {
 }
 }
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--geom-declines") return geom_declines(argc, argv);
     if (argc > 1 && std::string_view(argv[1]) == "--geom-deps") return geom_deps(argc, argv);
     bool exceptions_enabled = false, profiles_enabled = false, underpasses_enabled = false;
     for (int i = 5; i < argc; ++i) {

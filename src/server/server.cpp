@@ -127,6 +127,12 @@ struct Server::Impl {
         if (!layer->coverage.covers(key)) return meta(Status::NotFound, "outside coverage");
         return std::nullopt;
     }
+    // True iff `key` is a level of an available layer that the release's coverage excludes: the tile is known not to exist
+    // (the manifest says so), as opposed to a tile inside coverage that could not be resolved. Sets InputTile::outside_coverage.
+    static bool outside_coverage(const ReleaseLayer* layer, const TileKey& key) {
+        return layer && layer->availability != Availability::Unavailable && has_level(layer->desc.levels, key.level) &&
+            !layer->coverage.covers(key);
+    }
 
     void cache_put(const LiveRelease& rel, const Resolved& r) {
         if (!cfg.derived_store) return;
@@ -241,6 +247,7 @@ struct Server::Impl {
                             return r; // an input is unavailable/degraded/failed: so is this tile
                         }
                     }
+                    in.outside_coverage = outside_coverage(il, ref.key);
                     inputs.push_back(std::move(in));
                 }
                 DeriveRequest req{key, rel.manifest.world_seed, inputs};
@@ -285,6 +292,7 @@ struct Server::Impl {
                                     in.rejected = true;
                                 } else if (r.kind != Resolved::Kind::NotFound) return r;
                             }
+                            in.outside_coverage = outside_coverage(il, ref.key);
                             inputs.push_back(std::move(in)); ++added;
                         }
                         std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) { return a.ref < b.ref; });

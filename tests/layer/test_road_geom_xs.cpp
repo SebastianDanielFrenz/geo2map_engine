@@ -383,8 +383,11 @@ TEST_CASE("roads.geom config hash and release id carry the cross-section encodin
     const std::string g35 = g34 + " hint-gap=ROADS-9";
     CHECK(road_geom_config_text() != g35);   // ROADS 10 is served on top of it
     const std::string g36 = g35 + " fork-role=ROADS-10r";
-    CHECK(road_geom_config_text() == g36);
-    CHECK(deriver.config_hash() == Sha256::of(g36));
+    CHECK(road_geom_config_text() != g36);   // ROADS 12 is served on top of it
+    // Stage 12: DEM tiles outside coverage decline the stretch, closed loops keep their shared node, max_band_mm.
+    const std::string g37 = g36 + " geom-edge=ROADS-12";
+    CHECK(road_geom_config_text() == g37);
+    CHECK(deriver.config_hash() == Sha256::of(g37));
     CHECK(road_geom_desc().encoding == 10);
     // The text is built from served_road_completion_options(): pin those values, so a changed default fails here and
     // in the literal text above together.
