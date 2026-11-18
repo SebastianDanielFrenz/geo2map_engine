@@ -1085,3 +1085,139 @@ TEST_CASE("A4 nodes the alignment does not change serve every arm as before (sit
     }
     { INFO("taper"); check_same(align_scene(-12, 2, 2, 1), {10, 11, 12}); }
 }
+
+// ROADS stage 16: a link landed at both ends whose two ends' ramps are scaled to fit it (a short link from a lane-drop exit to a
+// lane-add merge). Before stage 16 each end's landing centre was probed with the other end's unscaled offset ramp still reaching it,
+// so the served lane centre missed the landing by what that ramp contributed there.
+//
+// Recorded sabotages (2026-11-18; each makes the named tests fail, then reverted):
+//   C-S1 road_rules.h landed_centre default false (the rule off)                                     -> C1, C3 fail
+//   C-S2 resolve_impl: the guard keeps every changed result (keep = true)                            -> C3 fails
+//   C-S3 resolve_impl: the served-length probe only at the end (at_end) of the stretch               -> C1, C3 fail
+namespace {
+// W (ways 10 -> 2 -> 11, 2 then 3 lanes, the added lane on the left) and D 25 m north (ways 20 -> 5 -> 21, 3 then 2 lanes, the dropped
+// lane on the right); the link 12 leaves D at node 5 and lands on W at node 2 `link_m` further east.
+RoadGraph chain_scene(int link_m, int gap_m = 25, const std::string& w_place = "right_of:2", const std::string& d_place = "right_of:1") {
+    Tags w_out = {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "3"}, {"placement", w_place}, {"turn:lanes", "merge_to_right|none|none"}};
+    Tags d_in = {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "3"}, {"placement", d_place}, {"turn:lanes", "none|none|slight_right"}};
+    const Tags t2 = {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "2"}};
+    return graph_of({{1, {-link_m - 400, 0}}, {2, {0, 0}}, {3, {300, 0}}, {5, {-link_m, gap_m}}, {7, {-link_m - 400, gap_m}}, {8, {400, gap_m}}},
+        {way(10, {1, 2}, t2), way(11, {2, 3}, w_out), way(20, {7, 5}, d_in), way(21, {5, 8}, t2),
+         way(12, {5, 2}, {{"highway", "trunk_link"}, {"oneway", "yes"}, {"lanes", "1"}})});
+}
+// The same chain with both landings on the link's right (group A's shape): D runs `gap_m` SOUTH of W, the link leaves D to the
+// right, dips `dip_m` further south half way and comes up into W from the right, where W's added lane is on the right.
+RoadGraph chain_scene_right(int link_m, int gap_m, int dip_m) {
+    Tags w_out = {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "3"}, {"placement", "right_of:1"}, {"turn:lanes", "none|none|merge_to_left"}};
+    Tags d_in = {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "3"}, {"placement", "right_of:1"}, {"turn:lanes", "none|none|slight_right"}};
+    const Tags t2 = {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "2"}};
+    return graph_of({{1, {-link_m - 400, 0}}, {2, {0, 0}}, {3, {300, 0}}, {5, {-link_m, -gap_m}}, {7, {-link_m - 400, -gap_m}}, {8, {400, -gap_m}},
+                     {9, {-link_m / 2, -gap_m - dip_m}}},
+        {way(10, {1, 2}, t2), way(11, {2, 3}, w_out), way(20, {7, 5}, d_in), way(21, {5, 8}, t2),
+         way(12, {5, 9, 2}, {{"highway", "trunk_link"}, {"oneway", "yes"}, {"lanes", "1"}})});
+}
+// The link's served counted-lane centre at node 5 (start) and node 2 (end) against the landing each node's classification needs.
+std::array<double, 2> centre_miss_mm(const RoadReferenceBuilder& builder, const RoadRules& rules, Resolved& r, CrossSectionTrace& tr) {
+    r = resolve_traced(builder, 12, rules, tr);
+    std::size_t first = r.xs.bands.size(), last = 0;
+    for (std::size_t i = 0; i < r.xs.bands.size(); ++i) if (r.xs.bands[i].counted) { first = std::min(first, i); last = i; }
+    std::array<double, 2> miss{};
+    for (int e = 0; e < 2; ++e) {
+        const auto d = diagnose_merge_node(builder, e == 0 ? 5 : 2, rules);
+        REQUIRE(d.reason == MergeNodeReason::Ok); REQUIRE(d.ramp_id == 12);
+        const auto bd = boundaries(r.xs, e == 0 ? 0.0 : r.length);
+        miss[static_cast<std::size_t>(e)] = std::abs(std::round((bd[first] + bd[last + 1]) / 2 * 1000.0) - d.landing_mm);
+    }
+    return miss;
+}
+} // namespace
+
+TEST_CASE("C0 diag: the right-side chain scene over link lengths (miss with / without the rule, the guard's gaps)", "[.][diag][road_merge_lane]") {
+    for (int dip : {1, 2, 3, 5})
+    for (int link_m : {30, 40, 50, 60, 80, 120, 600})
+        for (int gap : {4, 8, 12}) {
+            std::printf("dip %d ", dip);
+            const auto g = chain_scene_right(link_m, gap, dip);
+            const auto builder = RoadReferenceBuilder::make(g); REQUIRE(builder);
+            auto off = builtin_road_rules_de(); off.merge_lane.landed_centre = false;
+            const auto d5 = diagnose_merge_node(*builder, 5, off), d2 = diagnose_merge_node(*builder, 2, off);
+            CrossSectionTrace tr_on, tr_off;
+            Resolved on, of;
+            if (d5.reason != MergeNodeReason::Ok || d2.reason != MergeNodeReason::Ok) {
+                std::printf("link %d gap %d: d5 %s d2 %s\n", link_m, gap, merge_node_reason_name(d5.reason), merge_node_reason_name(d2.reason));
+                continue;
+            }
+            const auto m_on = centre_miss_mm(*builder, builtin_road_rules_de(), on, tr_on), m_off = centre_miss_mm(*builder, off, of, tr_off);
+            std::printf("link %d gap %d: flags %u miss on %.0f %.0f off %.0f %.0f scaled %d %d dropped %d %d gap old/new %d/%d %d/%d same %d\n",
+                link_m, gap, on.xs.flags & (kXsTaperShortenedStart | kXsTaperShortenedEnd), m_on[0], m_on[1], m_off[0], m_off[1],
+                tr_on.ends[0].landing_centre_scaled, tr_on.ends[1].landing_centre_scaled, tr_on.ends[0].landing_centre_dropped,
+                tr_on.ends[1].landing_centre_dropped, tr_on.ends[0].landing_centre_gap_old_mm, tr_on.ends[0].landing_centre_gap_new_mm,
+                tr_on.ends[1].landing_centre_gap_old_mm, tr_on.ends[1].landing_centre_gap_new_mm, on.xs == of.xs);
+        }
+}
+
+TEST_CASE("C3 the guard: where the served-length centre narrows a landing's worst lane gap, the link is exactly as before", "[layer][road_merge_lane][roads]") {
+    // The landings sit on opposite sides of the link here: each probe that still counts the other end's unscaled ramp lands that
+    // end beside its target, clear of the through lanes; the served-length centre would land on it and narrow the worst gap.
+    const auto g = chain_scene(40, 25);
+    const auto builder = RoadReferenceBuilder::make(g); REQUIRE(builder);
+    const auto& rules = builtin_road_rules_de();
+    auto off = rules; off.merge_lane.landed_centre = false;
+    CrossSectionTrace tr_on, tr_off;
+    Resolved on, of;
+    centre_miss_mm(*builder, rules, on, tr_on);
+    centre_miss_mm(*builder, off, of, tr_off);
+    REQUIRE((on.xs.flags & (kXsTaperShortenedStart | kXsTaperShortenedEnd)) == (kXsTaperShortenedStart | kXsTaperShortenedEnd));
+    for (int e = 0; e < 2; ++e) {
+        INFO("end " << e);
+        CHECK(tr_on.ends[e].landing_centre_scaled);
+        CHECK(tr_on.ends[e].landing_centre_dropped);
+        CHECK(tr_on.ends[e].landing_centre_gap_new_mm < tr_on.ends[e].landing_centre_gap_old_mm);
+        CHECK(tr_on.ends[e].landing_centre_mm == tr_off.ends[e].landing_centre_mm);
+        CHECK_FALSE(tr_off.ends[e].landing_centre_scaled);
+    }
+    CHECK(on.xs == of.xs);
+}
+
+TEST_CASE("C1 a short link landed at both ends with scaled ramps reaches both landings (the served-length centre)", "[layer][road_merge_lane][roads]") {
+    const auto& rules = builtin_road_rules_de();
+    REQUIRE(rules.merge_lane.landed_centre);
+    auto off = rules; off.merge_lane.landed_centre = false;
+    for (const auto& [link_m, gap_m, dip_m] : std::vector<std::array<int, 3>>{{50, 8, 3}, {40, 4, 2}}) {
+        INFO("link " << link_m << " gap " << gap_m << " dip " << dip_m);
+        const auto g = chain_scene_right(link_m, gap_m, dip_m);
+        const auto builder = RoadReferenceBuilder::make(g); REQUIRE(builder);
+        CrossSectionTrace tr_on, tr_off;
+        Resolved on, of;
+        const auto m_on = centre_miss_mm(*builder, rules, on, tr_on), m_off = centre_miss_mm(*builder, off, of, tr_off);
+        REQUIRE((on.xs.flags & (kXsTaperShortenedStart | kXsTaperShortenedEnd)) == (kXsTaperShortenedStart | kXsTaperShortenedEnd));
+        for (int e = 0; e < 2; ++e) {
+            INFO("end " << e << " miss on " << m_on[static_cast<std::size_t>(e)] << " off " << m_off[static_cast<std::size_t>(e)]);
+            CHECK(m_on[static_cast<std::size_t>(e)] <= 50);
+            CHECK(m_off[static_cast<std::size_t>(e)] > 50);   // before stage 16 the other end's unscaled ramp was subtracted
+            CHECK(tr_on.ends[e].note == CrossSectionEndNote::Landed);
+            CHECK(tr_on.ends[e].landing_centre_scaled); CHECK_FALSE(tr_on.ends[e].landing_centre_dropped);
+            CHECK(tr_on.ends[e].landing_centre_gap_new_mm >= tr_on.ends[e].landing_centre_gap_old_mm);
+        }
+        // The start is probed first, so its unscaled centre is stage 14's (the end's sees the start already corrected).
+        CHECK(tr_on.ends[0].landing_centre_unscaled_mm == tr_off.ends[0].landing_centre_mm);
+    }
+}
+
+TEST_CASE("C2 a link whose ramps do not reach its other end is exactly as before stage 16", "[layer][road_merge_lane][roads]") {
+    const auto& rules = builtin_road_rules_de();
+    auto off = rules; off.merge_lane.landed_centre = false;
+    // 120 m: both ends scaled, but neither unscaled ramp reaches the other end; 600 m: nothing scaled.
+    for (const int link_m : {120, 600}) {
+        INFO("link " << link_m);
+        const auto g = chain_scene_right(link_m, 8, 3);
+        const auto builder = RoadReferenceBuilder::make(g); REQUIRE(builder);
+        for (const std::int64_t id : {10, 11, 12, 20, 21}) {
+            INFO("way " << id);
+            CrossSectionTrace tr_on, tr_off;
+            const auto on = resolve_traced(*builder, id, rules, tr_on), of = resolve_traced(*builder, id, off, tr_off);
+            CHECK(on.xs == of.xs);
+            CHECK_FALSE(tr_on.ends[0].landing_centre_scaled); CHECK_FALSE(tr_on.ends[1].landing_centre_scaled);
+        }
+    }
+}

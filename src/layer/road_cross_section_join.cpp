@@ -451,6 +451,9 @@ constexpr int kRoomGeomRoles = 8;
 // ROADS stage 14: a flag on `room` for the nested resolve of the alignment check: its merge nodes join the through pair as before
 // stage 14 (no added_full); classify_merge_node strips it.
 constexpr int kRoomNoAlign = 16;
+// ROADS stage 16: a flag on `room` for resolve_impl's guard resolve: the landing centre correction as before stage 16 (unscaled
+// probe); resolve_impl strips it (nested resolves see the rule again).
+constexpr int kRoomNoCentre = 32;
 std::optional<std::int32_t> hint_landing_gap_mm(const RoadReferenceBuilder& builder, const RoadRules& rules, const ReferenceFitLimits& fit_limits,
         const RoadNodeArm& ramp, bool geom_roles = false, int extra_room = 0);
 // Two joins of the through pair are the same join (widths, ramps, kind, deltas, corrections).
@@ -1051,6 +1054,11 @@ Result<CrossSectionBase> resolve_impl(const RoadReferenceBuilder& builder, std::
     CrossSectionTrace local_trace;   // diagnostics only: never read back into the result
     CrossSectionTrace& tr = trace ? *trace : local_trace;
     tr = CrossSectionTrace{};
+    // ROADS stage 16: `centre_rule` the landing centre is probed with the served lengths; `centre_check` the guard below runs
+    // (room 2 and a depth whose resolve traces the landing gap, as the stage 9 / 10r / 14 checks; elsewhere it applies unchecked).
+    const bool centre_rule = rules.merge_lane.landed_centre && !(room & kRoomNoCentre);
+    room &= ~kRoomNoCentre;
+    const bool centre_check = centre_rule && (room & 7) >= 2 && depth <= 1;
     const RoadGraph& graph = builder.graph();
     const auto* way = find_way(graph, way_id);
     if (!way) return make_error(ErrorCode::NotFound, "cross section: way not in graph");
@@ -1282,6 +1290,15 @@ Result<CrossSectionBase> resolve_impl(const RoadReferenceBuilder& builder, std::
     // Band ramps (4.2) and exactness clipping (4.5).
     for (std::size_t i = 0; i < n; ++i) { xs.bands[i].start = ends[0].ramps.empty() ? WidthRamp{} : ends[0].ramps[i];
                                           xs.bands[i].end = ends[1].ramps.empty() ? WidthRamp{} : ends[1].ramps[i]; }
+    // ROADS stage 16: whether the length scaling below will scale both ends (the longest ramp at each end - any band or the
+    // offset - sum to more than the stretch). The landing widths set next are no longer than their end's offset, so the sums
+    // they leave are these.
+    const auto length_mm_pre = static_cast<std::int64_t>(std::floor(length_m * 1000.0));
+    std::int64_t pre_start = 0, pre_end = 0;
+    for (const auto& b : xs.bands) { pre_start = std::max<std::int64_t>(pre_start, b.start.length_mm); pre_end = std::max<std::int64_t>(pre_end, b.end.length_mm); }
+    if (xs.offset.mode == OffsetMode::Ramps) { pre_start = std::max<std::int64_t>(pre_start, xs.offset.start_length_mm); pre_end = std::max<std::int64_t>(pre_end, xs.offset.end_length_mm); }
+    const bool both_scaled = pre_start > 0 && pre_end > 0 && pre_start + pre_end > length_mm_pre;
+    bool centre_changed = false;
     // Landing widths (ROADS stage 3b): at a landed end the ramp's counted lanes start at the total width of the single arm's added
     // lanes (shared in proportion to their own widths) and its outer shoulder at the single arm's shoulder beyond them, both ramping
     // to the ramp's own widths over the landing length (the offset's); the landing then puts the counted lanes' centre, not the way
@@ -1343,7 +1360,25 @@ Result<CrossSectionBase> resolve_impl(const RoadReferenceBuilder& builder, std::
         (at_end ? probe.offset.end_mm : probe.offset.start_mm) = 0;
         std::array<double, 33> t{};
         if (probe.bands.size() <= 32 && probe.boundaries_at(at_end ? xs.length_m : 0.0, std::span<double>(t.data(), probe.bands.size() + 1))) {
-            const auto centre_mm = static_cast<std::int32_t>(std::lround((t[static_cast<std::size_t>(first)] + t[static_cast<std::size_t>(last) + 1]) / 2 * 1000.0));
+            auto centre_mm = static_cast<std::int32_t>(std::lround((t[static_cast<std::size_t>(first)] + t[static_cast<std::size_t>(last) + 1]) / 2 * 1000.0));
+            // ROADS stage 16: where both ends' ramps will be scaled to fit the stretch, the other end's ramps no longer reach this
+            // end; the centre is probed with the served (scaled) lengths, so neither end depends on the other's landing.
+            if (centre_rule && both_scaled) {
+                const std::int64_t den = pre_start + pre_end;
+                for (auto& b : probe.bands) { b.start.length_mm = scaled(b.start.length_mm, length_mm_pre, den); b.end.length_mm = scaled(b.end.length_mm, length_mm_pre, den); }
+                probe.offset.start_length_mm = scaled(probe.offset.start_length_mm, length_mm_pre, den);
+                probe.offset.end_length_mm = scaled(probe.offset.end_length_mm, length_mm_pre, den);
+                std::array<double, 33> ts{};
+                if (probe.boundaries_at(at_end ? xs.length_m : 0.0, std::span<double>(ts.data(), probe.bands.size() + 1))) {
+                    const auto c = static_cast<std::int32_t>(std::lround((ts[static_cast<std::size_t>(first)] + ts[static_cast<std::size_t>(last) + 1]) / 2 * 1000.0));
+                    if (c != centre_mm) {
+                        tr.ends[e].landing_centre_scaled = true;
+                        tr.ends[e].landing_centre_unscaled_mm = centre_mm;
+                        centre_changed = true;
+                        centre_mm = c;
+                    }
+                }
+            }
             auto& off = at_end ? xs.offset.end_mm : xs.offset.start_mm;
             off -= centre_mm;
             ends[k].record.raw_delta_mm = off;
@@ -1377,6 +1412,37 @@ Result<CrossSectionBase> resolve_impl(const RoadReferenceBuilder& builder, std::
         apply_clearance_landing(builder, *way, way_id, stretch, rules, fit_limits, merge_at, xs, tr, depth, room);
     if (gore && rules.merge_lane.enabled && (merge_at[0] || merge_at[1]))
         apply_gore_shoulders(builder, *way, way_id, stretch, rules, fit_limits, merge_at, xs, tr, depth, room);
+    // ROADS stage 16 guard (as the stage 9 / 10r / 14 checks): the served-length centre is kept only if every end it changed still
+    // lands and its worst landing lane gap (the clearance landing's) is not worse than with the unscaled probe; otherwise the
+    // stretch is exactly its stage-14 result (resolved again without the rule).
+    if (centre_check && centre_changed) {
+        CrossSectionTrace old_tr;
+        auto old = resolve_impl(builder, way_id, stretch, length_m, rules, &old_tr, fit_limits, gore, depth, junction_ends, room | kRoomNoCentre);
+        bool keep = true;
+        for (int e = 0; e < 2; ++e) {
+            auto& t = tr.ends[e];
+            if (!t.landing_centre_scaled) continue;
+            const auto& o = old_tr.ends[e];
+            const bool lands = t.note == CrossSectionEndNote::Landed;
+            const bool known = t.landing_clear && o.landing_clear;
+            t.landing_centre_gap_old_mm = o.landing_min_gap_mm;
+            t.landing_centre_gap_new_mm = t.landing_min_gap_mm;
+            if (!lands || (o.landing_clear && !t.landing_clear) || (known && t.landing_min_gap_mm < o.landing_min_gap_mm)) keep = false;
+        }
+        if (!keep) {
+            const CrossSectionEndTrace mine[2] = {tr.ends[0], tr.ends[1]};
+            tr = old_tr;
+            for (int e = 0; e < 2; ++e)
+                if (mine[e].landing_centre_scaled) {
+                    tr.ends[e].landing_centre_scaled = true;
+                    tr.ends[e].landing_centre_unscaled_mm = mine[e].landing_centre_unscaled_mm;
+                    tr.ends[e].landing_centre_dropped = true;
+                    tr.ends[e].landing_centre_gap_old_mm = mine[e].landing_centre_gap_old_mm;
+                    tr.ends[e].landing_centre_gap_new_mm = mine[e].landing_centre_gap_new_mm;
+                }
+            return old;
+        }
+    }
     CrossSectionBase result;
     result.xs = std::move(xs);
     return result;

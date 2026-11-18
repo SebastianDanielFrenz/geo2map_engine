@@ -389,8 +389,11 @@ TEST_CASE("roads.geom config hash and release id carry the cross-section encodin
     CHECK(road_geom_config_text() != g37);   // ROADS 14 is served on top of it
     // Stage 14: at a landed lane-add node the through pair's residual counts the added lanes at full width (gap-checked).
     const std::string g38 = g37 + " landed-align=ROADS-14";
-    CHECK(road_geom_config_text() == g38);
-    CHECK(deriver.config_hash() == Sha256::of(g38));
+    CHECK(road_geom_config_text() != g38);   // ROADS 16 is served on top of it
+    // Stage 16: a landing's centre correction on a stretch whose ramps are scaled uses the served lengths (gap-checked).
+    const std::string g39 = g38 + " landed-centre=ROADS-16";
+    CHECK(road_geom_config_text() == g39);
+    CHECK(deriver.config_hash() == Sha256::of(g39));
     CHECK(road_geom_desc().encoding == 10);
     // The text is built from served_road_completion_options(): pin those values, so a changed default fails here and
     // in the literal text above together.

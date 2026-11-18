@@ -201,6 +201,11 @@ struct MergeLaneRules {
     // at full width), kept only where the ramp's landing gap does not get worse and stays at least -accept_min_gap_mm. Not a rules
     // file key: always on as loaded (the roads.geom config text carries its token); false only in rules built in code (tests).
     bool landed_align = true;
+    // ROADS stage 16: at a landed end of a stretch whose two ends' ramps are scaled to fit it (a short ramp landed at both ends),
+    // the landing's counted-lane centre is probed with the served (scaled) ramp lengths, so the other end's ramp - which no longer
+    // reaches this end - is not subtracted; kept only where every changed end's worst landing lane gap does not get worse. Not a
+    // rules file key (the roads.geom config text carries its token); false only in rules built in code (tests).
+    bool landed_centre = true;
     friend bool operator==(const MergeLaneRules&, const MergeLaneRules&) = default;
 };
 
