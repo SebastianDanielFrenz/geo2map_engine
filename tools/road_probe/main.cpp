@@ -17,7 +17,109 @@
 #include <map>
 #include <algorithm>
 using namespace g2m;
+namespace {
+// --geom-deps (ROADS stage 11, diagnostic): for each roads.geom target, resolve its staged dependency set the way the
+// server does (discovery stages over the baked derived store: present = a row under the release scope, absent = none),
+// and print every absent input with the helper that names it, plus whether the raw DEM exists in the source store.
+int geom_deps(int argc, char** argv) {
+    if (argc != 7) {
+        std::cerr << "usage: g2m_road_probe --geom-deps DERIVED_STORE RELEASE_SCOPE SOURCE_STORE SOURCE_SCOPE KEYS_FILE\n"
+                     "  KEYS_FILE: one packed level-2 tile key per line\n"; return 1;
+    }
+    TileStoreConfig dcfg; dcfg.dir = argv[2]; dcfg.read_only = true;
+    auto derived = TileStore::open(dcfg); if (!derived) { std::cerr << derived.error().message << '\n'; return 1; }
+    TileStoreConfig scfg; scfg.dir = argv[4]; scfg.read_only = true;
+    auto source = TileStore::open(scfg); if (!source) { std::cerr << source.error().message << '\n'; return 1; }
+    const std::string scope = argv[3], source_scope = argv[5];
+    std::ifstream keys(argv[6]); if (!keys) { std::cerr << "cannot open keys file\n"; return 1; }
+    const auto fetch = [&](const InputTileRef& ref) -> Result<InputTile> {
+        InputTile in; in.ref = ref;
+        auto tile = (*derived)->get({scope, ref.layer, ref.key}); if (!tile) return tile.error();
+        if (*tile) { in.header = std::move((*tile)->header); in.body = std::move((*tile)->body); }
+        return in;
+    };
+    const auto decode = [](const InputTile& in) -> Result<RoadGraphTile> {
+        const auto body = decode_body(in.body); if (!body) return body.error();
+        return decode_road_graph(*body);
+    };
+    RoadGeomDeriver deriver; ElevBaseDeriver elevation; std::string line;
+    while (std::getline(keys, line)) {
+        if (line.empty() || line == "\r") continue;
+        const auto key = TileKey::unpack(std::stoull(line));
+        if (!key || key->level != 2) { std::cerr << "bad key " << line << '\n'; return 1; }
+        std::cout << "target key=" << key->packed() << " x=" << key->x << " y=" << key->y;
+        std::vector<InputTile> inputs;
+        for (const auto& ref : deriver.inputs_for(*key)) {
+            auto in = fetch(ref); if (!in) { std::cerr << in.error().message << '\n'; return 1; } inputs.push_back(std::move(*in)); }
+        if (!inputs.front().header) { std::cout << " graph=absent\n"; continue; }
+        std::size_t stages = 0;
+        for (; stages < deriver.discovery_stages(); ++stages) {
+            const auto extra = deriver.additional_inputs_for({*key, 0, inputs});
+            if (!extra) { std::cout << " discovery_error=" << extra.error().message; break; }
+            std::size_t added = 0;
+            for (const auto& ref : *extra) {
+                if (std::find_if(inputs.begin(), inputs.end(), [&](const auto& in) { return in.ref == ref; }) != inputs.end()) continue;
+                auto in = fetch(ref); if (!in) { std::cerr << in.error().message << '\n'; return 1; }
+                inputs.push_back(std::move(*in)); ++added;
+            }
+            std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) { return a.ref < b.ref; });
+            if (!added) break;
+        }
+        const auto target_in = std::find_if(inputs.begin(), inputs.end(), [&](const auto& in) {
+            return in.ref.layer == kRoadGraphLayer && in.ref.key == *key; });
+        const auto tile = decode(*target_in); if (!tile) { std::cerr << tile.error().message << '\n'; return 1; }
+        std::vector<RoadGraphTile> present;
+        for (const auto& in : inputs)
+            if (in.ref.layer == kRoadGraphLayer && in.ref.key != *key && in.header) {
+                auto t = decode(in); if (!t) { std::cerr << t.error().message << '\n'; return 1; }
+                present.push_back(std::move(*t));
+            }
+        std::vector<const RoadGraph*> graphs{&tile->graph};
+        for (const auto& t : present) graphs.push_back(&t.graph);
+        const auto context = merge_road_graphs(graphs); if (!context) { std::cerr << context.error().message << '\n'; return 1; }
+        const auto margin = road_dem_dependencies(tile->graph, key->zone);
+        const auto far = road_bridge_dependencies(tile->graph, *context, key->zone, &*key, 0);
+        const auto walk = road_bridge_dependencies(tile->graph, *context, key->zone, &*key);
+        const auto portal = road_portal_dependencies(tile->graph, *context, key->zone, &*key);
+        const auto component = road_component_dependencies(tile->graph, *context, key->zone, &*key);
+        if (!margin || !far || !walk || !portal || !component) { std::cerr << "dependency helper failed\n"; return 1; }
+        const auto has = [](const std::vector<InputTileRef>& v, const InputTileRef& r) { return std::binary_search(v.begin(), v.end(), r); };
+        std::size_t absent = 0, graphs_absent = 0;
+        for (const auto& in : inputs) if (!in.header) { if (in.ref.layer == kRoadGraphLayer) ++graphs_absent; else ++absent; }
+        std::size_t link_ways = 0;
+        for (const auto& way : tile->graph.ways)
+            for (const auto& tag : way.tags)
+                if (tag.first == "highway" && tag.second.size() > 5 && tag.second.ends_with("_link")) { ++link_ways; break; }
+        std::cout << " link_ways=" << link_ways;
+        const auto result = deriver.derive({*key, 0, inputs});
+        std::cout << " stages=" << stages << " inputs=" << inputs.size() << " absent_dem=" << absent
+                  << " absent_context_graphs=" << graphs_absent << " derive=" << (result ? std::string("ok") : result.error().message) << '\n';
+        for (const auto& in : inputs) {
+            if (in.header || in.ref.layer == kRoadGraphLayer) continue;
+            std::string why;
+            if (has(*margin, in.ref)) why += "margin,";
+            if (has(*far, in.ref)) why += "bridge_far_end,";
+            else if (has(*walk, in.ref)) why += "bridge_walk,";
+            if (has(*portal, in.ref)) why += "portal,";
+            if (has(*component, in.ref)) why += "tunnel_component,";
+            if (why.empty()) why = "other,";
+            why.pop_back();
+            std::size_t raw = 0, raw_total = 0;
+            for (const auto& ref : elevation.inputs_for(in.ref.key)) {
+                ++raw_total; auto s = (*source)->get({source_scope, ref.layer, ref.key});
+                if (!s) { std::cerr << s.error().message << '\n'; return 1; }
+                if (*s) ++raw;
+            }
+            std::cout << "  absent layer=" << in.ref.layer << " key=" << in.ref.key.packed() << " level=" << in.ref.key.level
+                      << " x=" << in.ref.key.x << " y=" << in.ref.key.y << " e=" << in.ref.key.min_easting()
+                      << " n=" << in.ref.key.min_northing() << " why=" << why << " raw_dem=" << raw << '/' << raw_total << '\n';
+        }
+    }
+    return 0;
+}
+}
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--geom-deps") return geom_deps(argc, argv);
     bool exceptions_enabled = false, profiles_enabled = false, underpasses_enabled = false;
     for (int i = 5; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--exceptions" && !exceptions_enabled) exceptions_enabled = true;
@@ -28,7 +130,8 @@ int main(int argc, char** argv) {
     // --underpasses (request G-6) prints the census of road_underpass.h over the tile's roads.geom; implies --profiles.
     if (underpasses_enabled) profiles_enabled = true;
     if (argc < 5 || argc > 8) {
-        std::cerr << "usage: g2m_road_probe STORE SCOPE TILE_KEY OUTPUT_CSV [--exceptions] [--profiles] [--underpasses]\n"; return 1;
+        std::cerr << "usage: g2m_road_probe STORE SCOPE TILE_KEY OUTPUT_CSV [--exceptions] [--profiles] [--underpasses]\n"
+                     "       g2m_road_probe --geom-deps DERIVED_STORE RELEASE_SCOPE SOURCE_STORE SOURCE_SCOPE KEYS_FILE\n"; return 1;
     }
     const auto key = parse_tile_path(argv[3]);
     if (!key || key->level != 2) { std::cerr << "level-2 tile key required\n"; return 1; }
