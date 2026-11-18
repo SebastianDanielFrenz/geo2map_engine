@@ -49,6 +49,10 @@ struct InputTile {
     std::optional<TileHeader> header;
     std::vector<std::uint8_t> body;
     bool rejected = false;
+    // Set by the resolver when the release's coverage of `ref.layer` excludes `ref.key` (the manifest says the tile does not
+    // exist; header and body are empty). Unset for an absent tile inside coverage. Deterministic: a function of the manifest
+    // only. roads.geom treats such an elev.base input as explicitly absent (stage 12-1).
+    bool outside_coverage = false;
 };
 
 // The value a server puts into a derived tile's header input list for a

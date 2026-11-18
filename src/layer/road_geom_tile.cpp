@@ -344,7 +344,19 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
         if (entry.profile) {
             auto xs = resolve_cross_section(*builder, entry.way_id, entry.stretch, entry.profile->reference.length_m, rules, nullptr, &profile_limits.reference);
             if (!xs) return xs.error();
-            entry.cross_section = std::move(xs->xs); entry.cross_section_decline = xs->decline;
+            // Stage 12-3: a band wider than the rules allow (e.g. a width tag split over too few lanes) declines the
+            // stretch instead of failing the tile's validation. No format change: the existing stretch decline record.
+            std::int32_t widest = 0;
+            if (xs->xs) for (const auto& b : xs->xs->bands)
+                widest = std::max({widest, b.width_mm, b.start.from_width_mm, b.end.from_width_mm});
+            if (widest > rules.max_band_mm) {
+                entry.profile.reset();
+                entry.decline = Error{ErrorCode::LimitExceeded, "roads.geom: cross-section band width " + std::to_string(widest) +
+                    " mm over max_band_mm " + std::to_string(rules.max_band_mm)};
+                if (!result.origins.empty()) result.origins[index] = RoadProfileOrigin{};
+            } else {
+                entry.cross_section = std::move(xs->xs); entry.cross_section_decline = xs->decline;
+            }
         }
         const auto features = resolve_profile_features(graph.graph, entry, index, rules);
         if (!features) return features.error();

@@ -84,9 +84,10 @@ Result<RoadReferenceLine> fit_geometry(const std::vector<Knot>& knots, bool clos
         for (std::size_t i = 0; i < knots.size(); ++i) {
             auto& c = corners[i];
             c.entry_x = c.exit_x = knots[i].p.x / 1000.0; c.entry_y = c.exit_y = knots[i].p.y / 1000.0;
-            if ((!i || i + 1 == knots.size()) && !closed) continue;
-            if (closed && i + 1 == knots.size()) { c = corners.front(); continue; }
-            const auto incoming = i ? unit(i - 1, i) : unit(knots.size() - 2, knots.size() - 1);
+            // Stage 12-2: the end knots are never rounded, a closed loop's shared node included. Rounding it put the line's
+            // start and end on that corner's arc exit, `trim` metres off the anchor node the tile keeps (0.7-1.4 m seen).
+            if (!i || i + 1 == knots.size()) continue;
+            const auto incoming = unit(i - 1, i);
             const auto outgoing = unit(i, i + 1);
             c.heading = det::atan2(incoming.second, incoming.first);
             c.angle = det::atan2(incoming.first * outgoing.second - incoming.second * outgoing.first,

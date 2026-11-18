@@ -6,6 +6,7 @@
   "cycle_lane_mm": 1850,
   "sidewalk_mm": 2500,
   "tagged_shoulder_mm": 1500,
+  "max_band_mm": 20000,
   "parking_mm": { "parallel": 2000, "diagonal": 4500, "perpendicular": 5000 },
   "traffic_calming": {
     "bump":         { "length_mm": 900,  "height_mm": 70, "width_mm": 0 },
@@ -153,6 +154,7 @@
     "secondary_tertiary_residential_lanes": "[RASt] urban lanes 2.75 to 3.25 m, assigned per class [assumed]",
     "link_classes": "primary_link, secondary_link, tertiary_link: lane and taper values copied from the parent class [assumed]",
     "sidewalk": "[RASt] Seitenraum standard 2.50 m [unverified]",
+    "max_band": "Widest single cross-section band a stretch may carry; a wider one (e.g. a width tag split over too few lanes) declines the stretch. Equal to the roads.geom format cap kMaxBandWidthMm [D]",
     "tagged_shoulder": "Width of a shoulder that a shoulder=* tag asks for on a side where the class has none (primary, tertiary, ...): 1.50 m [assumed]",
     "cycle_lane": "ERA 2010 Radfahrstreifen including marking, 1.85 m [unverified]",
     "parking": "[RASt] Parkstaende 2.0 / 4.5 / 5.0 m [unverified]",

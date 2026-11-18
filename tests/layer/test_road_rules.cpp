@@ -36,7 +36,7 @@ TEST_CASE("The embedded rules file equals data/road_rules/de.json and its hash i
     // A data edit must come with a conscious edit of this value (it enters the roads.geom config hash in slice 5).
     const auto bytes = builtin_road_rules_de_bytes();
     const auto digest = Sha256::of(bytes);
-    CHECK(to_hex(digest) == "f8b477f0915e8239cb996ee8acd75f7d2d2ef5cbed3c2876a5a59bb3b2548f93");
+    CHECK(to_hex(digest) == "b822cf5dc3c69fb3828eb8f85b650e4f850bf5ba302d71784b78e1881f66d648");
     CHECK(builtin_road_rules_de().content_sha256 == digest);
 }
 

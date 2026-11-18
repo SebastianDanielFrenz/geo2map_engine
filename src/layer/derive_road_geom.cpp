@@ -192,7 +192,9 @@ std::string road_geom_config_text() {
         // stage-3 set walks the component to its closure; replaces the D47 chord and D65 cut floors above when on.
         + (c.tunnel_design_floor ? " tunnel-design-floor=7a2/" + option_value(c.structure_clearance_m) + "/" + option_value(c.structure_roof_m) + "/" + option_value(c.structure_max_grade) + "/reach:0.9 component-walk=1" : std::string())
         // G2M-032: the added lane of a merge/exit node is full width at the node (no taper to zero under the link's landing).
-        + " merge-lane-full=G2M-032 landing-widths=ROADS-3c merge-taper=ROADS-6r non-link-arms=ROADS-7b taper-bed=ROADS-8a landing-curv=ROADS-8a3 ramp-side-join=ROADS-8a4 hint-gap=ROADS-9 fork-role=ROADS-10r";
+        + " merge-lane-full=G2M-032 landing-widths=ROADS-3c merge-taper=ROADS-6r non-link-arms=ROADS-7b taper-bed=ROADS-8a landing-curv=ROADS-8a3 ramp-side-join=ROADS-8a4 hint-gap=ROADS-9 fork-role=ROADS-10r"
+        // ROADS-12: elev.base outside coverage declines the stretches that need it; loop ways and over-wide bands decline the stretch.
+        " geom-edge=ROADS-12";
 }
 ContentHash RoadGeomDeriver::config_hash() const { return Sha256::of(road_geom_config_text()); }
 std::vector<InputTileRef> RoadGeomDeriver::inputs_for(const TileKey& target) const {
@@ -219,6 +221,10 @@ Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const
         if (input.body.size() > kMaxBodyRawSize - bytes) return make_error(ErrorCode::LimitExceeded, "roads.geom: input byte budget"); bytes += input.body.size();
         // A context graph tile outside the release's coverage is explicitly absent: no way is known there.
         if (input.ref.layer == kRoadGraphLayer && input.ref.key != request.target && !input.header) continue;
+        // Stage 12-1: an elev.base tile the release's coverage excludes is explicitly absent. The sampler reports it as missing,
+        // and only the stretches (and completion walks) that need it decline; the rest of the tile builds. Inside coverage
+        // an absent DEM tile stays a hard error (never a silently clipped profile from a store or timing gap).
+        if (!input.header && input.outside_coverage && input.ref.layer == kElevBaseLayer) continue;
         if (!input.header) return make_error(ErrorCode::NotFound, "roads.geom: required dependency absent");
         if (input.header->key != input.ref.key || input.header->layer != input.ref.layer || input.header->layer_version != 1 || input.header->body_size != input.body.size() || input.header->body_hash != content_hash(input.body))
             return make_error(ErrorCode::Malformed, "roads.geom: dependency header mismatch");
