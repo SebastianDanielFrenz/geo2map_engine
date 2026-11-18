@@ -976,3 +976,112 @@ TEST_CASE("F7 fork roles: a tag role whose landing would cross the through lanes
     const auto d2 = diagnose_merge_node(*builder, 2, loose);
     CHECK(d2.role_checked); CHECK_FALSE(d2.role_dropped); CHECK(d2.through_id == 32); CHECK(d2.reason == MergeNodeReason::Ok);
 }
+
+// ROADS stage 14: at a landed lane-add node the through pair takes the merge's lane mapping: the residual counts the single arm's
+// added lanes (the ramp's lanes at the node) at full width, so the through arm's lanes continue the single arm's other lanes and the
+// whole lateral delta goes to the absorbing side. Before, the added lanes counted 0 in the residual: a one-lane through arm met a
+// three-lane single arm half a lane off, and the two-lane ramp landed across it (region nodes: worst lane gap -0.3 .. -2.4 m).
+namespace {
+RoadGraph align_scene(int ramp_y, int a_lanes = 1, int b_lanes = 3, int r_lanes = 2, bool diverge = false) {
+    const Tags ta = {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", std::to_string(a_lanes)}},
+               tb = {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", std::to_string(b_lanes)}},
+               tr = {{"highway", "trunk_link"}, {"oneway", "yes"}, {"lanes", std::to_string(r_lanes)}};
+    if (!diverge) return graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {-150, ramp_y}}}, {way(10, {1, 2}, ta), way(11, {2, 3}, tb), way(12, {4, 2}, tr)});
+    return graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {150, ramp_y}}}, {way(11, {1, 2}, tb), way(10, {2, 3}, ta), way(12, {2, 4}, tr)});
+}
+} // namespace
+
+// Recorded sabotages (ROADS stage 14, 2026-11-18; each makes the named tests fail, then reverted):
+//   S32 classify_merge_node: the alignment never applies (rule off)                                 -> A1, A2, A3 fail
+//   S33 classify_merge_node: no gap guard (the aligned mapping kept whenever it lands)              -> A2 fails
+//   S34 resolve_join: with added_full the other side absorbs the delta (wrong side)                  -> A1, A2, A3, A4 fail
+TEST_CASE("A1 a landed lane-add node: the through lanes continue the single arm's lanes beside the ramp's added lanes", "[layer][road_merge_lane][roads]") {
+    const auto& rules = builtin_road_rules_de();
+    REQUIRE(rules.merge_lane.landed_align);
+    for (const bool diverge : {false, true}) {
+        INFO((diverge ? "diverge" : "merge"));
+        const auto g = align_scene(-12, 1, 3, 2, diverge);
+        const auto builder = RoadReferenceBuilder::make(g); REQUIRE(builder);
+        const auto d = diagnose_merge_node(*builder, 2, rules);
+        INFO("gap without " << d.align_old_gap_mm << " with " << d.align_new_gap_mm);
+        REQUIRE(d.reason == MergeNodeReason::Ok);
+        CHECK(d.through_id == 10); CHECK(d.single_id == 11); CHECK(d.ramp_id == 12);
+        CHECK(d.align_changed); CHECK(d.align_checked); CHECK(d.align_applied); CHECK_FALSE(d.align_dropped);
+        REQUIRE(d.align_old_known); REQUIRE(d.align_new_known);
+        CHECK(d.align_new_gap_mm >= d.align_old_gap_mm); CHECK(d.align_new_gap_mm >= -rules.merge_lane.accept_min_gap_mm);
+        CHECK(d.align_old_gap_mm < -1000);   // before: the ramp landed across the through lane
+        const auto a = resolve_in(*builder, 10, rules), b = resolve_in(*builder, 11, rules), r = resolve_in(*builder, 12, rules);
+        // At the node (all on the x axis): A's lane is B's left lane, B's two right lanes are the ramp's.
+        const double sa = diverge ? 0.0 : a.length, sb = diverge ? b.length : 0.0, sr = diverge ? 0.0 : r.length;
+        const auto ad = boundaries(a.xs, sa), bd = boundaries(b.xs, sb), rd = boundaries(r.xs, sr);
+        const auto fa = first_counted(a.xs), fb = first_counted(b.xs), fr = first_counted(r.xs);
+        REQUIRE(last_counted(b.xs) == fb + 2); REQUIRE(last_counted(r.xs) == fr + 1);
+        CHECK(std::abs(ad[fa] - bd[fb]) < 1e-3); CHECK(std::abs(ad[fa + 1] - bd[fb + 1]) < 1e-3);
+        CHECK(std::abs(0.5 * (rd[fr] + rd[fr + 2]) - 0.5 * (bd[fb + 1] + bd[fb + 3])) < 0.05);
+        // The single arm (more counted lanes) absorbs the whole delta, one lane width; the through arm keeps its line.
+        const auto& bo = b.xs.offset; const auto& ao = a.xs.offset;
+        // Its correction at the node (a Hold on this short arm) is about one lane: the lane widths differ (A 3.75 m, B 3.5 m).
+        const int bc = bo.mode == OffsetMode::Hold || !diverge ? bo.start_mm : bo.end_mm;
+        CHECK(bo.mode != OffsetMode::None); CHECK(std::abs(bc + b.xs.bands[fb].width_mm) < 250);
+        CHECK((diverge ? ao.start_mm : ao.end_mm) == 0);
+        CHECK((diverge ? r.xs.start_join.kind : r.xs.end_join.kind) == JoinKind::Landing);
+    }
+}
+
+TEST_CASE("A2 the aligned mapping is dropped where its landing gap stays below -accept_min_gap_mm: the node is as before", "[layer][road_merge_lane][roads]") {
+    // The link's line 2 m right of the way line runs inside the lanes: aligned or not, its landed lanes cross the through lane.
+    const auto& rules = builtin_road_rules_de();
+    auto off = rules; off.merge_lane.landed_align = false;
+    const auto g = align_scene(-2);
+    const auto builder = RoadReferenceBuilder::make(g); REQUIRE(builder);
+    const auto d = diagnose_merge_node(*builder, 2, rules);
+    INFO("gap without " << d.align_old_gap_mm << " with " << d.align_new_gap_mm);
+    CHECK(d.reason == MergeNodeReason::Ok);
+    CHECK(d.align_changed); CHECK(d.align_checked); CHECK(d.align_dropped); CHECK_FALSE(d.align_applied);
+    CHECK(d.align_new_gap_mm < -rules.merge_lane.accept_min_gap_mm);
+    CHECK(diagnose_merge_node(*builder, 2, off).landing_needed_mm == d.landing_needed_mm);
+    for (const std::int64_t w : {10, 11, 12}) { INFO("way " << w); CHECK(resolve_in(*builder, w, rules).xs == resolve_in(*builder, w, off).xs); }
+    // A landing the aligned mapping pushes past max_landing_offset_mm (no room): the node is as before, not refused.
+    const auto g2 = align_scene(-12);
+    const auto b2 = RoadReferenceBuilder::make(g2); REQUIRE(b2);
+    auto tight = rules; tight.merge_lane.max_landing_offset_mm = 4500;
+    auto tight_off = tight; tight_off.merge_lane.landed_align = false;
+    const auto d2 = diagnose_merge_node(*b2, 2, tight);
+    CHECK(d2.reason == MergeNodeReason::Ok); CHECK(d2.align_dropped); CHECK_FALSE(d2.align_checked);
+    for (const std::int64_t w : {10, 11, 12}) { INFO("way " << w); CHECK(resolve_in(*b2, w, tight).xs == resolve_in(*b2, w, tight_off).xs); }
+}
+
+TEST_CASE("A3 the rule off (rules built in code): the residual counts the added lanes at width 0, as before stage 14", "[layer][road_merge_lane][roads]") {
+    const auto& rules = builtin_road_rules_de();
+    auto off = rules; off.merge_lane.landed_align = false;
+    const auto g = align_scene(-12);
+    const auto builder = RoadReferenceBuilder::make(g); REQUIRE(builder);
+    const auto on_d = diagnose_merge_node(*builder, 2, rules), off_d = diagnose_merge_node(*builder, 2, off);
+    CHECK_FALSE(off_d.align_changed);
+    // Half a lane apart: the added lanes' half width is the difference of the two landings (cos ~1).
+    const auto b = resolve_in(*builder, 11, rules), b_off = resolve_in(*builder, 11, off);
+    const auto fb = first_counted(b.xs);
+    CHECK(b_off.xs.offset.mode == OffsetMode::Hold); CHECK(b.xs.offset.mode == OffsetMode::Hold);
+    CHECK(b.xs.offset.start_mm - b_off.xs.offset.start_mm == -b.xs.bands[fb].width_mm / 2);
+    CHECK(std::abs((on_d.landing_needed_mm - off_d.landing_needed_mm) + b.xs.bands[fb].width_mm / 2) <= 30);
+}
+
+TEST_CASE("A4 nodes the alignment does not change serve every arm as before (site 4, the ramp-side hint, a taper)", "[layer][road_merge_lane][roads]") {
+    const auto& rules = builtin_road_rules_de();
+    auto off = rules; off.merge_lane.landed_align = false;
+    const auto check_same = [&](const RoadGraph& g, std::initializer_list<std::int64_t> ways) {
+        const auto builder = RoadReferenceBuilder::make(g); REQUIRE(builder);
+        const auto d = diagnose_merge_node(*builder, 2, rules);
+        CHECK_FALSE(d.align_changed);
+        for (const std::int64_t w : ways) { INFO("way " << w); CHECK(resolve_in(*builder, w, rules).xs == resolve_in(*builder, w, off).xs); }
+    };
+    { INFO("site 4"); check_same(merge_scene().graph, {10, 11, 12}); }
+    { INFO("site 4 exit"); check_same(merge_scene({10, 11, 12}, "trunk_link", -12, 3, true).graph, {10, 11, 12}); }
+    {   // N5's merge: the ramp-side hint, B without placement
+        INFO("hint");
+        const Tags ta = {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "2"}}, tb = {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "3"}},
+                   tr = {{"highway", "trunk_link"}, {"oneway", "yes"}, {"lanes", "1"}};
+        check_same(graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {-150, 12}}}, {way(10, {1, 2}, ta), way(11, {2, 3}, tb), way(12, {4, 2}, tr)}), {10, 11, 12});
+    }
+    { INFO("taper"); check_same(align_scene(-12, 2, 2, 1), {10, 11, 12}); }
+}

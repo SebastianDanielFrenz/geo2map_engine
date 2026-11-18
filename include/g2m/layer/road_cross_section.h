@@ -219,6 +219,13 @@ struct MergeNodeDiagnosis {
     // worst landing gap role_gap_mm when role_gap_known); role_dropped: the check failed and the node is the geometric roles' result.
     bool role_checked = false, role_gap_known = false, role_dropped = false;
     std::int32_t role_gap_mm = 0;
+    // ROADS stage 14: align_changed: the landed alignment (the through pair's residual with the added lanes at full width) changed
+    // the join; align_checked: it was gap-checked - the ramp's worst landing gap with it (new) and with the join as before (old);
+    // align_applied: the node keeps it; align_dropped: the check failed, or the landing refused with it (align_checked false), and
+    // the node is the unaligned result.
+    bool align_changed = false, align_checked = false, align_applied = false, align_dropped = false;
+    bool align_old_known = false, align_new_known = false;
+    std::int32_t align_old_gap_mm = 0, align_new_gap_mm = 0;
 };
 MergeNodeDiagnosis diagnose_merge_node(const RoadReferenceBuilder& builder, std::int64_t node_id, const RoadRules& rules);
 // What resolve_cross_section did at each end of the stretch (0 = start, 1 = end).

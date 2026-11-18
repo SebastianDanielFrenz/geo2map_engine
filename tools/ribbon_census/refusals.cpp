@@ -286,6 +286,11 @@ int run_refusals(TerrainService& svc, const geo::UtmZone& zone, const double box
                                 d.role_checked ? 1 : 0, d.role_gap_known ? 1 : 0, d.role_gap_mm, d.role_dropped ? 1 : 0);
                 if (d.hint_checked)
                     std::printf("HG %lld %d %d %d %d\n", static_cast<long long>(node.osm_id), 1, d.hint_gap_known ? 1 : 0, d.hint_gap_mm, d.hint_dropped ? 1 : 0);
+                // ROADS stage 14: the landed alignment changed the join at this node: checked, kept, dropped, gap without / with it (mm)
+                if (d.align_changed || d.align_checked)
+                    std::printf("AL %lld %d %d %d %d %d %d %d\n", static_cast<long long>(node.osm_id), d.align_checked ? 1 : 0,
+                                d.align_applied ? 1 : 0, d.align_dropped ? 1 : 0, d.align_old_known ? 1 : 0, d.align_old_gap_mm,
+                                d.align_new_known ? 1 : 0, d.align_new_gap_mm);
                 if (lc) {
                     (d.taper ? lc_sum.second : lc_sum.first) += 1;
                     char raw_s[32];

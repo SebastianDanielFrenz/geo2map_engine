@@ -216,7 +216,11 @@ std::int32_t floor_div2(std::int32_t v) { return v >= 0 ? v / 2 : -((-v + 1) / 2
 // the single arm's lanes on the side away from the ramp, so the added lanes lie on the ramp's side; it decides every group with a
 // lane-count change before the placement residual and the default side, unless its turn tokens name the other side. Absent: the
 // join as before.
-JoinOutcome resolve_join(const Side& U, const Side& D, const RoadRules& rules, std::optional<bool> added_right = std::nullopt) {
+// added_full (ROADS stage 14): at a landed lane-add node the residual measures the sides with the added (unmatched counted) lanes at
+// full width - the ramp's lanes occupy them at the node, so the through arm's lanes continue the single arm's other lanes. The join
+// widths and ramps stay as without it (the added lanes still join at width 0); only the residual, and so the correction, changes.
+JoinOutcome resolve_join(const Side& U, const Side& D, const RoadRules& rules, std::optional<bool> added_right = std::nullopt,
+        bool added_full = false) {
     JoinOutcome out;
     Plan plan;
     plan.pu.assign(U.xs.bands.size(), -1); plan.pd.assign(D.xs.bands.size(), -1);
@@ -274,7 +278,14 @@ JoinOutcome resolve_join(const Side& U, const Side& D, const RoadRules& rules, s
     evaluate_widths(U, D, plan, out.u, out.d);
     out.split = plan.split;
     out.pu = plan.pu; out.pd = plan.pd;
-    out.delta = residual(U, D, plan, out.u, out.d);
+    if (added_full && !plan.split) {
+        SideEval fu = out.u, fd = out.d;
+        for (std::size_t i = 0; i < U.xs.bands.size(); ++i)
+            if (U.xs.bands[i].counted && plan.pu[i] < 0) fu.jw[i] = U.xs.bands[i].width_mm;
+        for (std::size_t j = 0; j < D.xs.bands.size(); ++j)
+            if (D.xs.bands[j].counted && plan.pd[j] < 0) fd.jw[j] = D.xs.bands[j].width_mm;
+        out.delta = residual(U, D, plan, fu, fd);
+    } else out.delta = residual(U, D, plan, out.u, out.d);
 
     const int prio_u0 = U.xs.anchor.source == PlacementSource::Transition ? 0 : U.xs.anchor.source == PlacementSource::Absent ? 1 : 2;
     const int prio_d0 = D.xs.anchor.source == PlacementSource::Transition ? 0 : D.xs.anchor.source == PlacementSource::Absent ? 1 : 2;
@@ -349,6 +360,9 @@ struct MergeNode {
     std::int64_t taper_avail_mm = -1;
     // ROADS stage 9: the through pair joins with the ramp-side hint (stage 8a-4) - a lane-add node whose hint passed the gap check
     bool hinted = false;
+    // ROADS stage 14: the through pair joins with the added lanes at full width in the residual (resolve_join's added_full) - a
+    // landed lane-add node whose aligned landing passed the gap check
+    bool aligned = false;
 };
 
 const RoadGraphNode* find_node(const RoadGraph& g, std::int64_t id) {
@@ -434,8 +448,11 @@ TaperRoom taper_room(const RoadReferenceBuilder& builder, const RoadRules& rules
 // ROADS stage 10r: a flag on `room` for that nested resolve: its merge nodes take geometry's roles (the geometric fallback's own
 // hint check must measure the geometric landing); classify_merge_node strips it.
 constexpr int kRoomGeomRoles = 8;
+// ROADS stage 14: a flag on `room` for the nested resolve of the alignment check: its merge nodes join the through pair as before
+// stage 14 (no added_full); classify_merge_node strips it.
+constexpr int kRoomNoAlign = 16;
 std::optional<std::int32_t> hint_landing_gap_mm(const RoadReferenceBuilder& builder, const RoadRules& rules, const ReferenceFitLimits& fit_limits,
-        const RoadNodeArm& ramp, bool geom_roles = false);
+        const RoadNodeArm& ramp, bool geom_roles = false, int extra_room = 0);
 // Two joins of the through pair are the same join (widths, ramps, kind, deltas, corrections).
 bool same_join(const JoinOutcome& a, const JoinOutcome& b) {
     return a.kind == b.kind && a.delta == b.delta && a.corr_u == b.corr_u && a.corr_d == b.corr_d && a.split == b.split &&
@@ -536,7 +553,7 @@ RoleSignals fork_role_signals(const NodeArm& S, const NodeArm& X, const NodeArm&
 
 std::optional<MergeNode> classify_merge_node(const RoadReferenceBuilder& builder, std::int64_t node_id, const RoadRules& rules,
         const ReferenceFitLimits& fit_limits, MergeNodeReason* why = nullptr, MergeNodeDiagnosis* detail = nullptr, int room = 2,
-        bool hint = true, int roles = 2) {
+        bool hint = true, int roles = 2, int align = 2) {
     // Every refusal names its reason (diagnostics only, g2m_xs_probe --merge-census). A node a way passes through keeps the reason
     // way_passes_through for every refusal but the taper ones (ROADS stage 6/6r), so the census still tells those nodes apart.
     // `room` false: the taper gates of ROADS stage 6r that need the link's stretch (room, held offset) are skipped and an accepted
@@ -545,7 +562,12 @@ std::optional<MergeNode> classify_merge_node(const RoadReferenceBuilder& builder
     // `hint` false: the through pair joins without the ramp-side hint (the fallback when the check fails).
     // `roles` (ROADS stage 10r): 2 the role-tag rule applies and, at room 2, a tag role differing from geometry's is checked; 1 the
     // tag role applies unchecked (the check's own resolve); 0 geometry's roles (the fallback when the check fails).
+    // `align` (ROADS stage 14): 2 the landed-alignment rule applies and, at room 2, is checked; 1 it applies unchecked (the check's
+    // own resolve); 0 the join as before stage 14 (the fallback when the check fails).
     if (room & kRoomGeomRoles) { roles = 0; room &= ~kRoomGeomRoles; }
+    if (room & kRoomNoAlign) { align = 0; room &= ~kRoomNoAlign; }
+    // The stage 9 / 10r gap checks measure this node without the alignment (kRoomNoAlign), so their verdicts are those of stage 12;
+    // the alignment is applied (and checked) only on the node they leave.
     bool passing = false;
     const auto refuse = [why, &passing](MergeNodeReason r) -> std::optional<MergeNode> {
         const bool taper_reason = r == MergeNodeReason::TaperRampLanes || r == MergeNodeReason::TaperAngle ||
@@ -616,16 +638,16 @@ std::optional<MergeNode> classify_merge_node(const RoadReferenceBuilder& builder
     if (roles == 2 && room >= 2 && role_rule && x_through != geom_x_through) {
         MergeNodeReason tag_why = MergeNodeReason::Ok;
         MergeNodeDiagnosis tag_detail;
-        auto tag = classify_merge_node(builder, node_id, rules, fit_limits, &tag_why, detail ? &tag_detail : nullptr, room, hint, 1);
+        auto tag = classify_merge_node(builder, node_id, rules, fit_limits, &tag_why, detail ? &tag_detail : nullptr, room, hint, 1, align);
         std::optional<std::int32_t> g;
-        if (tag) g = hint_landing_gap_mm(builder, rules, fit_limits, (x_through ? a[yi] : a[xi]).arm);
+        if (tag) g = hint_landing_gap_mm(builder, rules, fit_limits, (x_through ? a[yi] : a[xi]).arm, false, kRoomNoAlign);
         if (tag && (!g || ml.accept_min_gap_mm <= 0 || *g >= -ml.accept_min_gap_mm)) {
             if (why) *why = tag_why;
             if (detail) { *detail = tag_detail; detail->role_checked = true; detail->role_gap_known = g.has_value(); detail->role_gap_mm = g.value_or(0); }
             return tag;
         }
         if (detail) *detail = MergeNodeDiagnosis{};
-        auto r = classify_merge_node(builder, node_id, rules, fit_limits, why, detail, room, hint, 0);
+        auto r = classify_merge_node(builder, node_id, rules, fit_limits, why, detail, room, hint, 0, align);
         if (detail) {
             detail->role_checked = true; detail->role_dropped = true; detail->role_gap_known = g.has_value(); detail->role_gap_mm = g.value_or(0);
             detail->role_turn_through_id = sig.turn == 1 ? a[xi].arm.way_id : sig.turn == 2 ? a[yi].arm.way_id : 0;
@@ -724,6 +746,24 @@ std::optional<MergeNode> classify_merge_node(const RoadReferenceBuilder& builder
     } else if (detail) {
         detail->added_count = 0;
     }
+    // ROADS stage 14: at a landed lane-add node the through pair takes the merge's lane mapping - the through arm's lanes continue
+    // the single arm's lanes other than the ramp's added lanes - so the residual measures the added lanes at full width (they hold
+    // the ramp's lanes at the node) and the whole lateral delta goes to the absorbing side as before; the join widths are unchanged.
+    // A node it changes falls back to exactly the join as before (align 0) if the landing then refuses (no room) or, at room 2, the
+    // gap check below fails.
+    JoinOutcome aligned_join;
+    bool aligned = false;
+    if (ml.landed_align && align != 0 && !taper && added > 0) {
+        aligned_join = resolve_join(U, D, rules, use_hint ? std::optional<bool>(ramp_right) : std::nullopt, true);
+        aligned = !aligned_join.split && aligned_join.kind != JoinKind::PlacementConflict && !same_join(aligned_join, join);
+    }
+    const auto unaligned = [&]() -> std::optional<MergeNode> {
+        if (detail) *detail = MergeNodeDiagnosis{};
+        auto r = classify_merge_node(builder, node_id, rules, fit_limits, why, detail, room, hint, roles, 0);
+        if (detail) { detail->align_changed = true; detail->align_dropped = true; }
+        return r;
+    };
+    if (detail) detail->align_changed = aligned;
     // The centre line of the added lanes seen from the single arm's way line, with the join's own correction of that arm. The
     // single arm's bands take their widths AT the node (a matched band's join width; the added lanes stay full width, G2M-032), so
     // the landed lanes meet the added lanes' edges as the single arm serves them there (ROADS stage 3b).
@@ -739,7 +779,8 @@ std::optional<MergeNode> classify_merge_node(const RoadReferenceBuilder& builder
     const int edge_lo = taper ? (ramp_right ? wide.last_counted + 1 : wide.first_counted) : first_added;
     const int edge_hi = taper ? edge_lo - 1 : last_added;
     const double centre_m = (edge[static_cast<std::size_t>(edge_lo)] + edge[static_cast<std::size_t>(edge_hi) + 1]) / 2;
-    const std::int32_t correction = out.merge ? join.corr_d : join.corr_u;
+    const JoinOutcome& placed = aligned ? aligned_join : join;
+    const std::int32_t correction = out.merge ? placed.corr_d : placed.corr_u;
     const double target_mm = std::round(centre_m * 1000.0) + static_cast<double>(correction);
     // The landing is R's lateral offset in R's own frame that puts its counted-lane centre on the target in S's frame at the node.
     // Both frames are the fitted references' poses at the node (ROADS stage 3c-1): R's offset reaches S's frame scaled by cos phi of
@@ -751,10 +792,10 @@ std::optional<MergeNode> classify_merge_node(const RoadReferenceBuilder& builder
         cos_phi = cr * cs + sr * ss;
         lat_mm = (-(pr->x - ps->x) * ss + (pr->y - ps->y) * cs) * 1000.0;
     }
-    if (!(cos_phi > 0)) return refuse(MergeNodeReason::RampBackward);
+    if (!(cos_phi > 0)) return aligned ? unaligned() : refuse(MergeNodeReason::RampBackward);
     const double landing = std::round((target_mm - lat_mm) / cos_phi);
     if (detail && std::fabs(landing) < 2.0e9) { detail->landing_known = true; detail->landing_needed_mm = static_cast<std::int32_t>(landing); }
-    if (std::fabs(landing) > static_cast<double>(ml.max_landing_offset_mm)) return refuse(MergeNodeReason::LandingTooFar);
+    if (std::fabs(landing) > static_cast<double>(ml.max_landing_offset_mm)) return aligned ? unaligned() : refuse(MergeNodeReason::LandingTooFar);
     out.through_id = T.arm.way_id; out.single_id = S.arm.way_id; out.ramp_id = R.arm.way_id;
     out.through_leaves = T.arm.leaves_node; out.single_leaves = S.arm.leaves_node;
     out.landing_mm = static_cast<std::int32_t>(landing);
@@ -777,7 +818,7 @@ std::optional<MergeNode> classify_merge_node(const RoadReferenceBuilder& builder
         const auto* cls = rules.find_class(highway_of(*R.way));
         const std::int64_t radius_m = cls ? cls->min_edge_radius_m : 0;
         if (4 * static_cast<std::int64_t>(std::abs(out.landing_mm)) * radius_m * 1000 > length * length)
-            return refuse(MergeNodeReason::LandingCurvature);
+            return aligned ? unaligned() : refuse(MergeNodeReason::LandingCurvature);
     }
     if (taper && room) {
         if (!room_done) measure_room();
@@ -792,15 +833,41 @@ std::optional<MergeNode> classify_merge_node(const RoadReferenceBuilder& builder
     if (use_hint) {
         out.hinted = true;
         if (room >= 2 && ml.accept_min_gap_mm > 0 && !same_join(join, resolve_join(U, D, rules))) {
-            const auto g = hint_landing_gap_mm(builder, rules, fit_limits, R.arm, roles == 0);
+            const auto g = hint_landing_gap_mm(builder, rules, fit_limits, R.arm, roles == 0, kRoomNoAlign);
             if (detail) { detail->hint_checked = true; detail->hint_gap_known = g.has_value(); detail->hint_gap_mm = g.value_or(0); }
             if (g && *g < -ml.accept_min_gap_mm) {
                 if (detail) *detail = MergeNodeDiagnosis{};
-                auto r = classify_merge_node(builder, node_id, rules, fit_limits, why, detail, room, false, roles);
+                auto r = classify_merge_node(builder, node_id, rules, fit_limits, why, detail, room, false, roles, align);
                 if (detail) { detail->hint_checked = true; detail->hint_gap_known = true; detail->hint_gap_mm = *g; detail->hint_dropped = true; }
                 return r;
             }
         }
+    }
+    // ROADS stage 14: the aligned mapping is kept only if the ramp's landing with it (its stretch resolved with the room gates and the
+    // alignment unchecked) has a known worst lane gap that is not below the gap with the join as before (resolved with no alignment)
+    // and is at least -accept_min_gap_mm; else the node is exactly its result without the alignment. Same style as stages 9 / 10r: a
+    // function of the node alone, so every arm's resolve, in any tile, reaches the same verdict.
+    if (aligned) {
+        out.aligned = true;
+        if (align == 2 && room >= 2) {
+            const auto g_new = hint_landing_gap_mm(builder, rules, fit_limits, R.arm, roles == 0);
+            const auto g_old = hint_landing_gap_mm(builder, rules, fit_limits, R.arm, roles == 0, kRoomNoAlign);
+            const bool keep = g_new && g_old && *g_new >= *g_old && *g_new >= -ml.accept_min_gap_mm;
+            if (!keep) {
+                auto r = unaligned();
+                if (detail) {
+                    detail->align_checked = true; detail->align_dropped = true;
+                    detail->align_old_known = g_old.has_value(); detail->align_old_gap_mm = g_old.value_or(0);
+                    detail->align_new_known = g_new.has_value(); detail->align_new_gap_mm = g_new.value_or(0);
+                }
+                return r;
+            }
+            if (detail) {
+                detail->align_checked = true; detail->align_applied = true;
+                detail->align_old_known = true; detail->align_old_gap_mm = *g_old;
+                detail->align_new_known = true; detail->align_new_gap_mm = *g_new;
+            }
+        } else if (detail) detail->align_applied = true;
     }
     return out;
 }
@@ -1049,7 +1116,9 @@ Result<CrossSectionBase> resolve_impl(const RoadReferenceBuilder& builder, std::
         // The through pair at a lane-add merge node joins with the ramp-side hint the classifier used (ROADS stage 8a-4).
         const auto& mn = merge_at[static_cast<std::size_t>(e)];
         const bool hinted = mn && mn->hinted && mn->ramp_id != way_id && (*join)->way_id != mn->ramp_id;
-        const JoinOutcome out = resolve_join(U, D, rules, hinted ? std::optional<bool>(mn->ramp_right) : std::nullopt);
+        // ... and with the added lanes at full width in the residual where the node is aligned (ROADS stage 14).
+        const bool aligned = mn && mn->aligned && mn->ramp_id != way_id && (*join)->way_id != mn->ramp_id;
+        const JoinOutcome out = resolve_join(U, D, rules, hinted ? std::optional<bool>(mn->ramp_right) : std::nullopt, aligned);
         auto& r = ends[static_cast<std::size_t>(e)];
         r.present = true;
         r.record = {out.kind, id_b, out.delta};
@@ -1464,7 +1533,7 @@ TaperRoom taper_room(const RoadReferenceBuilder& builder, const RoadRules& rules
 }
 
 std::optional<std::int32_t> hint_landing_gap_mm(const RoadReferenceBuilder& builder, const RoadRules& rules, const ReferenceFitLimits& fit_limits,
-        const RoadNodeArm& ramp, bool geom_roles) {
+        const RoadNodeArm& ramp, bool geom_roles, int extra_room) {
     const auto stretches = builder.stretches(ramp.way_id);
     if (!stretches) return std::nullopt;
     for (const auto& st : *stretches) {
@@ -1472,7 +1541,8 @@ std::optional<std::int32_t> hint_landing_gap_mm(const RoadReferenceBuilder& buil
         const auto fit = builder.fit_stretch(ramp.way_id, st, fit_limits);
         if (!fit) return std::nullopt;
         CrossSectionTrace tr;
-        const auto r = resolve_impl(builder, ramp.way_id, st, fit->length_m, rules, &tr, fit_limits, true, 0, 0u, geom_roles ? 1 | kRoomGeomRoles : 1);
+        const auto r = resolve_impl(builder, ramp.way_id, st, fit->length_m, rules, &tr, fit_limits, true, 0, 0u,
+                                    (geom_roles ? 1 | kRoomGeomRoles : 1) | extra_room);
         if (!r || !r->xs) return std::nullopt;
         const auto& t = tr.ends[ramp.leaves_node ? 0 : 1];
         if (!t.landing_clear) return std::nullopt;
