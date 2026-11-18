@@ -15,6 +15,7 @@
 #pragma once
 
 #include "g2m/core/result.h"
+#include "g2m/core/tile_key.h"
 
 #include <cstdint>
 #include <string>
@@ -38,6 +39,13 @@ struct BakeOptions {
     // so a later size-capped eviction never drops it - mirrors
     // import::StoreSink's own `pin` parameter (sink.h).
     bool pin = false;
+    // false (default): bake() stops with the first failing tile's error, as
+    // before. true: a failing tile is recorded in BakeReport::failures and
+    // counted (BakeLevelReport::failed), and the bake goes on with the next
+    // tile, level and layer; bake() then returns the report, so the caller
+    // decides what a non-empty failure list means (g2m_tiler bake
+    // --keep-going exits 3).
+    bool keep_going = false;
 };
 
 struct BakeLevelReport {
@@ -48,6 +56,9 @@ struct BakeLevelReport {
     // not the store's own deduplicated body_bytes stat (TileStore::stats()
     // reports that separately, after bake() returns, for a store-wide view).
     std::uint64_t container_bytes = 0;
+    // Tiles that did not come back Ok (BakeOptions::keep_going only; 0
+    // otherwise, since the first failure ends the bake).
+    std::uint64_t failed = 0;
 };
 
 struct BakeLayerReport {
@@ -56,6 +67,13 @@ struct BakeLayerReport {
     std::vector<BakeLevelReport> levels;
     std::uint64_t tiles_total = 0;
     std::uint64_t container_bytes_total = 0;
+    std::uint64_t failed_total = 0;
+};
+struct BakeFailure {
+    std::string layer;
+    int level = 0;
+    TileKey key;
+    std::string message; // Server::tile()'s own status message
 };
 
 struct BakeReport {
@@ -70,6 +88,10 @@ struct BakeReport {
     std::string release_id_hex;
     // In BakeOptions::layers order.
     std::vector<BakeLayerReport> layers;
+    // BakeOptions::keep_going only: every failed tile, in bake order (layer,
+    // level, then the level's task order), so the list is the same for any
+    // `jobs`.
+    std::vector<BakeFailure> failures;
 };
 
 // Bakes every tile of `options.layers` at levels [min_level, max_level] of

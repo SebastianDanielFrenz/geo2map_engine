@@ -183,3 +183,88 @@ TEST_CASE("bake: --jobs 1 and --jobs 8 produce byte-identical derived stores (in
     CHECK(hash_j1->all == hash_j8->all);
     CHECK(hash_j1->per_layer == hash_j8->per_layer);
 }
+
+TEST_CASE("bake: keep_going records failed tiles, bakes the rest, and is the same for any jobs", "[import][bake]") {
+    TempDir dir("bake_keep_going");
+    std::unique_ptr<TileStore> sources = open_store(dir, "sources");
+    const std::string scope = "g22_bake_fixture";
+
+    Result<ResolvedRegion> region = resolve_fixture_region();
+    REQUIRE(region.ok());
+    Result<dgm1::Catalog> catalog = dgm1::Catalog::open({fixtures_dir() + "/dgm1/PKT_fixture.zip"});
+    REQUIRE(catalog.ok());
+    StoreSink sink(*sources, scope, /*pin=*/true);
+    Result<DemImportReport> imported = import_dem(*region, *catalog, sink, scope, DemImportOptions{});
+    REQUIRE(imported.ok());
+
+    BakeOptions options;
+    options.layers = {"g2m.terrain.height"};
+    options.min_level = 0;
+    options.max_level = 6;
+    options.jobs = 4;
+
+    // The clean bake: the tile count every level must split into baked + failed.
+    std::unique_ptr<TileStore> derived_clean = open_store(dir, "derived_clean");
+    Result<BakeReport> clean = bake(*sources, *derived_clean, scope, options);
+    REQUIRE(clean.ok());
+    REQUIRE(clean->layers.size() == 1);
+    CHECK(clean->layers[0].failed_total == 0);
+    CHECK(clean->failures.empty());
+
+    // Break one source DEM tile: its body no longer decodes, so every derived tile that reads it fails.
+    Result<std::vector<TileIndexEntry>> index = sources->index(scope);
+    REQUIRE(index.ok());
+    REQUIRE_FALSE(index->empty());
+    const TileAddress broken{scope, index->front().layer, index->front().key};
+    Result<std::optional<StoredTile>> stored = sources->get(broken);
+    REQUIRE(stored.ok());
+    REQUIRE(stored->has_value());
+    const std::vector<std::uint8_t> junk = {0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04};
+    REQUIRE(sources->put(broken, (*stored)->header, junk, /*pin=*/true).ok());
+
+    // Without keep_going the first failure ends the bake (the old behaviour).
+    std::unique_ptr<TileStore> derived_stop = open_store(dir, "derived_stop");
+    Result<BakeReport> stopped = bake(*sources, *derived_stop, scope, options);
+    REQUIRE_FALSE(stopped.ok());
+
+    options.keep_going = true;
+    std::unique_ptr<TileStore> derived_j1 = open_store(dir, "derived_kg_j1");
+    std::unique_ptr<TileStore> derived_j8 = open_store(dir, "derived_kg_j8");
+    options.jobs = 1;
+    Result<BakeReport> kg1 = bake(*sources, *derived_j1, scope, options);
+    options.jobs = 8;
+    Result<BakeReport> kg8 = bake(*sources, *derived_j8, scope, options);
+    REQUIRE(kg1.ok());
+    REQUIRE(kg8.ok());
+    REQUIRE(kg1->layers.size() == 1);
+    const BakeLayerReport& l1 = kg1->layers[0];
+    CHECK(l1.failed_total > 0);
+    CHECK(l1.tiles_total > 0);
+    CHECK(l1.failed_total == kg1->failures.size());
+    CHECK(l1.tiles_total + l1.failed_total == clean->layers[0].tiles_total);
+    REQUIRE(l1.levels.size() == clean->layers[0].levels.size());
+    for (std::size_t i = 0; i < l1.levels.size(); ++i) {
+        CAPTURE(i);
+        CHECK(l1.levels[i].tiles + l1.levels[i].failed == clean->layers[0].levels[i].tiles);
+    }
+    for (const BakeFailure& f : kg1->failures) {
+        CHECK(f.layer == "g2m.terrain.height");
+        CHECK(f.key.level == f.level);
+        CHECK_FALSE(f.message.empty());
+    }
+
+    // Same failures, same order, same baked tiles for any jobs.
+    CHECK(kg1->release_id_hex == kg8->release_id_hex);
+    REQUIRE(kg1->failures.size() == kg8->failures.size());
+    for (std::size_t i = 0; i < kg1->failures.size(); ++i) {
+        CAPTURE(i);
+        CHECK(kg1->failures[i].key == kg8->failures[i].key);
+        CHECK(kg1->failures[i].level == kg8->failures[i].level);
+        CHECK(kg1->failures[i].message == kg8->failures[i].message);
+    }
+    Result<IndexHash> h1 = index_hash(*derived_j1, kg1->release_id_hex);
+    Result<IndexHash> h8 = index_hash(*derived_j8, kg8->release_id_hex);
+    REQUIRE(h1.ok());
+    REQUIRE(h8.ok());
+    CHECK(h1->all == h8->all);
+}
