@@ -2,14 +2,20 @@
 // 2.1/2.2, vault G2M-037). Synthetic stars on +x, one-way trunks and links unless a test says otherwise.
 //
 // Recorded sabotages (2026-11-22; each makes the named tests fail, then reverted):
-//   S1 road_lane_graph.cpp Matcher::turn_cost returns 0 (tags ignored)                          -> L4 fails
-//   S2 order_side sorts by cross ascending (multi side right to left)                            -> L2, L4, L5, L5b fail
-//   S3 the roles' first_wins compares `linked` the wrong way round                               -> L2, L4, L5, L6 fail
+//   S1 road_lane_graph.cpp Matcher::turn_cost's angle rule returns 0 (tags ignored)              -> L4 fails (R1b: fallback section)
+//   S2 order_side sorts by cross ascending (multi side right to left)                            -> L2, L4, L5, L5b, L11 fail
+//   S3 the roles' first_wins compares `linked` the wrong way round                               -> L10 fails (R1b; was L2, L4, L5, L6)
 //   S4 match_node_lanes: no at-grade test for two-way arms (only two in and two out arms)          -> L8 fails
 //   S5 the roles ignore ref continuity (Score::ref always false)                                 -> L5b fails
 //   S6 Matcher::before ignores the move-sequence tie-break (cost only, the first candidate stays)  -> L9 fails
 //   S7 loader: the source prefix check removed                                                   -> the loader test fails
-//   S8 a fork allows `through` on the straightest out arm only (the M2 finding, see the R1 report)   -> L4 fails
+//   S8 a fork allows `through` on the straightest out arm only (the M2 finding, see the R1 report)   -> L4 fails (fallback section)
+// R1b (2026-11-22):
+//   S9  roles: class continuity removed                                                          -> L10 fails
+//   S10 roles: direction decides at any deflection difference (margin ignored)                   -> L10 fails
+//   S11 the ordinal turn rule never applies (angle rule only)                                    -> L4 fails (ordinal section)
+//   S12 no row: a fork / merge is matched on the free placement                                  -> L4, L11 fail
+//   S13 begin_end_link_factor_percent ignored (full price for link lanes)                        -> L11 fails
 // A flipped reference normal is not a sabotage the matcher can see: it mirrors every lane of every arm about the node (an
 // isometry), so no link cost changes.
 #include "road_fixture.h"
@@ -163,9 +169,13 @@ TEST_CASE("L4 lane graph: a fork 3->2+1 with turn:lanes", "[layer][lane_graph][r
             {way(11, {1, 2}, with(oneway(2), {{"turn:lanes", "through|slight_right"}})), way(10, {2, 3}, oneway(2)),
              way(12, {2, 4}, oneway(1, "trunk_link"))});
         const auto r = match(g, 2);
-        CHECK(has(r, 11, 0, 10, 0, LaneLinkKind::Continue));
         CHECK(has(r, 11, 1, 12, 0, LaneLinkKind::Continue));
-        CHECK(has(r, 0, 0, 10, 1, LaneLinkKind::Begin));
+        CHECK(count(r, LaneLinkKind::Begin) == 1);
+        // R1b row model: which through lane begins is decided by the row alignment, not by geometry. Right edges equal costs one
+        // Begin (5000); left edges equal costs one Begin plus 3.5 m of lateral shift on the link lane (8500). So the through's LEFT
+        // lane begins - a widening on the left, which German design rarely builds (reported in the R1b report).
+        CHECK(has(r, 0, 0, 10, 0, LaneLinkKind::Begin));
+        CHECK(has(r, 11, 0, 10, 1, LaneLinkKind::Continue));
         const auto u = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {150, -12}}},
             {way(11, {1, 2}, oneway(2)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
         const auto ru = match(u, 2);
@@ -182,8 +192,43 @@ TEST_CASE("L4 lane graph: a fork 3->2+1 with turn:lanes", "[layer][lane_graph][r
         CHECK(has(r, 11, 0, 12, 0, LaneLinkKind::Continue));
         CHECK(has(r, 11, 1, 10, 0, LaneLinkKind::Continue));
         CHECK(has(r, 11, 2, 10, 1, LaneLinkKind::Continue));
-        CHECK(lane_graph_class_name(r) == "fork.drop");
-        CHECK(role(r, 10) == CarriagewayRole::Primary);
+        // R1b roles: same class, no ref, the 1-lane branch is 12 deg straighter (>= role_deflection_margin_deg): it is primary
+        CHECK(role(r, 12) == CarriagewayRole::Primary);
+        CHECK(role(r, 10) == CarriagewayRole::Secondary);
+    }
+    SECTION("fallback to the angle rule: one token group for two arms, through allowed on every arm within turn_through_max_deg") {
+        // through|through|through: one group, two out arms -> the angle rule; the 2-lane branch bends 12 deg beside a straight 1-lane
+        // branch and still allows `through` (46f38c1).
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, -42}}, {4, {200, 0}}},
+            {way(11, {1, 2}, with(oneway(3, "motorway_link"), {{"turn:lanes", "through|through|through"}})),
+             way(10, {2, 3}, oneway(2, "motorway_link")), way(12, {2, 4}, oneway(1, "motorway_link"))});
+        const auto r = match(g, 2);
+        CHECK(has(r, 11, 0, 12, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 11, 1, 10, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 11, 2, 10, 1, LaneLinkKind::Continue));
+        CHECK(r.cost < 1000);
+    }
+    SECTION("fallback to the angle rule: three token groups for two arms, slight_right goes to the arm right of the straightest") {
+        // through;slight_left|slight_right on 2 -> 2+1: three groups, two arms -> the angle rule. Untagged, the row would continue both
+        // lanes into the through carriageway and begin the link lane.
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {150, -12}}},
+            {way(11, {1, 2}, with(oneway(2), {{"turn:lanes", "through;slight_left|slight_right"}})), way(10, {2, 3}, oneway(2)),
+             way(12, {2, 4}, oneway(1, "trunk_link"))});
+        const auto r = match(g, 2);
+        CHECK(has(r, 11, 1, 12, 0, LaneLinkKind::Continue));
+        CHECK(count(r, LaneLinkKind::Begin) == 1);
+    }
+    SECTION("ordinal tokens: slight_right|slight_right;right|right at a 3 -> 2+1 fork, both branches bending right") {
+        // German fork marking is relative: slight_right for the left branch, right for the right branch. Two groups, two arms: group 1
+        // (slight_right) is the left branch, group 2 (right) the right branch, the middle lane may take either.
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, -30}}, {4, {150, -60}}},
+            {way(11, {1, 2}, with(oneway(3, "trunk_link"), {{"turn:lanes", "slight_right|slight_right;right|right"}})),
+             way(10, {2, 3}, oneway(2, "trunk_link")), way(12, {2, 4}, oneway(1, "trunk_link"))});
+        const auto r = match(g, 2);
+        CHECK(has(r, 11, 0, 10, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 11, 1, 10, 1, LaneLinkKind::Continue));
+        CHECK(has(r, 11, 2, 12, 0, LaneLinkKind::Continue));
+        CHECK(r.cost < 1000);
     }
 }
 
@@ -282,6 +327,52 @@ TEST_CASE("L8 lane graph: an at-grade crossing is flagged, Turn links only, no r
         CHECK(from10 == 2);   // lane 1 to the left arm (13, north), lane 2 through (11)
         CHECK(has(rh, 10, 0, 13, kLaneWholeArm, LaneLinkKind::Turn));
         CHECK(has(rh, 10, 1, 11, kLaneWholeArm, LaneLinkKind::Turn));
+    }
+}
+
+TEST_CASE("L10 lane graph roles (R1b): class, ref, direction beyond the margin, linked lanes", "[layer][lane_graph][roads]") {
+    SECTION("class continuity beats lane count and direction") {
+        // trunk 3 -> trunk 1 lane (12 deg right) + trunk_link 2 lanes (straight): the trunk keeps the primary role.
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, -42}}, {4, {200, 0}}},
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(1)), way(12, {2, 4}, oneway(2, "trunk_link"))});
+        const auto r = match(g, 2);
+        CHECK(count(r, LaneLinkKind::Continue) == 3);
+        CHECK(role(r, 10) == CarriagewayRole::Primary);
+        CHECK(role(r, 12) == CarriagewayRole::Secondary);
+    }
+    SECTION("direction decides only when the deflections differ by role_deflection_margin_deg, else the linked lanes") {
+        // trunk 3 -> trunk 2 lanes bending right + trunk 1 lane straight
+        for (const int dy : {-10, -35}) {   // about 3 deg (below the 5 deg margin) and 10 deg
+            const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, dy}}, {4, {200, 0}}},
+                {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1))});
+            const auto r = match(g, 2);
+            CAPTURE(dy);
+            CHECK(count(r, LaneLinkKind::Continue) == 3);
+            CHECK(role(r, dy == -10 ? 10 : 12) == CarriagewayRole::Primary);
+            CHECK(role(r, dy == -10 ? 12 : 10) == CarriagewayRole::Secondary);
+        }
+    }
+}
+
+TEST_CASE("L11 lane graph rows (R1b): a fork / merge is matched on one aligned row", "[layer][lane_graph][roads]") {
+    SECTION("2+2 -> 4: both in arms sit on the node point, the row continues every lane") {
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {-150, -12}}},
+            {way(10, {1, 2}, oneway(2, "motorway")), way(11, {2, 3}, oneway(4, "motorway")), way(12, {4, 2}, oneway(2, "motorway_link"))});
+        const auto r = match(g, 2);
+        CHECK(count(r, LaneLinkKind::Continue) == 4);
+        CHECK(r.links.size() == 4);
+        CHECK(has(r, 10, 0, 11, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 12, 1, 11, 3, LaneLinkKind::Continue));
+        CHECK(lane_graph_class_name(r) == "merge.add");
+    }
+    SECTION("a link lane ends at begin_end_link_factor_percent of the price") {
+        // 2 + link 1 -> 2: the link lane ends; the through lanes continue on the left-aligned row with no lateral offset.
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {-150, -12}}},
+            {way(10, {1, 2}, oneway(2)), way(11, {2, 3}, oneway(2)), way(12, {4, 2}, oneway(1, "trunk_link"))});
+        const auto r = match(g, 2);
+        const auto& lg = builtin_lane_graph_rules_de();
+        CHECK(has(r, 12, 0, 0, 0, LaneLinkKind::End));
+        CHECK(r.cost == static_cast<std::int64_t>(lg.cost_end) * lg.begin_end_link_factor_percent / 100);
     }
 }
 

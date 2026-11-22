@@ -17,6 +17,8 @@
     "turn_through_max_deg":{ "value": 30,   "source": "[assumed] at-grade nodes only: an out arm within this deflection is 'through' for turn:lanes" },
     "turn_slight_max_deg": { "value": 60,   "source": "[assumed] at-grade nodes only: up to this deflection an arm is 'slight'" },
     "turn_sharp_min_deg":  { "value": 135,  "source": "[assumed] at-grade nodes only: from this deflection an arm is 'sharp'" },
-    "margin_near_percent": { "value": 10,   "source": "[assumed] census only: a node whose runner-up costs at most this much more is reported as near" }
+    "margin_near_percent": { "value": 10,   "source": "[assumed] census only: a node whose runner-up costs at most this much more is reported as near" },
+    "role_deflection_margin_deg": { "value": 5, "source": "[assumed] roles (design 2.2, criterion 3): a branch counts as the straighter one only when it is at least this much straighter; below that the 10 m probe chord does not tell the branches apart reliably, so the lane count decides" },
+    "begin_end_link_factor_percent": { "value": 50, "source": "[assumed] at a fork or merge a lane of a *_link arm beside a non-link single arm begins or ends at half the price: a ramp lane that starts or tapers at the gore is the normal case, a through lane that does so is not" }
   }
 }

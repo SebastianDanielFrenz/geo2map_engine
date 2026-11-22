@@ -55,9 +55,25 @@ The unit is the lane and the paved surface, not the way. Five layers, each a pur
 ### 2.2 Carriageway roles (layer 2a)
 
 At a node with `Continue`/`Split`/`Join`/`Begin`/`End` links between one arm on one side and two arms on the other
-(a fork or a merge), exactly one of the two arms is **primary**: the one that carries more linked lanes; then ref
-continuity; then the smaller deflection; then the lower way id. The other arm is **secondary** at that node. At a plain
-join both ways are primary. Roles are per (way, end).
+(a fork or a merge), exactly one of the two arms is **primary**, chosen by the first criterion that tells them apart
+(R1b order):
+
+1. class continuity: the arm whose highway class equals the single arm's class (a `*_link` never beats a non-link
+   when the single arm is not a link);
+2. ref continuity;
+3. direction, only when the two deflections differ by at least `role_deflection_margin_deg`: the straighter one;
+4. more linked lanes;
+5. the smaller deflection;
+6. the lower way id.
+
+The other arm is **secondary** at that node. At a plain join both ways are primary. Roles are per (way, end).
+
+Matching at a fork or merge (R1b): the k arms of the multi side are one concatenated row of lanes (arms left to right,
+own widths, no gap), aligned against the single arm's lanes twice (left edges equal, right edges equal); the cheaper
+alignment wins. The arms' geometry enters only through their order. A lane of a `*_link` arm beside a non-link single
+arm begins or ends at `begin_end_link_factor_percent` of the price. turn:lanes at a fork are read ordinally: the
+distinct direction groups of the single arm's tokens in lane order (none / through = one group, merge_to_* none) go to
+the out arms left to right when their number equals k; otherwise the angle rule applies.
 
 ### 2.3 Shared surfaces (layer 2b)
 

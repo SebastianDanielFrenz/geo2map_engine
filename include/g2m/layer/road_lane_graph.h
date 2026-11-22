@@ -31,6 +31,8 @@ struct LaneGraphRules {
     std::int32_t max_lanes_per_side = 0;    // a flow with more lanes on one side is not matched (kLgTooManyLanes)
     std::int32_t turn_through_max_deg = 0, turn_slight_max_deg = 0, turn_sharp_min_deg = 0;   // at-grade turn classes
     std::int32_t margin_near_percent = 0;   // census only
+    std::int32_t role_deflection_margin_deg = 0;     // roles: direction decides only when the two deflections differ by this much
+    std::int32_t begin_end_link_factor_percent = 0;  // fork / merge: Begin / End price of a *_link arm's lane beside a non-link single arm
     ContentHash content_sha256{};           // of the file bytes
     friend bool operator==(const LaneGraphRules&, const LaneGraphRules&) = default;
 };

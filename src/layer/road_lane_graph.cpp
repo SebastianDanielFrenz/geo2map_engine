@@ -46,7 +46,8 @@ Result<LaneGraphRules> load_lane_graph_rules(std::span<const std::byte> bytes) {
     const auto* lg = rd.field(j, "root", "lane_graph"); if (!lg) return fail();
     if (!rd.keys(*lg, "lane_graph", {"direction_probe_m", "lateral_cost_per_m", "cost_begin", "cost_end", "cost_split", "cost_join",
             "cost_turn_mismatch", "cost_merge_continue", "cost_ref_mismatch", "cost_name_mismatch", "max_lanes_per_side",
-            "turn_through_max_deg", "turn_slight_max_deg", "turn_sharp_min_deg", "margin_near_percent"})) return fail();
+            "turn_through_max_deg", "turn_slight_max_deg", "turn_sharp_min_deg", "margin_near_percent", "role_deflection_margin_deg",
+            "begin_end_link_factor_percent"})) return fail();
     LaneGraphRules r;
     constexpr std::int64_t kCostMax = 1000000;
     if (!entry(rd, *lg, "direction_probe_m", 1, 500, r.direction_probe_m) || !entry(rd, *lg, "lateral_cost_per_m", 1, kCostMax, r.lateral_cost_per_m) ||
@@ -56,7 +57,9 @@ Result<LaneGraphRules> load_lane_graph_rules(std::span<const std::byte> bytes) {
         !entry(rd, *lg, "cost_ref_mismatch", 0, kCostMax, r.cost_ref_mismatch) || !entry(rd, *lg, "cost_name_mismatch", 0, kCostMax, r.cost_name_mismatch) ||
         !entry(rd, *lg, "max_lanes_per_side", 1, 64, r.max_lanes_per_side) ||
         !entry(rd, *lg, "turn_through_max_deg", 1, 89, r.turn_through_max_deg) || !entry(rd, *lg, "turn_slight_max_deg", 1, 179, r.turn_slight_max_deg) ||
-        !entry(rd, *lg, "turn_sharp_min_deg", 1, 179, r.turn_sharp_min_deg) || !entry(rd, *lg, "margin_near_percent", 0, 1000, r.margin_near_percent))
+        !entry(rd, *lg, "turn_sharp_min_deg", 1, 179, r.turn_sharp_min_deg) || !entry(rd, *lg, "margin_near_percent", 0, 1000, r.margin_near_percent) ||
+        !entry(rd, *lg, "role_deflection_margin_deg", 0, 90, r.role_deflection_margin_deg) ||
+        !entry(rd, *lg, "begin_end_link_factor_percent", 0, 100, r.begin_end_link_factor_percent))
         return fail();
     if (!(r.turn_through_max_deg < r.turn_slight_max_deg && r.turn_slight_max_deg < r.turn_sharp_min_deg)) {
         rd.fail("lane_graph: turn_through_max_deg < turn_slight_max_deg < turn_sharp_min_deg required"); return fail();
@@ -147,6 +150,12 @@ struct NodeLane {
     int arm = 0;                  // index into the arm list
     double x = 0, y = 0;          // world position of the lane centre at the node (m), the way's free placement
     std::uint16_t turn = 0;       // tagged turn bits (0: untagged)
+    std::uint16_t raw_turn = 0;   // tagged turn bits with `none` kept (0: untagged)
+    double u_free = 0;            // lateral position at the node, rightward in the travel direction (m), free placement
+    double width = 0;             // lane width at the node (m)
+    double u = 0;                 // lateral position the matcher uses in a row flow (the lane's place in the aligned row)
+    int idx = 0;                  // index on its side of the flow
+    std::int64_t be_cost = 0;     // its Begin (out lane) or End (in lane) price
 };
 struct Arm {
     RoadNodeArm arm;
@@ -211,8 +220,11 @@ bool read_arm(const RoadReferenceBuilder& builder, const RoadRules& road_rules, 
             l.lane = Lane{a.way_id, static_cast<std::uint8_t>(q[i].band), static_cast<std::uint8_t>(i), travel};
             l.arm = index;
             l.x = px + nx * q[i].centre_t; l.y = py + ny * q[i].centre_t;
+            l.u_free = travel == LaneDirection::Forward ? -q[i].centre_t : q[i].centre_t;
+            l.width = q[i].width_m;
             const auto& band = out.xs.bands[q[i].band];
             l.turn = band.provenance.turn == Provenance::Tagged ? q[i].turn : 0;
+            l.raw_turn = l.turn;
             if (l.turn == kTurnNone) l.turn = 0;
             dst.push_back(l);
         }
@@ -229,11 +241,13 @@ struct Flow {
     std::vector<NodeLane> in, out;
     int in_arms = 0, out_arms = 0;
     std::vector<std::uint16_t> allowed;   // per arm index: the turn tokens that allow sending a lane there (multi-out flows)
+    std::vector<std::uint64_t> lane_arms; // ordinal turn rule: per in lane the arms (bit = arm index) its tokens allow; empty: angle rule
     bool ref_terms = false;               // the other side has more than one arm: ref / name continuity counts
+    bool row = false;                     // fork / merge: lateral cost on the aligned 1-D row, not on the free placement
 };
 enum Move : std::uint8_t { kContinue = 0, kSplit = 1, kJoin = 2, kEnd = 3, kBegin = 4 };
 struct Cand { std::int64_t cost = 0; int pi = -1, pj = -1, prank = -1; std::uint8_t move = 0; bool valid = false; };
-struct FlowResult { std::vector<LaneLink> links; std::int64_t cost = 0, runner_up = -1; };
+struct FlowResult { std::vector<LaneLink> links; std::vector<std::uint8_t> moves; std::int64_t cost = 0, runner_up = -1; };
 
 class Matcher {
 public:
@@ -250,8 +264,8 @@ public:
                     if (i < n && j < m) relax(i + 1, j + 1, i, j, k, kContinue, c.cost + link_cost(f_.in[i], f_.out[j]));
                     if (i < n && j + 1 < m) relax(i + 1, j + 2, i, j, k, kSplit, c.cost + split_cost(f_.in[i], f_.out[j], f_.out[j + 1]));
                     if (i + 1 < n && j < m) relax(i + 2, j + 1, i, j, k, kJoin, c.cost + join_cost(f_.in[i], f_.in[i + 1], f_.out[j]));
-                    if (i < n) relax(i + 1, j, i, j, k, kEnd, c.cost + r_.cost_end);
-                    if (j < m) relax(i, j + 1, i, j, k, kBegin, c.cost + r_.cost_begin);
+                    if (i < n) relax(i + 1, j, i, j, k, kEnd, c.cost + f_.in[i].be_cost);
+                    if (j < m) relax(i, j + 1, i, j, k, kBegin, c.cost + f_.out[j].be_cost);
                 }
         FlowResult out;
         const auto& fin = cell(n, m);
@@ -268,6 +282,7 @@ public:
         std::reverse(steps.begin(), steps.end());
         for (const auto& s : steps) {
             const int a = s[0], b = s[1];
+            out.moves.push_back(static_cast<std::uint8_t>(s[2]));
             switch (s[2]) {
             case kContinue: out.links.push_back({f_.in[a].lane, f_.out[b].lane, LaneLinkKind::Continue}); break;
             case kSplit: out.links.push_back({f_.in[a].lane, f_.out[b].lane, LaneLinkKind::Split});
@@ -286,9 +301,26 @@ private:
         const double dx = ax - bx, dy = ay - by;
         return static_cast<std::int64_t>(std::sqrt(dx * dx + dy * dy) * static_cast<double>(r_.lateral_cost_per_m) + 0.5);
     }
+    std::int64_t lateral_u(double a, double b) const {
+        return static_cast<std::int64_t>(std::abs(a - b) * static_cast<double>(r_.lateral_cost_per_m) + 0.5);
+    }
+    // Lateral distance of a lane to a lane, of a lane to the middle of two (Split), of the middle of two to a lane (Join).
+    std::int64_t lat1(const NodeLane& a, const NodeLane& b) const { return f_.row ? lateral_u(a.u, b.u) : lateral(a.x, a.y, b.x, b.y); }
+    std::int64_t lat_split(const NodeLane& a, const NodeLane& b, const NodeLane& c) const {
+        return f_.row ? lateral_u(a.u, (b.u + c.u) / 2) : lateral(a.x, a.y, (b.x + c.x) / 2, (b.y + c.y) / 2);
+    }
+    std::int64_t lat_join(const NodeLane& a, const NodeLane& b, const NodeLane& c) const {
+        return f_.row ? lateral_u((a.u + b.u) / 2, c.u) : lateral((a.x + b.x) / 2, (a.y + b.y) / 2, c.x, c.y);
+    }
     // turn:lanes of the in lane against the arm it is sent to (only where the flow has more than one out arm).
     std::int64_t turn_cost(const NodeLane& a, const NodeLane& b) const {
-        if (f_.out_arms < 2 || a.turn == 0) return 0;
+        if (f_.out_arms < 2) return 0;
+        if (!f_.lane_arms.empty()) {   // ordinal rule
+            const std::uint64_t mask = f_.lane_arms[static_cast<std::size_t>(a.idx)];
+            if (mask == 0) return 0;
+            return ((mask >> b.arm) & 1u) ? 0 : r_.cost_turn_mismatch;
+        }
+        if (a.turn == 0) return 0;
         const std::uint16_t dir = static_cast<std::uint16_t>(a.turn & ~(kMergeTokens | kTurnReverse | kTurnNone));
         if (dir == 0) return 0;
         return (dir & f_.allowed[static_cast<std::size_t>(b.arm)]) ? 0 : r_.cost_turn_mismatch;
@@ -303,14 +335,14 @@ private:
     }
     std::int64_t merge_cost(const NodeLane& a) const { return (a.turn & kMergeTokens) ? r_.cost_merge_continue : 0; }
     std::int64_t link_cost(const NodeLane& a, const NodeLane& b) const {
-        return lateral(a.x, a.y, b.x, b.y) + turn_cost(a, b) + ref_cost(a, b) + merge_cost(a);
+        return lat1(a, b) + turn_cost(a, b) + ref_cost(a, b) + merge_cost(a);
     }
     std::int64_t split_cost(const NodeLane& a, const NodeLane& b, const NodeLane& c) const {
-        return r_.cost_split + lateral(a.x, a.y, (b.x + c.x) / 2, (b.y + c.y) / 2) + turn_cost(a, b) + turn_cost(a, c) + ref_cost(a, b) +
+        return r_.cost_split + lat_split(a, b, c) + turn_cost(a, b) + turn_cost(a, c) + ref_cost(a, b) +
                ref_cost(a, c) + merge_cost(a);
     }
     std::int64_t join_cost(const NodeLane& a, const NodeLane& b, const NodeLane& c) const {
-        return r_.cost_join + lateral((a.x + b.x) / 2, (a.y + b.y) / 2, c.x, c.y) + turn_cost(a, c) + turn_cost(b, c) + ref_cost(a, c) + ref_cost(b, c);
+        return r_.cost_join + lat_join(a, b, c) + turn_cost(a, c) + turn_cost(b, c) + ref_cost(a, c) + ref_cost(b, c);
     }
     // The move sequence from the origin to (i, j, k), oldest first (for the tie-break).
     std::vector<std::uint8_t> path(int i, int j, int k) {
@@ -339,6 +371,54 @@ private:
 };
 
 double cross(double ax, double ay, double bx, double by) { return ax * by - ay * bx; }
+
+bool is_link(const Arm& a) {
+    const std::string_view hw = way_tag(*a.way, "highway");
+    return hw.size() > 5 && hw.substr(hw.size() - 5) == "_link";
+}
+
+// The ordinal turn rule at a fork (one in arm, k >= 2 out arms ordered left to right). The direction groups of the in lanes' tagged
+// tokens, in lane order (within a lane left to right: sharp_left, left, slight_left, straight, slight_right, right, sharp_right; none
+// and through are one group "straight"; merge_to_* and reverse are no direction). When there are exactly k groups, group i belongs to
+// out arm i and each lane may go to the arms of its groups (bit = arm index). Otherwise empty: the angle rule applies.
+std::vector<std::uint64_t> ordinal_lane_arms(const std::vector<NodeLane>& in, const std::vector<int>& outs, std::size_t arm_count) {
+    static constexpr std::array<std::uint16_t, 7> kGroups = {kTurnSharpLeft, kTurnLeft, kTurnSlightLeft, kTurnThrough | kTurnNone,
+                                                             kTurnSlightRight, kTurnRight, kTurnSharpRight};
+    if (arm_count > 64) return {};
+    std::vector<int> order;   // group index (into kGroups) by first appearance
+    for (const auto& l : in)
+        for (std::size_t r = 0; r < kGroups.size(); ++r)
+            if ((l.raw_turn & kGroups[r]) && std::find(order.begin(), order.end(), static_cast<int>(r)) == order.end())
+                order.push_back(static_cast<int>(r));
+    if (order.size() != outs.size()) return {};
+    std::vector<std::uint64_t> masks(in.size(), 0);
+    for (std::size_t i = 0; i < in.size(); ++i)
+        for (std::size_t g = 0; g < order.size(); ++g)
+            if (in[i].raw_turn & kGroups[static_cast<std::size_t>(order[g])])
+                masks[i] |= std::uint64_t{1} << static_cast<unsigned>(outs[g]);
+    return masks;
+}
+
+// A fork / merge row (design 2.1, R1b): the multi side's lanes are laid out as one row, its arms left to right with their own widths and
+// no gap, and aligned against the single arm's row (its lanes at their free lateral positions) with the left edges (left = true) or the
+// right edges equal. Geometry of the multi side enters only through the arm order.
+void row_place(Flow& f, bool left) {
+    const bool fork = f.in_arms == 1;
+    auto& single = fork ? f.in : f.out;
+    auto& multi = fork ? f.out : f.in;
+    double lo = 0, hi = 0;
+    for (std::size_t i = 0; i < single.size(); ++i) {
+        auto& l = single[i];
+        l.u = l.u_free;
+        const double a = l.u - l.width / 2, b = l.u + l.width / 2;
+        if (i == 0 || a < lo) lo = a;
+        if (i == 0 || b > hi) hi = b;
+    }
+    double total = 0;
+    for (const auto& l : multi) total += l.width;
+    double at = left ? lo : hi - total;
+    for (auto& l : multi) { l.u = at + l.width / 2; at += l.width; }
+}
 
 // The arms of a multi-arm side, left to right as seen along the reference direction (dx, dy): an arm whose probe point lies further
 // left comes first; ties by way id, then ref.
@@ -454,6 +534,22 @@ NodeLaneGraph match_node_lanes(const RoadReferenceBuilder& builder, std::int64_t
                 if (k > straight || k + 1 == outs.size()) bits |= kRightFamily;
                 f.allowed[static_cast<std::size_t>(outs[k])] = bits;
             }
+            if (ins.size() == 1) f.lane_arms = ordinal_lane_arms(f.in, outs, arms.size());
+        }
+        for (std::size_t i = 0; i < f.in.size(); ++i) { f.in[i].idx = static_cast<int>(i); f.in[i].be_cost = rules.cost_end; }
+        for (std::size_t j = 0; j < f.out.size(); ++j) { f.out[j].idx = static_cast<int>(j); f.out[j].be_cost = rules.cost_begin; }
+        // A fork or merge: one arm on one side, k >= 2 on the other. The lateral cost runs on one row (row_place), and a lane of a *_link
+        // arm beside a non-link single arm begins / ends at begin_end_link_factor_percent of the price.
+        if ((ins.size() == 1 && outs.size() >= 2) || (outs.size() == 1 && ins.size() >= 2)) {
+            f.row = true;
+            const bool fork = ins.size() == 1;
+            const Arm& single = arms[static_cast<std::size_t>(fork ? ins.front() : outs.front())];
+            if (!is_link(single)) {
+                auto& multi = fork ? f.out : f.in;
+                for (auto& l : multi)
+                    if (is_link(arms[static_cast<std::size_t>(l.arm)]))
+                        l.be_cost = l.be_cost * rules.begin_end_link_factor_percent / 100;
+            }
         }
         flows.push_back(std::move(f));
     };
@@ -482,9 +578,23 @@ NodeLaneGraph match_node_lanes(const RoadReferenceBuilder& builder, std::int64_t
             g.flags |= kLgTooManyLanes; return g;
         }
     std::int64_t alt = -1;
-    for (const auto& f : flows) {
+    for (auto& f : flows) {
         if (f.in.empty() || f.out.empty()) g.flags |= kLgOneSideEmpty;
-        add_flow_result(g, Matcher(f, arms, rules).run(), alt);
+        if (!f.row || f.in.empty() || f.out.empty()) { add_flow_result(g, Matcher(f, arms, rules).run(), alt); continue; }
+        // Two alignments of the multi side's row against the single arm's row: left edges equal, right edges equal. The cheaper wins
+        // (equal cost: the smaller move sequence, then the left alignment). The runner-up is the cheapest other assignment of either.
+        row_place(f, true);
+        FlowResult a = Matcher(f, arms, rules).run();
+        row_place(f, false);
+        FlowResult b = Matcher(f, arms, rules).run();
+        const bool a_wins = a.cost != b.cost ? a.cost < b.cost : a.moves <= b.moves;
+        FlowResult& best = a_wins ? a : b;
+        const FlowResult& other = a_wins ? b : a;
+        const auto lower = [](std::int64_t x, std::int64_t y) { return x < 0 ? y : y < 0 ? x : std::min(x, y); };
+        std::int64_t ru = lower(best.runner_up, other.runner_up);
+        if (other.links != best.links) ru = lower(ru, other.cost);
+        best.runner_up = ru;
+        add_flow_result(g, best, alt);
     }
     g.runner_up_cost = alt < 0 ? -1 : g.cost + alt;
 
@@ -499,8 +609,10 @@ NodeLaneGraph match_node_lanes(const RoadReferenceBuilder& builder, std::int64_t
     const std::vector<int>& pair = fork ? out_side : in_side;
     const Arm& s = arms[static_cast<std::size_t>(single)];
     const double sdx = fork ? -s.ux : s.ux, sdy = fork ? -s.uy : s.uy;   // the single arm's motion direction
-    struct Score { int linked = 0; bool ref = false; double dot = 0; std::int64_t way = 0; std::uint32_t ref_index = 0; };
+    struct Score { int cls = 0; int linked = 0; bool ref = false; double defl = 0; std::int64_t way = 0; std::uint32_t ref_index = 0; };
     std::array<Score, 2> sc{};
+    const std::string_view single_hw = way_tag(*s.way, "highway");
+    const bool single_link = is_link(s);
     for (int k = 0; k < 2; ++k) {
         const Arm& p = arms[static_cast<std::size_t>(pair[static_cast<std::size_t>(k)])];
         for (const auto& l : g.links) {
@@ -512,14 +624,22 @@ NodeLaneGraph match_node_lanes(const RoadReferenceBuilder& builder, std::int64_t
         sc[static_cast<std::size_t>(k)].ref = !p.ref.empty() && !s.ref.empty() && shares_value(p.ref, s.ref);
         // motion direction of the pair arm: arriving arms move toward the node (-u), leaving arms away from it (+u)
         const double pdx = fork ? p.ux : -p.ux, pdy = fork ? p.uy : -p.uy;
-        sc[static_cast<std::size_t>(k)].dot = pdx * sdx + pdy * sdy;
+        sc[static_cast<std::size_t>(k)].defl = det::acos(std::clamp(pdx * sdx + pdy * sdy, -1.0, 1.0)) * 180.0 / det::kPi;
         sc[static_cast<std::size_t>(k)].way = p.arm.way_id;
         sc[static_cast<std::size_t>(k)].ref_index = p.arm.ref;
+        // class continuity: 2 the single arm's highway class, 1 another class (never a *_link beside a non-link single arm), 0 that link
+        const std::string_view hw = way_tag(*p.way, "highway");
+        sc[static_cast<std::size_t>(k)].cls = (!hw.empty() && hw == single_hw) ? 2 : (single_link || !is_link(p)) ? 1 : 0;
     }
-    const auto first_wins = [](const Score& a, const Score& b) {
-        if (a.linked != b.linked) return a.linked > b.linked;
+    // Design 2.2 (R1b): class continuity, ref continuity, direction when the deflections differ by role_deflection_margin_deg, more
+    // linked lanes, smaller deflection, lower way id.
+    const double margin = static_cast<double>(rules.role_deflection_margin_deg);
+    const auto first_wins = [margin](const Score& a, const Score& b) {
+        if (a.cls != b.cls) return a.cls > b.cls;
         if (a.ref != b.ref) return a.ref;
-        if (a.dot != b.dot) return a.dot > b.dot;
+        if (std::abs(a.defl - b.defl) >= margin) return a.defl < b.defl;
+        if (a.linked != b.linked) return a.linked > b.linked;
+        if (a.defl != b.defl) return a.defl < b.defl;
         if (a.way != b.way) return a.way < b.way;
         return a.ref_index < b.ref_index;
     };
