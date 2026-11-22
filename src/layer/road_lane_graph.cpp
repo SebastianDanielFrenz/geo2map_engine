@@ -399,10 +399,12 @@ std::vector<std::uint64_t> ordinal_lane_arms(const std::vector<NodeLane>& in, co
     return masks;
 }
 
-// A fork / merge row (design 2.1, R1b): the multi side's lanes are laid out as one row, its arms left to right with their own widths and
-// no gap, and aligned against the single arm's row (its lanes at their free lateral positions) with the left edges (left = true) or the
-// right edges equal. Geometry of the multi side enters only through the arm order.
-void row_place(Flow& f, bool left) {
+// A fork / merge row (design 2.1, R1c): the single arm's lanes keep their free lateral positions; the multi side's arms are laid out as
+// lane blocks (each arm's lanes with their own widths, no gap inside a block). The outer pavement edges run on: the leftmost arm's block
+// is left-aligned to the single row (left edges equal), the rightmost arm's block right-aligned (right edges equal), and a middle arm's
+// block offset is interpolated linearly between those two by arm index. Blocks may overlap or leave a gap, so the extra width opens at
+// the split. Geometry of the multi side enters only through the arm order. The multi side's lanes are in arm order, left to right.
+void row_place(Flow& f) {
     const bool fork = f.in_arms == 1;
     auto& single = fork ? f.in : f.out;
     auto& multi = fork ? f.out : f.in;
@@ -414,10 +416,23 @@ void row_place(Flow& f, bool left) {
         if (i == 0 || a < lo) lo = a;
         if (i == 0 || b > hi) hi = b;
     }
-    double total = 0;
-    for (const auto& l : multi) total += l.width;
-    double at = left ? lo : hi - total;
-    for (auto& l : multi) { l.u = at + l.width / 2; at += l.width; }
+    // Blocks: [first lane, end) per arm, in the order the lanes appear.
+    std::size_t blocks[64][2];
+    double block_width[64];
+    std::size_t k = 0;
+    for (std::size_t i = 0; i < multi.size(); ++i) {
+        if (k == 0 || multi[i].arm != multi[blocks[k - 1][0]].arm) {
+            if (k == 64) return;   // more arms than any node has; leave the lanes where they are
+            blocks[k][0] = i; block_width[k] = 0; ++k;
+        }
+        blocks[k - 1][1] = i + 1;
+        block_width[k - 1] += multi[i].width;
+    }
+    const double first = lo, last = hi - block_width[k - 1];
+    for (std::size_t b = 0; b < k; ++b) {
+        double at = k == 1 ? first : first + (last - first) * static_cast<double>(b) / static_cast<double>(k - 1);
+        for (std::size_t i = blocks[b][0]; i < blocks[b][1]; ++i) { multi[i].u = at + multi[i].width / 2; at += multi[i].width; }
+    }
 }
 
 // The arms of a multi-arm side, left to right as seen along the reference direction (dx, dy): an arm whose probe point lies further
@@ -581,20 +596,9 @@ NodeLaneGraph match_node_lanes(const RoadReferenceBuilder& builder, std::int64_t
     for (auto& f : flows) {
         if (f.in.empty() || f.out.empty()) g.flags |= kLgOneSideEmpty;
         if (!f.row || f.in.empty() || f.out.empty()) { add_flow_result(g, Matcher(f, arms, rules).run(), alt); continue; }
-        // Two alignments of the multi side's row against the single arm's row: left edges equal, right edges equal. The cheaper wins
-        // (equal cost: the smaller move sequence, then the left alignment). The runner-up is the cheapest other assignment of either.
-        row_place(f, true);
-        FlowResult a = Matcher(f, arms, rules).run();
-        row_place(f, false);
-        FlowResult b = Matcher(f, arms, rules).run();
-        const bool a_wins = a.cost != b.cost ? a.cost < b.cost : a.moves <= b.moves;
-        FlowResult& best = a_wins ? a : b;
-        const FlowResult& other = a_wins ? b : a;
-        const auto lower = [](std::int64_t x, std::int64_t y) { return x < 0 ? y : y < 0 ? x : std::min(x, y); };
-        std::int64_t ru = lower(best.runner_up, other.runner_up);
-        if (other.links != best.links) ru = lower(ru, other.cost);
-        best.runner_up = ru;
-        add_flow_result(g, best, alt);
+        // One layout of the multi side's lane blocks against the single arm's row (row_place); no alignment choice remains.
+        row_place(f);
+        add_flow_result(g, Matcher(f, arms, rules).run(), alt);
     }
     g.runner_up_cost = alt < 0 ? -1 : g.cost + alt;
 

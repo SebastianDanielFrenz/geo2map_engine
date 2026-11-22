@@ -16,6 +16,8 @@
 //   S11 the ordinal turn rule never applies (angle rule only)                                    -> L4 fails (ordinal section)
 //   S12 no row: a fork / merge is matched on the free placement                                  -> L4, L11 fail
 //   S13 begin_end_link_factor_percent ignored (full price for link lanes)                        -> L11 fails
+// R1c (2026-11-22):
+//   S14 row_place: every block left-aligned (the rightmost arm's block not right-aligned)         -> L4, L11 fail
 // A flipped reference normal is not a sabotage the matcher can see: it mirrors every lane of every arm about the node (an
 // isometry), so no link cost changes.
 #include "road_fixture.h"
@@ -171,11 +173,10 @@ TEST_CASE("L4 lane graph: a fork 3->2+1 with turn:lanes", "[layer][lane_graph][r
         const auto r = match(g, 2);
         CHECK(has(r, 11, 1, 12, 0, LaneLinkKind::Continue));
         CHECK(count(r, LaneLinkKind::Begin) == 1);
-        // R1b row model: which through lane begins is decided by the row alignment, not by geometry. Right edges equal costs one
-        // Begin (5000); left edges equal costs one Begin plus 3.5 m of lateral shift on the link lane (8500). So the through's LEFT
-        // lane begins - a widening on the left, which German design rarely builds (reported in the R1b report).
-        CHECK(has(r, 0, 0, 10, 0, LaneLinkKind::Begin));
-        CHECK(has(r, 11, 0, 10, 1, LaneLinkKind::Continue));
+        // R1c layout: the through block is left-aligned, the link block right-aligned, so the extra width opens at the split: the
+        // left lane continues, the through's interior lane (beside the split) begins.
+        CHECK(has(r, 11, 0, 10, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 0, 0, 10, 1, LaneLinkKind::Begin));
         const auto u = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {150, -12}}},
             {way(11, {1, 2}, oneway(2)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
         const auto ru = match(u, 2);
@@ -354,7 +355,29 @@ TEST_CASE("L10 lane graph roles (R1b): class, ref, direction beyond the margin, 
     }
 }
 
-TEST_CASE("L11 lane graph rows (R1b): a fork / merge is matched on one aligned row", "[layer][lane_graph][roads]") {
+TEST_CASE("L11 lane graph rows (R1c): a fork / merge is matched on one block layout", "[layer][lane_graph][roads]") {
+    SECTION("4 -> 2+2: the left block left-aligned, the right block right-aligned, every lane continues") {
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {150, -12}}},
+            {way(10, {1, 2}, oneway(4, "motorway")), way(11, {2, 3}, oneway(2, "motorway")), way(12, {2, 4}, oneway(2, "motorway_link"))});
+        const auto r = match(g, 2);
+        CHECK(count(r, LaneLinkKind::Continue) == 4);
+        CHECK(r.links.size() == 4);
+        CHECK(has(r, 10, 0, 11, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 10, 1, 11, 1, LaneLinkKind::Continue));
+        CHECK(has(r, 10, 2, 12, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 10, 3, 12, 1, LaneLinkKind::Continue));
+        CHECK(r.cost < 1000);   // only the narrower link lanes' small offset in the right-aligned block
+    }
+    SECTION("2 -> 2 + link 1: the through block sits on the single row, all Continue, the link lane begins") {
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {150, -12}}},
+            {way(10, {1, 2}, oneway(2)), way(11, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+        const auto r = match(g, 2);
+        const auto& lg = builtin_lane_graph_rules_de();
+        CHECK(has(r, 10, 0, 11, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 10, 1, 11, 1, LaneLinkKind::Continue));
+        CHECK(has(r, 0, 0, 12, 0, LaneLinkKind::Begin));
+        CHECK(r.cost == static_cast<std::int64_t>(lg.cost_begin) * lg.begin_end_link_factor_percent / 100);
+    }
     SECTION("2+2 -> 4: both in arms sit on the node point, the row continues every lane") {
         const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {-150, -12}}},
             {way(10, {1, 2}, oneway(2, "motorway")), way(11, {2, 3}, oneway(4, "motorway")), way(12, {4, 2}, oneway(2, "motorway_link"))});
@@ -366,7 +389,7 @@ TEST_CASE("L11 lane graph rows (R1b): a fork / merge is matched on one aligned r
         CHECK(lane_graph_class_name(r) == "merge.add");
     }
     SECTION("a link lane ends at begin_end_link_factor_percent of the price") {
-        // 2 + link 1 -> 2: the link lane ends; the through lanes continue on the left-aligned row with no lateral offset.
+        // 2 + link 1 -> 2: the link lane ends; the through block sits on the single row, its lanes continue with no lateral offset.
         const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {-150, -12}}},
             {way(10, {1, 2}, oneway(2)), way(11, {2, 3}, oneway(2)), way(12, {4, 2}, oneway(1, "trunk_link"))});
         const auto r = match(g, 2);

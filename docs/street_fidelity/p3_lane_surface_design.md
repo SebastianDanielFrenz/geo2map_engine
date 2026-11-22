@@ -51,6 +51,15 @@ The unit is the lane and the paved surface, not the way. Five layers, each a pur
 - An **at-grade junction** (the P2 junction rings, `road_junction.h`) is where the matcher finds crossing movements
   (links whose in and out arms are not both one-way continuations of each other). There the lane graph records `Turn`
   links and geometry stays with the junction builder, unchanged.
+- **Lateral layout at a fork or merge (R1c).** The lateral cost there does not use the free placement of the multi
+  side. The single arm's lanes keep their free lateral positions; each of the k arms on the other side is a block of
+  its lanes (own widths, no gap inside the block, arms ordered left to right). The outer pavement edges are
+  continuous and the extra width opens at the split: the leftmost block is left-aligned to the single row (left edges
+  equal), the rightmost block right-aligned (right edges equal), and a middle block's offset is interpolated
+  linearly between those two by arm index. Blocks may overlap or leave a gap. There is one layout and no alignment
+  choice; the arms' geometry enters only through their order. So 2 -> 2+1 with through|slight_right continues the
+  left lane, sends the right lane to the branch and begins the through's interior lane; 4 -> 2+2 continues every
+  lane; a carriageway of equal width with a one-lane link continues every lane and begins or ends the link lane.
 
 ### 2.2 Carriageway roles (layer 2a)
 
@@ -68,9 +77,7 @@ At a node with `Continue`/`Split`/`Join`/`Begin`/`End` links between one arm on 
 
 The other arm is **secondary** at that node. At a plain join both ways are primary. Roles are per (way, end).
 
-Matching at a fork or merge (R1b): the k arms of the multi side are one concatenated row of lanes (arms left to right,
-own widths, no gap), aligned against the single arm's lanes twice (left edges equal, right edges equal); the cheaper
-alignment wins. The arms' geometry enters only through their order. A lane of a `*_link` arm beside a non-link single
+At a fork or merge a lane of a `*_link` arm beside a non-link single
 arm begins or ends at `begin_end_link_factor_percent` of the price. turn:lanes at a fork are read ordinally: the
 distinct direction groups of the single arm's tokens in lane order (none / through = one group, merge_to_* none) go to
 the out arms left to right when their number equals k; otherwise the angle rule applies.
