@@ -21,7 +21,12 @@ Three defects at the A 66 lane add near 50.116392 / 8.535834 are the acceptance 
 
 - A1: a strip of edge falloff lies inside the pavement between the two continuing lanes and the off-ramp.
 - A2: opposite carriageway: the on-ramp carries solid lines into the lanes it joins.
-- A3: the north-west-bound carriageway is drawn with 3 lanes where it has 2.
+- A3: the B 8 north-west-bound carriageway at the A 66 / B 8 interchange (from the A 66 bridge north-west past the
+  Main-Taunus-Zentrum, where the on-ramp from the A 66 joins it) was reported as drawn with 3 lanes where it has 2. Checked
+  against the DOP20 imagery (2026-11-22, report r1 "M4b"): 2 lanes south of the ramp join and 3 for about 130 m north of it,
+  and every way is drawn with its tagged count, which matches the imagery. No way is drawn with more lanes than the ground
+  has, so A3 is withdrawn as an acceptance case. What remains is the taper position: lane 3 is narrowed over its last 60 m
+  where the imagery shows it at full width.
 
 ## 2. Model
 
