@@ -98,6 +98,20 @@ the out arms left to right when their number equals k; otherwise the angle rule 
   that is not open.
 - Past the nose both ways have their own full outer bands; the bands ramp in from the nose with the class taper.
 - A surface therefore has exactly one left and one right outer edge at every station.
+- **No partner on the own way (R2b, ruling Q2).** A secondary whose nearest primary end is another end of the same way
+  (a closed way, typically a roundabout ring tagged as one way, paired with itself at a node it passes) has no partner:
+  no interval, no claim, no dependency. Counted in the census as `SW-same`.
+- **Nose not reached within `shared_max_m` (R2b, ruling Q3).** Two cases, decided from the graph only:
+  - (a) **rejoin**: the secondary chain (the ways it continues into through plain joins) ends at a node of one of the
+    primary chain's ways. The whole secondary chain is then a **lane group** of the primary's surface: its facing side
+    is open over its full length, there is no nose, and it is one component with the primary chain (a collector lane or
+    a weaving lane beside the carriageway). The primary chain claims the shared length up to the secondary chain's
+    length. No `shared_max_m` claim.
+  - (b) **no rejoin** (a service road hugging a carriageway, a branch whose chain stops at a node that is not on the
+    primary chain): no shared surface. The node is built by the fallback (2.4; plain separate ribbons at that node) and
+    counted with reason `no_rejoin`. No `shared_max_m` claim.
+  The R2 rule (claim `shared_max_m` when the nose is not reached) is withdrawn: it tied 400 m of the primary to a way it
+  does not share pavement with.
 
 ### 2.4 Lateral placement (layer 3)
 
@@ -111,6 +125,10 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    lane boundary at the node is the mean of the two ways' free positions; each way reaches it with an offset knot at
    the node that decays over `relax_m_per_m * |offset|`, clamped to [`relax_min_m`, `relax_max_m`]. A `Begin`/`End`
    lane has width 0 at the node and its class taper length; a `Split`/`Join` lane has the partner's width at the node.
+   **Zero relax (R2b, ruling Q1):** a join claims relax 0 when every linked lane boundary on both sides matches within
+   `relax_zero_offset_mm` (0.5 mm, data) AND every linked lane's width matches within the same value; otherwise the clamp
+   applies as written (so a 1 mm mismatch still claims `relax_min_m`). The width test matters: two ways whose outer
+   boundaries agree but whose lane split differs still need a ramp.
 3. **Secondary end**: the secondary's lanes are placed against the primary carriageway's solved boundary: at the
    node each linked lane of the secondary lies on the lane it is linked to; from the node to the nose the secondary's
    facing lane edge follows the primary's outer lane edge plus the open gap its own reference gives, with the lateral
@@ -141,10 +159,22 @@ dependency must have a bounded, tile-independent extent.
   ends: its two ends are then independent.
 - A **component** is the set of way ends connected through nodes (always) and through unanchored ways. All ways of a
   component are solved together, in a fixed order (primaries before the secondaries that attach to them; ties by way
-  id; a cyclic attachment is broken at the lowest way id and counted).
-- Bounds, data: `component_max_ways`, `component_max_extent_m`. A component over either bound takes the fallback as a
-  whole. Because the component is a property of the graph, every tile that touches it computes the same component
-  and the same result, provided its dependency ring covers `component_max_extent_m` plus the profile margins.
+  id).
+- **Cycles (R2b ruling).** A cyclic attachment (secondary -> primary dependencies that form a cycle of two or more ways)
+  is broken at the cycle's **highest** way id: that way's secondary end(s) whose primary lies in the cycle are built by
+  the fallback at that node and counted with reason `cycle`. Deterministic, no role swap. A self-dependency (a way
+  paired with itself) cannot occur: it has no partner (2.3, Q2).
+- Bounds, data: `component_max_ways`, `component_max_extent_m`. A component over either bound, or one truncated by the
+  census window, takes the fallback as a whole and is counted (`over_ways`, `over_extent`, `truncated`); the bounds are
+  not changed to fit it. Because the component is a property of the graph, every tile that touches it computes the same
+  component and the same result, provided its dependency ring covers `component_max_extent_m` plus the profile margins.
+- **Ring discovery is R5 work.** A tile finds its components by walking the surface graph from the ways it holds,
+  through nodes and unanchored ways, out to `component_max_extent_m`, as extra discovery stages of the same form as the
+  tunnel walk. R3 solves components on a whole-region graph (census) and does not need the walk; R5 adds it with the
+  encoding-11 bake.
+- **Check T1 (R3).** At the B 8 lane drop of A3 (report r1, section "M4b"), a lane that `End`s at a node where the
+  imagery shows it at full width up to the nose must not taper earlier than its marking table says. R3 reports what it
+  draws there; it is not tuned to pass.
 - R2 measures the component size distribution on the home region (L2 x 442-467, y 5409-5453) before any geometry
   is written. Go when p100 fits a ring the bake can afford (today's context ring is the reference) and the fallback
   share is below 1 % of nodes; otherwise the bounds or the anchoring rule are revised first.

@@ -26,7 +26,8 @@
     "nose_step_m":            { "value": 5,    "source": "[assumed] station step of the nose search; finer than any lane-add taper, coarse enough to stay cheap" },
     "shared_max_m":           { "value": 400,  "source": "[assumed] the nose search gives up here: longer than the longest German exit lane (RAA ~250 m) with margin; not reached = a measurement finding, not a geometry" },
     "relax_m_per_m":          { "value": 12,   "source": "[assumed] a primary-primary boundary offset relaxes over 12 m per metre (about 1:12, between the lateral-shift tapers of de.json's classes)" },
-    "relax_min_m":            { "value": 30,   "source": "[assumed] the shortest relax a linked primary-primary end claims, clamped literally (also at zero offset; the census reports the zero-offset variant)" },
+    "relax_min_m":            { "value": 30,   "source": "[assumed] the shortest relax a linked primary-primary end claims when its lanes do not match (ROADS Q1, 2026-11-22: a matching join claims 0, see relax_zero_offset_mm)" },
+    "relax_zero_offset_mm":   { "value": 0.5,  "source": "[assumed] ROADS Q1 2026-11-22: a join claims no relax when every linked lane boundary on both sides and every linked lane width match within this; a plain split of one carriageway (bridge, tag change) then anchors its ways" },
     "relax_max_m":            { "value": 80,   "source": "[assumed] the longest relax: a 6.7 m offset at 12 m/m; larger offsets are tag errors, not designs" },
     "component_max_ways":     { "value": 64,   "source": "[assumed] go criterion: a surface component solved as one unit holds at most this many ways" },
     "component_max_extent_m": { "value": 1500, "source": "[assumed] go criterion: a component's claimed geometry fits a 1500 m bbox diagonal, about one L2 tile (1024 m) plus half a tile of context" }

@@ -54,17 +54,29 @@ Result<SurfacePlanRules> load_surface_plan_rules(std::span<const std::byte> byte
     if (format != "g2m.lane_graph_rules/1") return make_error(ErrorCode::Unsupported, "surface plan rules: format '" + format + "'");
     const auto* s = rd.field(j, "root", "surface"); if (!s) return fail();
     if (!rd.keys(*s, "surface", {"nose_gap_m", "nose_step_m", "shared_max_m", "relax_m_per_m", "relax_min_m", "relax_max_m",
-            "component_max_ways", "component_max_extent_m"})) return fail();
+            "relax_zero_offset_mm", "component_max_ways", "component_max_extent_m"})) return fail();
     SurfacePlanRules r;
     if (!real_entry(rd, *s, "nose_gap_m", 0.1, 50.0, r.nose_gap_m) || !int_entry(rd, *s, "nose_step_m", 1, 100, r.nose_step_m) ||
         !int_entry(rd, *s, "shared_max_m", 1, 5000, r.shared_max_m) || !int_entry(rd, *s, "relax_m_per_m", 0, 1000, r.relax_m_per_m) ||
         !int_entry(rd, *s, "relax_min_m", 0, 5000, r.relax_min_m) || !int_entry(rd, *s, "relax_max_m", 0, 5000, r.relax_max_m) ||
+        !real_entry(rd, *s, "relax_zero_offset_mm", 0.0, 100.0, r.relax_zero_offset_mm) ||
         !int_entry(rd, *s, "component_max_ways", 1, 100000, r.component_max_ways) ||
         !int_entry(rd, *s, "component_max_extent_m", 1, 1000000, r.component_max_extent_m))
         return fail();
     if (r.relax_min_m > r.relax_max_m) { rd.fail("surface: relax_min_m <= relax_max_m required"); return fail(); }
     r.content_sha256 = Sha256::of(bytes);
     return r;
+}
+const char* surface_fallback_name(SurfaceFallback f) {
+    switch (f) {
+    case SurfaceFallback::None: return "none";
+    case SurfaceFallback::NoRejoin: return "no_rejoin";
+    case SurfaceFallback::Cycle: return "cycle";
+    case SurfaceFallback::OverWays: return "over_ways";
+    case SurfaceFallback::OverExtent: return "over_extent";
+    case SurfaceFallback::Truncated: return "truncated";
+    }
+    return "?";
 }
 const SurfacePlanRules& builtin_surface_plan_rules_de() {
     static const SurfacePlanRules rules = [] {
@@ -103,7 +115,9 @@ double mm(std::int64_t v) { return static_cast<double>(v) / 1000.0; }
 // One 1 m sample of a chain walked away from a node: position, unit walk direction, the carriageway edges in the walk frame (t positive
 // left of the walk direction), and the way it lies on.
 struct Sample { double x = 0, y = 0, dx = 1, dy = 0, left = 0, right = 0; std::int64_t way = 0; };
-struct Chain { std::vector<Sample> s; bool fit_failed = false; };
+// stop_node: the node where the walk stopped at a join that is not plain, or at a dead end (0: stopped by the length limit or a
+// missing stretch).
+struct Chain { std::vector<Sample> s; bool fit_failed = false; std::int64_t stop_node = 0; };
 
 // The stretch of `way` that ends at `ref` on the node side.
 std::optional<RoadStretch> stretch_at(const RoadReferenceBuilder& b, std::int64_t way, std::uint32_t ref, bool leaves) {
@@ -180,11 +194,11 @@ Chain walk_chain(const RoadReferenceBuilder& b, const RoadRules& rr, const LaneG
         const auto st = stretch_at(b, way, ref, leaves);
         if (!st || !sample_stretch(b, rr, way, *st, leaves, limit, c)) break;
         if (static_cast<double>(c.s.size()) > limit) break;
-        const auto j = b.join(way, *st, /*end=*/leaves);
-        if (!j || !*j) break;
         const auto* w = find_way(b.graph(), way);
         const std::int64_t node = w->node_ids[leaves ? st->end_ref : st->start_ref];
-        if (!plain_join(graph_at(cache, b, node, rr, lg))) break;
+        const auto j = b.join(way, *st, /*end=*/leaves);
+        if (!j || !*j) { c.stop_node = node; break; }
+        if (!plain_join(graph_at(cache, b, node, rr, lg))) { c.stop_node = node; break; }
         way = (*j)->way_id; ref = (*j)->ref; leaves = (*j)->leaves_node;
     }
     return c;
@@ -211,12 +225,18 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
     }
     if (si < 0 || pi < 0) { r.no_partner = true; return r; }
     r.primary = side[static_cast<std::size_t>(pi)];
+    // Q2: the partner is another end of the secondary's own way (a closed way): no partner.
+    if (r.primary.way_id == sec.way_id) { r.same_way = true; r.no_partner = true; return r; }
     // Side order is left to right in travel; a fork walks with travel, a merge against it.
     r.secondary_left = fork ? si < pi : si > pi;
     const double max = static_cast<double>(rules.shared_max_m);
     const Chain cs = walk_chain(b, rr, lg, cache, sec.way_id, sec.ref, sec.leaves_node, max);
     const Chain cp = walk_chain(b, rr, lg, cache, r.primary.way_id, r.primary.ref, r.primary.leaves_node, max + 100.0);
     r.fit_failed = cs.fit_failed || cp.fit_failed;
+    r.secondary_chain_m = cs.s.empty() ? 0.0 : static_cast<double>(cs.s.size() - 1);
+    r.primary_chain_m = cp.s.empty() ? 0.0 : static_cast<double>(cp.s.size() - 1);
+    r.secondary_stop_node = cs.stop_node;
+    r.primary_stop_node = cp.stop_node;
     if (cs.s.empty() || cp.s.empty()) { r.no_partner = cs.s.empty() || cp.s.empty(); return r; }
     std::size_t at_p = 0;
     bool first = true;
@@ -239,6 +259,24 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
         first = false;
         at_p = best;
         if (gap >= rules.nose_gap_m) { r.reached = true; r.nose_m = d; break; }
+    }
+    if (!r.reached && cs.stop_node != 0 && cs.stop_node != r.node_id) {
+        // Q3: does the secondary chain end on the primary chain (a node of one of the primary chain's ways)?
+        std::vector<std::int64_t> pw;
+        for (const auto& q : cp.s) push_unique(pw, q.way);
+        for (const auto id : pw) {
+            const auto* w = find_way(b.graph(), id);
+            if (w && std::find(w->node_ids.begin(), w->node_ids.end(), cs.stop_node) != w->node_ids.end()) { r.rejoin = true; break; }
+        }
+        if (r.rejoin) {
+            r.rejoin_node = cs.stop_node;
+            r.rejoin_m = static_cast<double>(cs.s.size() - 1);
+            // the whole secondary chain; the primary chain up to the same station
+            for (const auto& q : cs.s) push_unique(r.secondary_ways, q.way);
+            const std::size_t np = std::min(cp.s.size() - 1, cs.s.size() - 1);
+            for (std::size_t k = 0; k <= np; ++k) push_unique(r.primary_ways, cp.s[k].way);
+            return r;
+        }
     }
     const std::size_t ns = std::min(cs.s.size() - 1, static_cast<std::size_t>(r.nose_m));
     for (std::size_t k = 0; k <= ns; ++k) push_unique(r.secondary_ways, cs.s[k].way);
@@ -327,194 +365,12 @@ SharedInterval measure_shared_interval(const RoadReferenceBuilder& builder, cons
     return measure(builder, graph, secondary, road_rules, lg_rules, rules, cache);
 }
 
-SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRules& rr, const LaneGraphRules& lg,
-                               const SurfacePlanRules& rules) {
-    SurfacePlan plan;
-    const RoadGraph& g = builder.graph();
-    // Nodes shared by two or more ways.
-    std::vector<std::pair<std::int64_t, std::int64_t>> nw;
-    for (const auto& w : g.ways) for (const auto id : w.node_ids) nw.push_back({id, w.osm_id});
-    std::sort(nw.begin(), nw.end());
-    nw.erase(std::unique(nw.begin(), nw.end()), nw.end());
-    std::vector<std::int64_t> shared;
-    for (std::size_t i = 1; i < nw.size(); ++i)
-        if (nw[i].first == nw[i - 1].first && (shared.empty() || shared.back() != nw[i].first)) shared.push_back(nw[i].first);
-    GraphCache cache;
-    for (const auto id : shared) graph_at(cache, builder, id, rr, lg);
-    plan.nodes_matched = shared.size();
 
-    // Way index: every way of the graph; claims per end.
-    const std::size_t nways = g.ways.size();
-    const auto way_index = [&](std::int64_t id) -> std::size_t {
-        const auto it = std::lower_bound(g.ways.begin(), g.ways.end(), id, [](const RoadGraphWay& w, std::int64_t v) { return w.osm_id < v; });
-        return static_cast<std::size_t>(it - g.ways.begin());
-    };
-    std::vector<SurfaceWay> sw(nways);
-    std::vector<WayGeom> geom(nways);
-    for (std::size_t i = 0; i < nways; ++i) {
-        sw[i].way_id = g.ways[i].osm_id;
-        geom[i] = way_geom(g, g.ways[i]);
-        sw[i].length_m = geom[i].length;
-        sw[i].truncated = geom[i].truncated;
-    }
-    const auto end_claim = [&](const LaneGraphEnd& e) -> SurfaceEndClaim* {
-        const std::size_t wi = way_index(e.way_id);
-        if (wi >= nways) return nullptr;
-        if (e.ref == 0) return &sw[wi].start;
-        if (e.ref + 1 == g.ways[wi].node_ids.size()) return &sw[wi].end;
-        return nullptr;   // a way passing through the node: no end here
-    };
-
-    // Shared intervals and claims.
-    std::vector<std::pair<std::int64_t, std::int64_t>> depends;   // secondary way -> primary way
-    for (auto& [id, ng] : cache) {
-        if (!std::binary_search(shared.begin(), shared.end(), id)) continue;
-        if (ng.flags & kLgAtGrade) continue;
-        // taper: a lane of the arm begins or ends at the node
-        for (const auto& l : ng.links) {
-            const Lane& lane = l.kind == LaneLinkKind::Begin ? l.to : l.kind == LaneLinkKind::End ? l.from : Lane{};
-            if (lane.way_id == 0) continue;
-            for (const auto& e : ng.ends) {
-                if (e.way_id != lane.way_id) continue;
-                SurfaceEndClaim* c = end_claim(e);
-                const auto* w = find_way(g, e.way_id);
-                const auto* cls = w ? rr.find_class(way_tag(*w, "highway")) : nullptr;
-                if (c && cls) c->taper_m = std::max(c->taper_m, static_cast<double>(cls->taper.lane_add_m));
-            }
-        }
-        for (const auto& l : ng.links) {
-            if (l.kind == LaneLinkKind::Turn) continue;
-            for (const auto& e : ng.ends)
-                if (e.way_id == l.from.way_id || e.way_id == l.to.way_id) if (auto* c = end_claim(e)) c->linked = true;
-        }
-        // relax: Continue / Split / Join links between two non-secondary ends
-        const auto edges = lane_edges(builder, rr, ng);
-        const auto role_of = [&](std::int64_t way) {
-            for (const auto& e : ng.ends) if (e.way_id == way) return e.role;
-            return CarriagewayRole::None;
-        };
-        std::map<std::int64_t, double> offset;   // way -> largest boundary offset over its links here
-        for (const auto& l : ng.links) {
-            if (l.kind != LaneLinkKind::Continue && l.kind != LaneLinkKind::Split && l.kind != LaneLinkKind::Join) continue;
-            if (role_of(l.from.way_id) == CarriagewayRole::Secondary || role_of(l.to.way_id) == CarriagewayRole::Secondary) continue;
-            const auto* a = find_edge(edges, l.from);
-            const auto* bb = find_edge(edges, l.to);
-            if (!a || !bb) continue;
-            const double o = std::max(std::abs(a->left - bb->left), std::abs(a->right - bb->right)) / 2.0;
-            for (const auto w : {l.from.way_id, l.to.way_id}) offset[w] = std::max(offset[w], o);
-        }
-        for (const auto& [w, o] : offset)
-            for (const auto& e : ng.ends) {
-                if (e.way_id != w) continue;
-                if (auto* c = end_claim(e)) {
-                    c->relax_offset_m = std::max(c->relax_offset_m, o);
-                    const double rl = std::clamp(o * rules.relax_m_per_m, static_cast<double>(rules.relax_min_m), static_cast<double>(rules.relax_max_m));
-                    c->relax_m = std::max(c->relax_m, rl);
-                }
-            }
-        // shared intervals
-        for (const auto& e : ng.ends) {
-            if (e.role != CarriagewayRole::Secondary) continue;
-            SharedInterval si = measure(builder, ng, e, rr, lg, rules, cache);
-            if (!si.no_partner) {
-                depends.push_back({si.secondary.way_id, si.primary.way_id});
-                // Claim the nose along each chain: the end's way first, the rest on the next ways' entering ends.
-                for (const auto* chain : {&si.secondary_ways, &si.primary_ways}) {
-                    double left = si.nose_m;
-                    const LaneGraphEnd& first_end = chain == &si.secondary_ways ? si.secondary : si.primary;
-                    for (std::size_t k = 0; k < chain->size() && left > 0; ++k) {
-                        const std::size_t wi = way_index((*chain)[k]);
-                        if (wi >= nways) break;
-                        SurfaceEndClaim* c = nullptr;
-                        if (k == 0) c = end_claim(first_end);
-                        else {
-                            // the entering end: the one at the previous way's far node
-                            const std::size_t pw = way_index((*chain)[k - 1]);
-                            const auto& prev = g.ways[pw].node_ids;
-                            const auto& cur = g.ways[wi].node_ids;
-                            c = (cur.front() == prev.front() || cur.front() == prev.back()) ? &sw[wi].start : &sw[wi].end;
-                        }
-                        if (c) c->nose_m = std::max(c->nose_m, left);
-                        left -= sw[wi].length_m;
-                    }
-                }
-            }
-            plan.intervals.push_back(std::move(si));
-        }
-    }
-    std::sort(plan.intervals.begin(), plan.intervals.end(), [](const SharedInterval& a, const SharedInterval& b) {
-        if (a.node_id != b.node_id) return a.node_id < b.node_id;
-        if (a.secondary.way_id != b.secondary.way_id) return a.secondary.way_id < b.secondary.way_id;
-        return a.secondary.ref < b.secondary.ref;
-    });
-    for (auto& w : sw) {
-        for (auto* c : {&w.start, &w.end}) c->claim_m = std::max(c->relax_m, c->nose_m) + c->taper_m;
-        w.anchored = w.length_m > w.start.claim_m + w.end.claim_m;
-        const auto zero = [](const SurfaceEndClaim& c) {
-            const double relax = c.relax_offset_m < 0.0005 ? 0.0 : c.relax_m;
-            return std::max(relax, c.nose_m) + c.taper_m;
-        };
-        w.anchored_zero_relax = w.length_m > zero(w.start) + zero(w.end);
-    }
-
-    // Components (design 2.4): every end at a node with a non-Turn link, plus both ends of every unanchored way.
-    const auto build = [&](bool variant, std::vector<SurfaceComponent>& out, bool assign) {
-        Dsu d(2 * nways);
-        std::vector<char> in_comp(2 * nways, 0);
-        std::map<std::size_t, std::vector<std::int64_t>> root_nodes;
-        std::vector<std::pair<std::size_t, std::int64_t>> end_node;   // (end index, node)
-        for (const auto& [id, ng] : cache) {
-            if (ng.flags & kLgAtGrade) continue;
-            std::vector<std::size_t> ends;
-            for (const auto& l : ng.links) {
-                if (l.kind == LaneLinkKind::Turn) continue;
-                for (const auto& e : ng.ends) {
-                    if (e.way_id != l.from.way_id && e.way_id != l.to.way_id) continue;
-                    const std::size_t wi = way_index(e.way_id);
-                    if (wi >= nways) continue;
-                    if (e.ref == 0) ends.push_back(2 * wi);
-                    else if (e.ref + 1 == g.ways[wi].node_ids.size()) ends.push_back(2 * wi + 1);
-                    else { ends.push_back(2 * wi); ends.push_back(2 * wi + 1); d.unite(2 * wi, 2 * wi + 1); }   // passes through
-                }
-            }
-            for (const auto x : ends) { d.unite(ends.front(), x); in_comp[x] = 1; end_node.push_back({x, id}); }
-        }
-        for (std::size_t i = 0; i < nways; ++i) {
-            if (!in_comp[2 * i] && !in_comp[2 * i + 1]) continue;
-            const bool anch = variant ? sw[i].anchored_zero_relax : sw[i].anchored;
-            if (!anch) { d.unite(2 * i, 2 * i + 1); in_comp[2 * i] = in_comp[2 * i + 1] = 1; }
-        }
-        std::map<std::size_t, SurfaceComponent> comps;
-        std::map<std::size_t, bool> any;
-        for (std::size_t x = 0; x < 2 * nways; ++x) {
-            if (!in_comp[x]) continue;
-            const std::size_t r = d.find(x), wi = x / 2;
-            auto& c = comps[r];
-            const std::int64_t id = g.ways[wi].osm_id;
-            if (c.ways.empty() || c.id > id) c.id = id;
-            c.ways.push_back(id);
-            c.truncated = c.truncated || sw[wi].truncated;
-            const bool anch = variant ? sw[wi].anchored_zero_relax : sw[wi].anchored;
-            const auto& cl = x % 2 == 0 ? sw[wi].start : sw[wi].end;
-            add_claimed(geom[wi], x % 2 == 0, anch ? cl.claim_m : -1.0, c, any[r]);
-        }
-        for (const auto& [x, node] : end_node) comps[d.find(x)].nodes.push_back(node);
-        for (auto& [r, c] : comps) {
-            std::sort(c.ways.begin(), c.ways.end()); c.ways.erase(std::unique(c.ways.begin(), c.ways.end()), c.ways.end());
-            std::sort(c.nodes.begin(), c.nodes.end()); c.nodes.erase(std::unique(c.nodes.begin(), c.nodes.end()), c.nodes.end());
-            const double dx = c.max_x - c.min_x, dy = c.max_y - c.min_y;
-            c.extent_m = std::sqrt(dx * dx + dy * dy);
-            out.push_back(c);
-        }
-        std::sort(out.begin(), out.end(), [](const SurfaceComponent& a, const SurfaceComponent& b) { return a.id < b.id; });
-        if (assign)
-            for (const auto& c : out) for (const auto w : c.ways) sw[way_index(w)].component = c.id;
-    };
-    build(false, plan.components, true);
-    build(true, plan.components_zero_relax, false);
-    for (const auto& w : sw) if (w.component != 0) plan.ways.push_back(w);
-
-    // Cycles: strongly connected sets of the secondary -> primary dependency (Tarjan, iterative, ascending ids).
+namespace {
+// Strongly connected sets of the secondary -> primary dependency (Tarjan, iterative, ascending ids): every set of two or more ways
+// and every self-loop.
+std::vector<std::vector<std::int64_t>> dependency_cycles(std::vector<std::pair<std::int64_t, std::int64_t>> depends) {
+    std::vector<std::vector<std::int64_t>> cycles;
     std::sort(depends.begin(), depends.end());
     depends.erase(std::unique(depends.begin(), depends.end()), depends.end());
     std::vector<std::int64_t> vs;
@@ -522,9 +378,8 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
     std::sort(vs.begin(), vs.end()); vs.erase(std::unique(vs.begin(), vs.end()), vs.end());
     const auto vi = [&](std::int64_t id) { return static_cast<std::size_t>(std::lower_bound(vs.begin(), vs.end(), id) - vs.begin()); };
     std::vector<std::vector<std::size_t>> adj(vs.size());
-    bool self = false;
-    std::vector<std::size_t> self_loops;
-    for (const auto& [a, b] : depends) { adj[vi(a)].push_back(vi(b)); if (a == b) { self = true; self_loops.push_back(vi(a)); } }
+    std::vector<char> self_loop(vs.size(), 0);
+    for (const auto& [a, b] : depends) { adj[vi(a)].push_back(vi(b)); if (a == b) self_loop[vi(a)] = 1; }
     std::vector<std::ptrdiff_t> idx(vs.size(), -1), low(vs.size(), 0);
     std::vector<char> on(vs.size(), 0);
     std::vector<std::size_t> stack;
@@ -544,16 +399,260 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
             if (low[v] == idx[v]) {
                 std::vector<std::int64_t> scc;
                 for (;;) { const std::size_t w = stack.back(); stack.pop_back(); on[w] = 0; scc.push_back(vs[w]); if (w == v) break; }
-                const bool loop = std::find(self_loops.begin(), self_loops.end(), v) != self_loops.end();
-                if (scc.size() > 1 || loop) { std::sort(scc.begin(), scc.end()); plan.cycles.push_back(std::move(scc)); }
+                if (scc.size() > 1 || self_loop[v]) { std::sort(scc.begin(), scc.end()); cycles.push_back(std::move(scc)); }
             }
             const std::size_t done = v;
             call.pop_back();
             if (!call.empty()) low[call.back().first] = std::min(low[call.back().first], low[done]);
         }
     }
-    (void)self;
-    std::sort(plan.cycles.begin(), plan.cycles.end());
+    std::sort(cycles.begin(), cycles.end());
+    return cycles;
+}
+} // namespace
+
+SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRules& rr, const LaneGraphRules& lg,
+                               const SurfacePlanRules& rules) {
+    SurfacePlan plan;
+    const RoadGraph& g = builder.graph();
+    // Nodes shared by two or more ways.
+    std::vector<std::pair<std::int64_t, std::int64_t>> nw;
+    for (const auto& w : g.ways) for (const auto id : w.node_ids) nw.push_back({id, w.osm_id});
+    std::sort(nw.begin(), nw.end());
+    nw.erase(std::unique(nw.begin(), nw.end()), nw.end());
+    std::vector<std::int64_t> shared;
+    for (std::size_t i = 1; i < nw.size(); ++i)
+        if (nw[i].first == nw[i - 1].first && (shared.empty() || shared.back() != nw[i].first)) shared.push_back(nw[i].first);
+    GraphCache cache;
+    for (const auto id : shared) graph_at(cache, builder, id, rr, lg);
+    plan.nodes_matched = shared.size();
+
+    const std::size_t nways = g.ways.size();
+    const auto way_index = [&](std::int64_t id) -> std::size_t {
+        const auto it = std::lower_bound(g.ways.begin(), g.ways.end(), id, [](const RoadGraphWay& w, std::int64_t v) { return w.osm_id < v; });
+        return it != g.ways.end() && it->osm_id == id ? static_cast<std::size_t>(it - g.ways.begin()) : nways;
+    };
+    std::vector<SurfaceWay> sw(nways);
+    std::vector<WayGeom> geom(nways);
+    for (std::size_t i = 0; i < nways; ++i) {
+        sw[i].way_id = g.ways[i].osm_id;
+        geom[i] = way_geom(g, g.ways[i]);
+        sw[i].length_m = geom[i].length;
+        sw[i].truncated = geom[i].truncated;
+    }
+    const auto end_claim = [&](const LaneGraphEnd& e) -> SurfaceEndClaim* {
+        const std::size_t wi = way_index(e.way_id);
+        if (wi >= nways) return nullptr;
+        if (e.ref == 0) return &sw[wi].start;
+        if (e.ref + 1 == g.ways[wi].node_ids.size()) return &sw[wi].end;
+        return nullptr;   // a way passing through the node: no end here
+    };
+    const auto planned = [&](std::int64_t id, const NodeLaneGraph& ng) {
+        return std::binary_search(shared.begin(), shared.end(), id) && !(ng.flags & kLgAtGrade);
+    };
+
+    // Pass 1: the shared interval of every secondary end.
+    for (auto& [id, ng] : cache) {
+        if (!planned(id, ng)) continue;
+        bool fm = false;
+        for (const auto& e : ng.ends) {
+            if (e.role != CarriagewayRole::Secondary) continue;
+            fm = true;
+            plan.intervals.push_back(measure(builder, ng, e, rr, lg, rules, cache));
+        }
+        if (fm) ++plan.fork_merge_nodes;
+    }
+    std::sort(plan.intervals.begin(), plan.intervals.end(), [](const SharedInterval& a, const SharedInterval& b) {
+        if (a.node_id != b.node_id) return a.node_id < b.node_id;
+        if (a.secondary.way_id != b.secondary.way_id) return a.secondary.way_id < b.secondary.way_id;
+        return a.secondary.ref < b.secondary.ref;
+    });
+
+    // Fallback nodes. Q3b: a not-reached interval that does not rejoin its primary.
+    for (const auto& si : plan.intervals)
+        if (!si.no_partner && !si.reached && !si.rejoin) plan.fallback_nodes.push_back({si.node_id, SurfaceFallback::NoRejoin, si.secondary.way_id});
+    std::vector<std::int64_t> fb_nodes;
+    const auto refresh_fb = [&]() {
+        fb_nodes.clear();
+        for (const auto& f : plan.fallback_nodes) fb_nodes.push_back(f.node_id);
+        std::sort(fb_nodes.begin(), fb_nodes.end()); fb_nodes.erase(std::unique(fb_nodes.begin(), fb_nodes.end()), fb_nodes.end());
+    };
+    refresh_fb();
+    const auto is_fb = [&](std::int64_t node) { return std::binary_search(fb_nodes.begin(), fb_nodes.end(), node); };
+    const auto live = [&](const SharedInterval& si) { return !si.no_partner && !is_fb(si.node_id); };
+    // Cycles of the dependency between the intervals that remain; each is broken at its highest way id: that way's secondary end
+    // within the cycle falls back.
+    {
+        std::vector<std::pair<std::int64_t, std::int64_t>> depends;
+        for (const auto& si : plan.intervals) if (live(si)) depends.push_back({si.secondary.way_id, si.primary.way_id});
+        plan.cycles = dependency_cycles(std::move(depends));
+        std::vector<SurfaceFallbackNode> add;
+        for (const auto& c : plan.cycles) {
+            const std::int64_t h = c.back();
+            for (const auto& si : plan.intervals)
+                if (live(si) && si.secondary.way_id == h && std::binary_search(c.begin(), c.end(), si.primary.way_id))
+                    add.push_back({si.node_id, SurfaceFallback::Cycle, h});
+        }
+        plan.fallback_nodes.insert(plan.fallback_nodes.end(), add.begin(), add.end());
+    }
+    std::sort(plan.fallback_nodes.begin(), plan.fallback_nodes.end(), [](const SurfaceFallbackNode& a, const SurfaceFallbackNode& b) {
+        if (a.node_id != b.node_id) return a.node_id < b.node_id;
+        if (a.way_id != b.way_id) return a.way_id < b.way_id;
+        return a.reason < b.reason;
+    });
+    plan.fallback_nodes.erase(std::unique(plan.fallback_nodes.begin(), plan.fallback_nodes.end(),
+        [](const SurfaceFallbackNode& a, const SurfaceFallbackNode& b) { return a.node_id == b.node_id && a.way_id == b.way_id && a.reason == b.reason; }),
+        plan.fallback_nodes.end());
+    refresh_fb();
+
+    // Pass 2: claims at the nodes that do not fall back.
+    const double tol = rules.relax_zero_offset_mm / 1000.0;
+    for (auto& [id, ng] : cache) {
+        if (!planned(id, ng) || is_fb(id)) continue;
+        // taper: a lane of the arm begins or ends at the node
+        for (const auto& l : ng.links) {
+            const Lane& lane = l.kind == LaneLinkKind::Begin ? l.to : l.kind == LaneLinkKind::End ? l.from : Lane{};
+            if (lane.way_id == 0) continue;
+            for (const auto& e : ng.ends) {
+                if (e.way_id != lane.way_id) continue;
+                SurfaceEndClaim* c = end_claim(e);
+                const auto* w = find_way(g, e.way_id);
+                const auto* cls = w ? rr.find_class(way_tag(*w, "highway")) : nullptr;
+                if (c && cls) c->taper_m = std::max(c->taper_m, static_cast<double>(cls->taper.lane_add_m));
+            }
+        }
+        for (const auto& l : ng.links) {
+            if (l.kind == LaneLinkKind::Turn) continue;
+            for (const auto& e : ng.ends)
+                if (e.way_id == l.from.way_id || e.way_id == l.to.way_id) if (auto* c = end_claim(e)) c->linked = true;
+        }
+        // relax: Continue / Split / Join links between two non-secondary ends. Q1: no relax when every such boundary and lane width
+        // matches within relax_zero_offset_mm.
+        const auto edges = lane_edges(builder, rr, ng);
+        const auto role_of = [&](std::int64_t way) {
+            for (const auto& e : ng.ends) if (e.way_id == way) return e.role;
+            return CarriagewayRole::None;
+        };
+        struct Diff { double offset = 0, boundary = 0, width = 0; };
+        std::map<std::int64_t, Diff> diff;   // way -> the largest differences over its links here
+        for (const auto& l : ng.links) {
+            if (l.kind != LaneLinkKind::Continue && l.kind != LaneLinkKind::Split && l.kind != LaneLinkKind::Join) continue;
+            if (role_of(l.from.way_id) == CarriagewayRole::Secondary || role_of(l.to.way_id) == CarriagewayRole::Secondary) continue;
+            const auto* a = find_edge(edges, l.from);
+            const auto* bb = find_edge(edges, l.to);
+            if (!a || !bb) continue;
+            const double bd = std::max(std::abs(a->left - bb->left), std::abs(a->right - bb->right));
+            const double wd = std::abs((a->left - a->right) - (bb->left - bb->right));
+            for (const auto w : {l.from.way_id, l.to.way_id}) {
+                auto& df = diff[w];
+                df.offset = std::max(df.offset, bd / 2.0); df.boundary = std::max(df.boundary, bd); df.width = std::max(df.width, wd);
+            }
+        }
+        for (const auto& [w, df] : diff)
+            for (const auto& e : ng.ends) {
+                if (e.way_id != w) continue;
+                if (auto* c = end_claim(e)) {
+                    c->relax_offset_m = std::max(c->relax_offset_m, df.offset);
+                    c->boundary_diff_m = std::max(c->boundary_diff_m, df.boundary);
+                    c->width_diff_m = std::max(c->width_diff_m, df.width);
+                    c->relax_zero = c->boundary_diff_m <= tol && c->width_diff_m <= tol;
+                    c->relax_m = c->relax_zero ? 0.0
+                        : std::clamp(c->relax_offset_m * rules.relax_m_per_m, static_cast<double>(rules.relax_min_m), static_cast<double>(rules.relax_max_m));
+                }
+            }
+    }
+    // Nose claims: a reached interval claims its nose along both chains; a rejoining one (Q3a) makes its secondary chain a lane group
+    // and claims the primary chain up to the rejoin station. No other interval claims.
+    for (const auto& si : plan.intervals) {
+        if (!live(si) || (!si.reached && !si.rejoin)) continue;
+        if (si.rejoin) for (const auto w : si.secondary_ways) if (const auto wi = way_index(w); wi < nways) sw[wi].lane_group = true;
+        const double nose = si.rejoin ? si.rejoin_m : si.nose_m;
+        for (const auto* chain : {&si.secondary_ways, &si.primary_ways}) {
+            if (si.rejoin && chain == &si.secondary_ways) continue;
+            double left = nose;
+            const LaneGraphEnd& first_end = chain == &si.secondary_ways ? si.secondary : si.primary;
+            for (std::size_t k = 0; k < chain->size() && left > 0; ++k) {
+                const std::size_t wi = way_index((*chain)[k]);
+                if (wi >= nways) break;
+                SurfaceEndClaim* c = nullptr;
+                if (k == 0) c = end_claim(first_end);
+                else {
+                    // the entering end: the one at the previous way's far node
+                    const std::size_t pw = way_index((*chain)[k - 1]);
+                    if (pw >= nways) break;
+                    const auto& prev = g.ways[pw].node_ids;
+                    const auto& cur = g.ways[wi].node_ids;
+                    c = (cur.front() == prev.front() || cur.front() == prev.back()) ? &sw[wi].start : &sw[wi].end;
+                }
+                if (c) c->nose_m = std::max(c->nose_m, left);
+                left -= sw[wi].length_m;
+            }
+        }
+    }
+    for (auto& w : sw) {
+        for (auto* c : {&w.start, &w.end}) c->claim_m = std::max(c->relax_m, c->nose_m) + c->taper_m;
+        w.anchored = !w.lane_group && w.length_m > w.start.claim_m + w.end.claim_m;
+    }
+
+    // Components (design 2.4): every end at a planned, non-fallback node with a non-Turn link, both ends of every unanchored way, and
+    // every rejoining secondary chain with its primary end.
+    Dsu d(2 * nways);
+    std::vector<char> in_comp(2 * nways, 0);
+    std::vector<std::pair<std::size_t, std::int64_t>> end_node;   // (end index, node)
+    const auto end_index = [&](const LaneGraphEnd& e, std::vector<std::size_t>& out) {
+        const std::size_t wi = way_index(e.way_id);
+        if (wi >= nways) return;
+        if (e.ref == 0) out.push_back(2 * wi);
+        else if (e.ref + 1 == g.ways[wi].node_ids.size()) out.push_back(2 * wi + 1);
+        else { out.push_back(2 * wi); out.push_back(2 * wi + 1); d.unite(2 * wi, 2 * wi + 1); }   // passes through
+    };
+    for (const auto& [id, ng] : cache) {
+        if (!planned(id, ng) || is_fb(id)) continue;
+        std::vector<std::size_t> ends;
+        for (const auto& l : ng.links) {
+            if (l.kind == LaneLinkKind::Turn) continue;
+            for (const auto& e : ng.ends) if (e.way_id == l.from.way_id || e.way_id == l.to.way_id) end_index(e, ends);
+        }
+        for (const auto x : ends) { d.unite(ends.front(), x); in_comp[x] = 1; end_node.push_back({x, id}); }
+    }
+    for (const auto& si : plan.intervals) {
+        if (!live(si) || !si.rejoin) continue;
+        std::vector<std::size_t> ends;
+        end_index(si.primary, ends);
+        for (const auto w : si.secondary_ways) if (const auto wi = way_index(w); wi < nways) { ends.push_back(2 * wi); ends.push_back(2 * wi + 1); }
+        for (const auto x : ends) { d.unite(ends.front(), x); in_comp[x] = 1; }
+    }
+    for (std::size_t i = 0; i < nways; ++i) {
+        if (!in_comp[2 * i] && !in_comp[2 * i + 1]) continue;
+        if (!sw[i].anchored) { d.unite(2 * i, 2 * i + 1); in_comp[2 * i] = in_comp[2 * i + 1] = 1; }
+    }
+    std::map<std::size_t, SurfaceComponent> comps;
+    std::map<std::size_t, bool> any;
+    for (std::size_t x = 0; x < 2 * nways; ++x) {
+        if (!in_comp[x]) continue;
+        const std::size_t r = d.find(x), wi = x / 2;
+        auto& c = comps[r];
+        const std::int64_t id = g.ways[wi].osm_id;
+        if (c.ways.empty() || c.id > id) c.id = id;
+        c.ways.push_back(id);
+        c.truncated = c.truncated || sw[wi].truncated;
+        const auto& cl = x % 2 == 0 ? sw[wi].start : sw[wi].end;
+        add_claimed(geom[wi], x % 2 == 0, sw[wi].anchored ? cl.claim_m : -1.0, c, any[r]);
+    }
+    for (const auto& [x, node] : end_node) comps[d.find(x)].nodes.push_back(node);
+    for (auto& [r, c] : comps) {
+        std::sort(c.ways.begin(), c.ways.end()); c.ways.erase(std::unique(c.ways.begin(), c.ways.end()), c.ways.end());
+        std::sort(c.nodes.begin(), c.nodes.end()); c.nodes.erase(std::unique(c.nodes.begin(), c.nodes.end()), c.nodes.end());
+        const double dx = c.max_x - c.min_x, dy = c.max_y - c.min_y;
+        c.extent_m = std::sqrt(dx * dx + dy * dy);
+        if (c.truncated) c.fallback = SurfaceFallback::Truncated;
+        else if (static_cast<std::int64_t>(c.ways.size()) > rules.component_max_ways) c.fallback = SurfaceFallback::OverWays;
+        else if (c.extent_m > static_cast<double>(rules.component_max_extent_m)) c.fallback = SurfaceFallback::OverExtent;
+        plan.components.push_back(c);
+    }
+    std::sort(plan.components.begin(), plan.components.end(), [](const SurfaceComponent& a, const SurfaceComponent& b) { return a.id < b.id; });
+    for (const auto& c : plan.components) for (const auto w : c.ways) sw[way_index(w)].component = c.id;
+    for (const auto& w : sw) if (w.component != 0) plan.ways.push_back(w);
     return plan;
 }
 } // namespace g2m

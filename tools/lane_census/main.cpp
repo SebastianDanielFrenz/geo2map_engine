@@ -21,11 +21,14 @@
 //   5000 mm (owner question, R1 M6):
 //   WL way highway oneway max_width_mm width_provenance counted lanes=.. width=.. width:lanes=.. parking shoulder cycleway length_m
 //   --surfaces (R2, design 2.3/2.5): one region-wide graph over every L2 tile of the box, plan_road_surfaces on it, raw records:
-//   SI node E N secondary primary fork|merge L|R reached nose min_gap fit_failed no_partner sec_ways prim_ways
-//   SW way highway length claim_start claim_end anchored anchored_zero_relax truncated component; a claim is
-//      relax/offset/nose/taper/claim
-//   SC id ways nodes extent truncated min_x min_y max_x max_y ways=a,b,.. nodes=a,b,..   (SC0: the zero-relax variant, same fields)
+//   SI node E N secondary primary fork|merge L|R reached nose min_gap fit_failed no_partner sec_ways prim_ways same_way rejoin
+//      rejoin_node rejoin_m sec_chain_m prim_chain_m sec_stop_node prim_stop_node
+//   SW way highway length claim_start claim_end anchored lane_group truncated component; a claim is
+//      relax/offset/nose/taper/claim/boundary_diff/width_diff/relax_zero
+//   SC id ways nodes extent truncated min_x min_y max_x max_y ways=a,b,.. nodes=a,b,.. fallback
 //   CY way,way,...   (a cycle of the secondary -> primary dependency)
+//   FB node reason way   (R2b: a node built by the fallback: no_rejoin / cycle)
+//   NODES_MATCHED n; FORK_MERGE_NODES n
 //   --geom-box E0 N0 E1 N1 (with --surfaces): WG way highway x,y;x,y;... for every way with a node in that box.
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
 #include "g2m/core/tile_key.h"
@@ -175,8 +178,9 @@ const char* prov_name(Provenance p) {
 }
 
 std::string claim_text(const SurfaceEndClaim& c) {
-    char buf[128];
-    std::snprintf(buf, sizeof buf, "%.1f/%.3f/%.1f/%.1f/%.1f", c.relax_m, c.relax_offset_m, c.nose_m, c.taper_m, c.claim_m);
+    char buf[192];
+    std::snprintf(buf, sizeof buf, "%.1f/%.3f/%.1f/%.1f/%.1f/%.4f/%.4f/%d", c.relax_m, c.relax_offset_m, c.nose_m, c.taper_m, c.claim_m,
+                  c.boundary_diff_m, c.width_diff_m, c.relax_zero ? 1 : 0);
     return buf;
 }
 std::string ids_text(const std::vector<std::int64_t>& v) {
@@ -186,8 +190,9 @@ std::string ids_text(const std::vector<std::int64_t>& v) {
 }
 void print_components(const char* tag, const std::vector<SurfaceComponent>& cs) {
     for (const auto& c : cs)
-        std::printf("%s %lld %zu %zu %.1f %d %.1f %.1f %.1f %.1f ways=%s nodes=%s\n", tag, static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
-                    c.extent_m, c.truncated ? 1 : 0, c.min_x, c.min_y, c.max_x, c.max_y, ids_text(c.ways).c_str(), ids_text(c.nodes).c_str());
+        std::printf("%s %lld %zu %zu %.1f %d %.1f %.1f %.1f %.1f ways=%s nodes=%s %s\n", tag, static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
+                    c.extent_m, c.truncated ? 1 : 0, c.min_x, c.min_y, c.max_x, c.max_y, ids_text(c.ways).c_str(), ids_text(c.nodes).c_str(),
+                    surface_fallback_name(c.fallback));
 }
 // R2: one graph over every L2 tile of the box (merged, world degrees inside it), the surface plan on it.
 int run_surfaces(TileStore& store, const char* scope, const TileKey& k0, const TileKey& k1, const double* gbox) {
@@ -217,21 +222,25 @@ int run_surfaces(TileStore& store, const char* scope, const TileKey& k0, const T
     };
     for (const auto& i : plan.intervals) {
         const auto* n = node_at(i.node_id);
-        std::printf("SI %lld %.2f %.2f %lld %lld %s %c %d %.0f %.3f %d %d %s %s\n", static_cast<long long>(i.node_id),
+        std::printf("SI %lld %.2f %.2f %lld %lld %s %c %d %.0f %.3f %d %d %s %s %d %d %lld %.0f %.0f %.0f %lld %lld\n", static_cast<long long>(i.node_id),
                     n ? n->position.x / 1000.0 : 0.0, n ? n->position.y / 1000.0 : 0.0, static_cast<long long>(i.secondary.way_id),
                     static_cast<long long>(i.primary.way_id), i.fork ? "fork" : "merge", i.secondary_left ? 'L' : 'R', i.reached ? 1 : 0, i.nose_m,
-                    i.min_gap_m, i.fit_failed ? 1 : 0, i.no_partner ? 1 : 0, ids_text(i.secondary_ways).c_str(), ids_text(i.primary_ways).c_str());
+                    i.min_gap_m, i.fit_failed ? 1 : 0, i.no_partner ? 1 : 0, ids_text(i.secondary_ways).c_str(), ids_text(i.primary_ways).c_str(),
+                    i.same_way ? 1 : 0, i.rejoin ? 1 : 0, static_cast<long long>(i.rejoin_node), i.rejoin_m,
+                    i.secondary_chain_m, i.primary_chain_m, static_cast<long long>(i.secondary_stop_node),
+                    static_cast<long long>(i.primary_stop_node));
     }
     for (const auto& w : plan.ways) {
         const auto* rw = way_at(w.way_id);
         std::printf("SW %lld %s %.1f %s %s %d %d %d %lld\n", static_cast<long long>(w.way_id), rw ? tag_of(*rw, "highway").c_str() : "?", w.length_m,
-                    claim_text(w.start).c_str(), claim_text(w.end).c_str(), w.anchored ? 1 : 0, w.anchored_zero_relax ? 1 : 0, w.truncated ? 1 : 0,
+                    claim_text(w.start).c_str(), claim_text(w.end).c_str(), w.anchored ? 1 : 0, w.lane_group ? 1 : 0, w.truncated ? 1 : 0,
                     static_cast<long long>(w.component));
     }
     print_components("SC", plan.components);
-    print_components("SC0", plan.components_zero_relax);
     for (const auto& c : plan.cycles) std::printf("CY %s\n", ids_text(c).c_str());
-    std::printf("NODES_MATCHED %zu\n", plan.nodes_matched);
+    for (const auto& f : plan.fallback_nodes)
+        std::printf("FB %lld %s %lld\n", static_cast<long long>(f.node_id), surface_fallback_name(f.reason), static_cast<long long>(f.way_id));
+    std::printf("NODES_MATCHED %zu\nFORK_MERGE_NODES %zu\n", plan.nodes_matched, plan.fork_merge_nodes);
     if (gbox) {
         for (const auto& w : merged->ways) {
             bool in = false;
