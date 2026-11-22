@@ -1,0 +1,323 @@
+// tools/lane_census/main.cpp - g2m_lane_census: read-only census of the street fidelity P3 lane graph (road_lane_graph.h, design
+// docs/street_fidelity/p3_lane_surface_design.md, vault G2M-037). Diagnostics only; nothing served reads it.
+//
+//   g2m_lane_census --store DIR --scope SCOPE [--box E0 N0 E1 N1] [--node ID]... [--quiet]
+//
+// Walks every level-2 tile of the UTM box (zone 32N; each node is counted in the tile that contains it), derives the roads.graph of
+// the tile and its eight neighbours, merges them (world node degrees) and runs match_node_lanes on every node where at least two
+// distinct ways meet. With --node only the named nodes are printed (the box must contain them). Prints
+//
+//   LG node E N class arms links roles cost runner_up margin flags
+//      arms: in:way/ref,...|out:way/ref,... (each side left to right; at a degree-two node "d2:way,way"); links: from>to+kind per link,
+//      a lane as way.counted (counted = index in its travel direction, left to right), "-" for the missing end of a Begin / End,
+//      way.* for a Turn's arm; kind c continue, s split, j join, b begin, e end, t turn; roles: way=P|S per arm with a role;
+//      margin = runner_up - cost (-1: no runner-up).
+//   E10 node reason merge through single ramp kind | lg_primary lg_secondary lg_class e10_side lg_side verdict
+//      at every degree-three node: diagnose_merge_node's answer (encoding 10, reason name, kind lane_add / taper / -) next to the
+//      matcher's. e10_side: the side of the single arm on which encoding 10 adds the ramp's lanes (L / R, the ramp's side of the
+//      through arm); lg_side: the side of the single arm's lanes the secondary arm's Continue/Split/Join links reach (L / R / -).
+//      verdict: same / roles (other through arm) / side / kind (taper vs lane add) / - (encoding 10 refused).
+//   --wide-lanes: instead, one line per way owned by the tile of its first node whose base cross-section has a counted band wider than
+//   5000 mm (owner question, R1 M6):
+//   WL way highway oneway max_width_mm width_provenance counted lanes=.. width=.. width:lanes=.. parking shoulder cycleway length_m
+//   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
+#include "g2m/core/tile_key.h"
+#include "g2m/layer/road_cross_section.h"
+#include "g2m/layer/road_graph_tile.h"
+#include "g2m/layer/road_lane_graph.h"
+#include "g2m/layer/road_reference.h"
+#include "g2m/layer/road_rules.h"
+#include "g2m/server/tile_store.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace g2m;
+
+namespace {
+Result<RoadGraph> derive_graph(TileStore& store, const char* scope, const TileKey& key) {
+    RoadGraphDeriver deriver;
+    std::vector<InputTile> inputs;
+    for (const auto& ref : deriver.inputs_for(key)) {
+        auto tile = store.get({scope, ref.layer, ref.key});
+        if (!tile) return tile.error();
+        InputTile input;
+        input.ref = ref;
+        if (*tile) { input.header = std::move((*tile)->header); input.body = std::move((*tile)->body); }
+        inputs.push_back(std::move(input));
+    }
+    const auto derived = deriver.derive({key, 0, inputs});
+    if (!derived) return derived.error();
+    const auto body = decode_body(derived->body);
+    if (!body) return body.error();
+    auto tile = decode_road_graph(*body);
+    if (!tile) return tile.error();
+    return std::move(tile->graph);
+}
+char kind_letter(LaneLinkKind k) {
+    switch (k) {
+    case LaneLinkKind::Continue: return 'c';
+    case LaneLinkKind::Split: return 's';
+    case LaneLinkKind::Join: return 'j';
+    case LaneLinkKind::Begin: return 'b';
+    case LaneLinkKind::End: return 'e';
+    case LaneLinkKind::Turn: return 't';
+    }
+    return '?';
+}
+std::string lane_text(const Lane& l) {
+    if (l.way_id == 0) return "-";
+    return std::to_string(l.way_id) + "." + (l.counted == kLaneWholeArm ? std::string("*") : std::to_string(l.counted));
+}
+std::string arms_text(const NodeLaneGraph& g) {
+    std::string s;
+    if (g.in_arms.empty() && g.out_arms.empty()) {
+        s = "d2:";
+        for (std::size_t i = 0; i < g.ends.size(); ++i) s += (i ? "," : "") + std::to_string(g.ends[i].way_id);
+        return s;
+    }
+    s = "in:";
+    for (std::size_t i = 0; i < g.in_arms.size(); ++i) s += (i ? "," : "") + std::to_string(g.in_arms[i].way_id) + "/" + std::to_string(g.in_arms[i].ref);
+    s += "|out:";
+    for (std::size_t i = 0; i < g.out_arms.size(); ++i) s += (i ? "," : "") + std::to_string(g.out_arms[i].way_id) + "/" + std::to_string(g.out_arms[i].ref);
+    return s;
+}
+std::string links_text(const NodeLaneGraph& g) {
+    std::string s;
+    for (const auto& l : g.links) { if (!s.empty()) s += ' '; s += lane_text(l.from) + ">" + lane_text(l.to) + kind_letter(l.kind); }
+    return s.empty() ? "-" : s;
+}
+std::string roles_text(const NodeLaneGraph& g) {
+    std::string s;
+    for (const auto& e : g.ends) {
+        if (e.role == CarriagewayRole::None) continue;
+        if (!s.empty()) s += ',';
+        s += std::to_string(e.way_id) + "=" + (e.role == CarriagewayRole::Primary ? "P" : "S");
+    }
+    return s.empty() ? "-" : s;
+}
+std::string flags_text(std::uint16_t f) {
+    static const char* n[] = {"at_grade", "arm_no_section", "arm_no_direction", "too_many_lanes", "one_side_empty", "pass_through", "not_shared"};
+    std::string s;
+    for (int i = 0; i < 7; ++i) if (f & (1u << i)) { if (!s.empty()) s += ','; s += n[i]; }
+    return s.empty() ? "-" : s;
+}
+// The matcher's primary / secondary arm on the two-arm side of a fork or merge (0 when it has none).
+void lg_pair(const NodeLaneGraph& g, std::int64_t& primary, std::int64_t& secondary, std::int64_t& single) {
+    primary = secondary = single = 0;
+    const bool fork = g.in_arms.size() == 1 && g.out_arms.size() == 2, merge = g.out_arms.size() == 1 && g.in_arms.size() == 2;
+    if (!fork && !merge) return;
+    single = fork ? g.in_arms[0].way_id : g.out_arms[0].way_id;
+    for (const auto& e : fork ? g.out_arms : g.in_arms) {
+        if (e.role == CarriagewayRole::Primary) primary = e.way_id;
+        if (e.role == CarriagewayRole::Secondary) secondary = e.way_id;
+    }
+}
+// Which side of the single arm's lanes the secondary arm's lanes link to: 'L' (all on the left half of the single arm's lanes,
+// i.e. counted below every primary-linked lane), 'R', or '-' (no linked lane, or interleaved).
+char lg_side(const NodeLaneGraph& g, std::int64_t single, std::int64_t primary, std::int64_t secondary) {
+    int sec_min = 1000, sec_max = -1, pri_min = 1000, pri_max = -1;
+    for (const auto& l : g.links) {
+        if (l.kind == LaneLinkKind::Begin || l.kind == LaneLinkKind::End) continue;
+        const Lane& other = l.from.way_id == single ? l.to : l.from;
+        const Lane& mine = l.from.way_id == single ? l.from : l.to;
+        if (mine.way_id != single) continue;
+        if (other.way_id == secondary) { sec_min = std::min<int>(sec_min, mine.counted); sec_max = std::max<int>(sec_max, mine.counted); }
+        if (other.way_id == primary) { pri_min = std::min<int>(pri_min, mine.counted); pri_max = std::max<int>(pri_max, mine.counted); }
+    }
+    if (sec_max < 0) return '-';
+    if (pri_max < 0) return '?';
+    if (sec_max <= pri_min) return 'L';
+    if (sec_min >= pri_max) return 'R';
+    return '-';
+}
+// Encoding 10's side of the ramp's lanes on the single arm: the ramp's position next to the through arm in the matcher's own
+// left-to-right order of the two-arm side.
+char e10_side(const NodeLaneGraph& g, std::int64_t through, std::int64_t ramp) {
+    const auto& side = g.in_arms.size() == 2 ? g.in_arms : g.out_arms;
+    if (side.size() != 2) return '?';
+    if (side[0].way_id == ramp && side[1].way_id == through) return 'L';
+    if (side[0].way_id == through && side[1].way_id == ramp) return 'R';
+    return '?';
+}
+
+std::string tag_of(const RoadGraphWay& w, std::string_view key) {
+    for (const auto& [k, v] : w.tags) if (k == key) return v;
+    return "";
+}
+// 1 when any tag key starts with one of the prefixes (and its value is not "no"/"none").
+int any_prefix(const RoadGraphWay& w, std::initializer_list<std::string_view> prefixes) {
+    for (const auto& [k, v] : w.tags)
+        for (const auto p : prefixes)
+            if (std::string_view(k).substr(0, p.size()) == p && v != "no" && v != "none") return 1;
+    return 0;
+}
+const char* prov_name(Provenance p) {
+    switch (p) { case Provenance::Tagged: return "tagged"; case Provenance::Derived: return "derived"; case Provenance::Inferred: return "inferred"; case Provenance::Official: return "official"; }
+    return "?";
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string store_dir, scope;
+    double e0 = 0, n0 = 0, e1 = 0, n1 = 0;
+    bool box = false, quiet = false, wide = false;
+    std::set<std::int64_t> only;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--scope" && i + 1 < argc) scope = argv[++i];
+        else if (a == "--box" && i + 4 < argc) { e0 = std::atof(argv[i + 1]); n0 = std::atof(argv[i + 2]); e1 = std::atof(argv[i + 3]); n1 = std::atof(argv[i + 4]); i += 4; box = true; }
+        else if (a == "--node" && i + 1 < argc) only.insert(std::atoll(argv[++i]));
+        else if (a == "--quiet") quiet = true;
+        else if (a == "--wide-lanes") wide = true;
+        else { std::cerr << "usage: g2m_lane_census --store DIR --scope SCOPE [--box E0 N0 E1 N1] [--node ID]... [--quiet]\n"; return 1; }
+    }
+    if (store_dir.empty() || scope.empty() || !box) { std::cerr << "--store, --scope and --box are required\n"; return 1; }
+    TileStoreConfig config; config.dir = store_dir; config.read_only = true;
+    auto store = TileStore::open(config);
+    if (!store) { std::cerr << store.error().message << '\n'; return 1; }
+    const auto zone = parse_tile_path("utm32n/2/0/0");
+    if (!zone) { std::cerr << "zone\n"; return 1; }
+    const auto k0 = tile_key_at(zone->zone, 2, e0, n0), k1 = tile_key_at(zone->zone, 2, e1, n1);
+    if (!k0 || !k1) { std::cerr << "box outside the zone\n"; return 1; }
+    const RoadRules& road_rules = builtin_road_rules_de();
+    const LaneGraphRules& rules = builtin_lane_graph_rules_de();
+
+    std::map<std::pair<std::int32_t, std::int32_t>, std::shared_ptr<RoadGraph>> cache;   // (y, x)
+    const auto graph_at = [&](const TileKey& k) -> std::shared_ptr<RoadGraph> {
+        const auto it = cache.find({k.y, k.x});
+        if (it != cache.end()) return it->second;
+        auto g = derive_graph(**store, scope.c_str(), k);
+        auto ptr = g ? std::make_shared<RoadGraph>(std::move(*g)) : std::shared_ptr<RoadGraph>{};
+        cache.emplace(std::make_pair(k.y, k.x), ptr);
+        return ptr;
+    };
+    std::map<std::string, std::size_t> by_class, hist;
+    std::map<std::string, std::map<std::string, std::size_t>> e10_by_reason;   // reason -> matcher class -> count
+    std::map<std::string, std::size_t> verdicts;
+    std::size_t nodes = 0, near = 0, max_lanes = 0;
+    std::int64_t max_lanes_node = 0;
+    for (std::int32_t ty = k0->y; ty <= k1->y; ++ty) {
+        for (auto it = cache.begin(); it != cache.end();) it = it->first.first < ty - 1 ? cache.erase(it) : std::next(it);
+        for (std::int32_t tx = k0->x; tx <= k1->x; ++tx) {
+            TileKey key = *k0; key.x = tx; key.y = ty;
+            std::vector<std::shared_ptr<RoadGraph>> keep;
+            std::vector<const RoadGraph*> ptrs;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    TileKey k = key; k.x += dx; k.y += dy;
+                    if (auto g = graph_at(k)) { keep.push_back(g); ptrs.push_back(g.get()); }
+                }
+            const auto merged = merge_road_graphs(ptrs);
+            if (!merged) continue;
+            const auto builder = RoadReferenceBuilder::make(*merged);
+            if (!builder) continue;
+            const double lo_e = static_cast<double>(key.min_easting()), lo_n = static_cast<double>(key.min_northing()), size = static_cast<double>(key.size_m());
+            if (wide) {
+                const auto find_node = [&](std::int64_t id) -> const RoadGraphNode* {
+                    const auto it = std::lower_bound(merged->nodes.begin(), merged->nodes.end(), id, [](const RoadGraphNode& a, std::int64_t v) { return a.osm_id < v; });
+                    return it != merged->nodes.end() && it->osm_id == id ? &*it : nullptr;
+                };
+                for (const auto& w : merged->ways) {
+                    if (w.node_ids.empty()) continue;
+                    const auto* first = find_node(w.node_ids.front());
+                    if (!first) continue;
+                    const double fe = static_cast<double>(first->position.x) / 1000.0, fn = static_cast<double>(first->position.y) / 1000.0;
+                    if (fe < lo_e || fe >= lo_e + size || fn < lo_n || fn >= lo_n + size) continue;
+                    if (fe < e0 || fe >= e1 || fn < n0 || fn >= n1) continue;
+                    const auto b = resolve_cross_section_base(w, road_rules);
+                    if (!b || !b->xs) continue;
+                    std::int32_t maxw = 0; Provenance prov = Provenance::Inferred; int counted = 0;
+                    for (const auto& band : b->xs->bands) {
+                        if (!band.counted) continue;
+                        ++counted;
+                        if (band.width_mm > maxw) { maxw = band.width_mm; prov = band.provenance.width; }
+                    }
+                    if (maxw <= 5000) continue;
+                    double len = 0;
+                    for (std::size_t i = 1; i < w.node_ids.size(); ++i) {
+                        const auto* a = find_node(w.node_ids[i - 1]); const auto* c = find_node(w.node_ids[i]);
+                        if (!a || !c) continue;
+                        const double dx = static_cast<double>(c->position.x - a->position.x) / 1000.0, dy = static_cast<double>(c->position.y - a->position.y) / 1000.0;
+                        len += std::sqrt(dx * dx + dy * dy);
+                    }
+                    const auto q = [](std::string v) { return v.empty() ? std::string("-") : v; };
+                    const bool oneway = (b->xs->flags & (kXsOneway | kXsReversedOneway)) != 0;
+                    std::printf("WL %lld %s %s %d %s %d lanes=%s width=%s width:lanes=%s parking=%d shoulder=%d cycleway=%d %.1f\n", static_cast<long long>(w.osm_id),
+                                q(tag_of(w, "highway")).c_str(), oneway ? "yes" : "no", maxw, prov_name(prov), counted, q(tag_of(w, "lanes")).c_str(),
+                                q(tag_of(w, "width")).c_str(), q(tag_of(w, "width:lanes")).c_str(), any_prefix(w, {"parking:"}), any_prefix(w, {"shoulder"}),
+                                any_prefix(w, {"cycleway"}), len);
+                }
+                continue;
+            }
+            for (const auto& node : merged->nodes) {
+                const double e = static_cast<double>(node.position.x) / 1000.0, n = static_cast<double>(node.position.y) / 1000.0;
+                if (e < lo_e || e >= lo_e + size || n < lo_n || n >= lo_n + size) continue;
+                if (e < e0 || e >= e1 || n < n0 || n >= n1) continue;
+                if (!only.empty() && !only.count(node.osm_id)) continue;
+                const auto deg = builder->degree(node.osm_id);
+                if (deg < 2) continue;
+                const auto g = match_node_lanes(*builder, node.osm_id, road_rules, rules);
+                if (g.flags & kLgNotShared) continue;
+                ++nodes;
+                const auto cls = lane_graph_class_name(g);
+                ++by_class[cls];
+                std::size_t lanes_here = 0;
+                for (const auto& l : g.links) (void)l, ++lanes_here;
+                if (lanes_here > max_lanes) { max_lanes = lanes_here; max_lanes_node = node.osm_id; }
+                const std::int64_t margin = g.runner_up_cost < 0 ? -1 : g.runner_up_cost - g.cost;
+                if (!(g.flags & (kLgAtGrade | kLgArmNoSection | kLgArmNoDirection | kLgTooManyLanes))) {
+                    const char* b = margin < 0 ? "none" : margin == 0 ? "0" : margin < 500 ? "<500" : margin < 1000 ? "<1000" : margin < 2000 ? "<2000"
+                                  : margin < 5000 ? "<5000" : margin < 10000 ? "<10000" : ">=10000";
+                    ++hist[b];
+                    if (margin >= 0 && margin * 100 <= static_cast<std::int64_t>(rules.margin_near_percent) * g.cost) ++near;
+                }
+                if (!quiet || !only.empty())
+                    std::printf("LG %lld %.2f %.2f %s %s %s %s %lld %lld %lld %s\n", static_cast<long long>(node.osm_id), e, n, cls.c_str(),
+                                arms_text(g).c_str(), links_text(g).c_str(), roles_text(g).c_str(), static_cast<long long>(g.cost),
+                                static_cast<long long>(g.runner_up_cost), static_cast<long long>(margin), flags_text(g.flags).c_str());
+                if (deg != 3) continue;
+                const auto d = diagnose_merge_node(*builder, node.osm_id, road_rules);
+                const std::string reason = merge_node_reason_name(d.reason);
+                ++e10_by_reason[reason][cls];
+                std::int64_t pri, sec, single;
+                lg_pair(g, pri, sec, single);
+                std::string verdict = "-", kind = "-";
+                char es = '-', ls = '-';
+                if (d.reason == MergeNodeReason::Ok) {
+                    kind = d.taper ? "taper" : "lane_add";
+                    es = e10_side(g, d.through_id, d.ramp_id);
+                    ls = lg_side(g, single, pri, sec);
+                    const bool lg_taper = cls == "merge.taper" || cls == "fork.taper";
+                    const bool lg_add = cls == "merge.add" || cls == "fork.drop";
+                    if (pri != d.through_id || sec != d.ramp_id || single != d.single_id) verdict = "roles";
+                    else if (d.taper ? !lg_taper : !lg_add) verdict = "kind";
+                    else if (!d.taper && es != ls) verdict = "side";
+                    else verdict = "same";
+                    ++verdicts[verdict];
+                }
+                std::printf("E10 %lld %s %s %lld %lld %lld %s | %lld %lld %s %c %c %s\n", static_cast<long long>(node.osm_id), reason.c_str(),
+                            d.merge ? "merge" : "diverge", static_cast<long long>(d.through_id), static_cast<long long>(d.single_id),
+                            static_cast<long long>(d.ramp_id), kind.c_str(), static_cast<long long>(pri), static_cast<long long>(sec), cls.c_str(), es, ls,
+                            verdict.c_str());
+            }
+        }
+    }
+    for (const auto& [c, k] : by_class) std::printf("SUM %s %zu\n", c.c_str(), k);
+    for (const auto& [b, k] : hist) std::printf("HIST %s %zu\n", b.c_str(), k);
+    std::printf("NEAR %zu\n", near);
+    for (const auto& [r, m] : e10_by_reason) for (const auto& [c, k] : m) std::printf("E10SUM %s %s %zu\n", r.c_str(), c.c_str(), k);
+    for (const auto& [v, k] : verdicts) std::printf("VERDICT %s %zu\n", v.c_str(), k);
+    std::printf("NODES %zu max_links %zu at %lld\n", nodes, max_lanes, static_cast<long long>(max_lanes_node));
+    return 0;
+}
