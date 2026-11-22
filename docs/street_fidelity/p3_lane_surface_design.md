@@ -102,7 +102,7 @@ the out arms left to right when their number equals k; otherwise the angle rule 
   (a closed way, typically a roundabout ring tagged as one way, paired with itself at a node it passes) has no partner:
   no interval, no claim, no dependency. Counted in the census as `SW-same`.
 - **Nose not reached within `shared_max_m` (R2b, ruling Q3).** Two cases, decided from the graph only:
-  - (a) **rejoin**: the secondary chain (the ways it continues into through plain joins) ends at a node of one of the
+  - (a) **rejoin**: the secondary chain (the chain rule below) ends at a node of one of the
     primary chain's ways. The whole secondary chain is then a **lane group** of the primary's surface: its facing side
     is open over its full length, there is no nose, and it is one component with the primary chain (a collector lane or
     a weaving lane beside the carriageway). The primary chain claims the shared length up to the secondary chain's
@@ -112,6 +112,23 @@ the out arms left to right when their number equals k; otherwise the angle rule 
     counted with reason `no_rejoin`. No `shared_max_m` claim.
   The R2 rule (claim `shared_max_m` when the nose is not reached) is withdrawn: it tied 400 m of the primary to a way it
   does not share pavement with.
+- **Chains (R2c, ruling N1; replaces "follows plain joins").** The secondary chain and the primary chain are walked by
+  the same code. At every node a chain follows the lane links of its **facing lane** (the lane on the side toward the
+  other chain): `Continue` -> that arm; `Split` -> the target on the facing side; `Join` -> the joined arm; `End` (the
+  facing lane drops) -> the next lane inward that leads on becomes the facing lane; then a lane that `Begin`s on the
+  facing side of the target becomes the facing lane. A walk against travel (a merge) reads every link reversed. A chain
+  ends only at: no outgoing link for any of its lanes (`dead_end`), a node classified at-grade (`at_grade`), the partner
+  chain (`partner`: the rejoin of (a)), or `shared_max_m` of chain length. Order: the primary is walked once without a
+  partner, the secondary stops on that chain, the primary is walked again stopping on the secondary chain (fixed, no
+  iteration).
+- **Open intervals (N1 rule 3).** Each interval opens the facing side of every way its chains cover, up to the nose (or
+  the rejoin). A way may carry open intervals from several nodes, on both sides; overlapping intervals on one side are
+  merged into one, keeping the list of owning nodes. A nested node keeps its own interval; nothing is suppressed.
+- **Projection guard (N1 rule 4).** A nose-search sample whose gap is below minus the primary paved width at that
+  station is invalid; a node with more than `projection_invalid_max_fraction` (data) invalid samples is built by the
+  fallback with reason `bad_projection`.
+- Rejected alternatives (vault G2M-037): N2 (end the interval at the secondary's stop node: re-creates defect A1 one
+  node further on) and N3 (keep (b) as ruled and raise the 2 % limit: most (b) cases were an artefact of the chain rule).
 
 ### 2.4 Lateral placement (layer 3)
 

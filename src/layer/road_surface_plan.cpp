@@ -54,14 +54,15 @@ Result<SurfacePlanRules> load_surface_plan_rules(std::span<const std::byte> byte
     if (format != "g2m.lane_graph_rules/1") return make_error(ErrorCode::Unsupported, "surface plan rules: format '" + format + "'");
     const auto* s = rd.field(j, "root", "surface"); if (!s) return fail();
     if (!rd.keys(*s, "surface", {"nose_gap_m", "nose_step_m", "shared_max_m", "relax_m_per_m", "relax_min_m", "relax_max_m",
-            "relax_zero_offset_mm", "component_max_ways", "component_max_extent_m"})) return fail();
+            "relax_zero_offset_mm", "component_max_ways", "component_max_extent_m", "projection_invalid_max_fraction"})) return fail();
     SurfacePlanRules r;
     if (!real_entry(rd, *s, "nose_gap_m", 0.1, 50.0, r.nose_gap_m) || !int_entry(rd, *s, "nose_step_m", 1, 100, r.nose_step_m) ||
         !int_entry(rd, *s, "shared_max_m", 1, 5000, r.shared_max_m) || !int_entry(rd, *s, "relax_m_per_m", 0, 1000, r.relax_m_per_m) ||
         !int_entry(rd, *s, "relax_min_m", 0, 5000, r.relax_min_m) || !int_entry(rd, *s, "relax_max_m", 0, 5000, r.relax_max_m) ||
         !real_entry(rd, *s, "relax_zero_offset_mm", 0.0, 100.0, r.relax_zero_offset_mm) ||
         !int_entry(rd, *s, "component_max_ways", 1, 100000, r.component_max_ways) ||
-        !int_entry(rd, *s, "component_max_extent_m", 1, 1000000, r.component_max_extent_m))
+        !int_entry(rd, *s, "component_max_extent_m", 1, 1000000, r.component_max_extent_m) ||
+        !real_entry(rd, *s, "projection_invalid_max_fraction", 0.0, 1.0, r.projection_invalid_max_fraction))
         return fail();
     if (r.relax_min_m > r.relax_max_m) { rd.fail("surface: relax_min_m <= relax_max_m required"); return fail(); }
     r.content_sha256 = Sha256::of(bytes);
@@ -75,6 +76,17 @@ const char* surface_fallback_name(SurfaceFallback f) {
     case SurfaceFallback::OverWays: return "over_ways";
     case SurfaceFallback::OverExtent: return "over_extent";
     case SurfaceFallback::Truncated: return "truncated";
+    case SurfaceFallback::BadProjection: return "bad_projection";
+    }
+    return "?";
+}
+const char* chain_stop_name(ChainStop s) {
+    switch (s) {
+    case ChainStop::Limit: return "limit";
+    case ChainStop::DeadEnd: return "dead_end";
+    case ChainStop::AtGrade: return "at_grade";
+    case ChainStop::Partner: return "partner";
+    case ChainStop::Missing: return "missing";
     }
     return "?";
 }
@@ -115,9 +127,15 @@ double mm(std::int64_t v) { return static_cast<double>(v) / 1000.0; }
 // One 1 m sample of a chain walked away from a node: position, unit walk direction, the carriageway edges in the walk frame (t positive
 // left of the walk direction), and the way it lies on.
 struct Sample { double x = 0, y = 0, dx = 1, dy = 0, left = 0, right = 0; std::int64_t way = 0; };
-// stop_node: the node where the walk stopped at a join that is not plain, or at a dead end (0: stopped by the length limit or a
-// missing stretch).
-struct Chain { std::vector<Sample> s; bool fit_failed = false; std::int64_t stop_node = 0; };
+// stop_node: the node where the walk stopped (0: stopped by the length limit). legs: one per way entered, from_m its entry chain
+// distance, to_m filled when the walk ends.
+struct Chain {
+    std::vector<Sample> s;
+    std::vector<ChainLeg> legs;
+    bool fit_failed = false;
+    std::int64_t stop_node = 0;
+    ChainStop stop = ChainStop::Limit;
+};
 
 // The stretch of `way` that ends at `ref` on the node side.
 std::optional<RoadStretch> stretch_at(const RoadReferenceBuilder& b, std::int64_t way, std::uint32_t ref, bool leaves) {
@@ -179,29 +197,104 @@ const NodeLaneGraph& graph_at(GraphCache& cache, const RoadReferenceBuilder& b, 
     if (it == cache.end()) it = cache.emplace(node, match_node_lanes(b, node, rr, lg)).first;
     return it->second;
 }
-// A plain join: a degree-two node whose links are all Continue.
-bool plain_join(const NodeLaneGraph& g) {
-    if (g.ends.size() != 2 || g.links.empty()) return false;
-    for (const auto& l : g.links) if (l.kind != LaneLinkKind::Continue) return false;
-    return true;
+// The number of driving lanes of `way` in one travel direction (driving_lanes_at at the way's start; 0 without a cross-section).
+std::size_t lane_count(const RoadReferenceBuilder& b, const RoadRules& rr, std::int64_t way_id, LaneDirection travel) {
+    const auto* way = find_way(b.graph(), way_id);
+    if (!way) return 0;
+    const auto base = resolve_cross_section_base(*way, rr);
+    if (!base || !base->xs) return 0;
+    std::array<LaneQuery, 32> q{};
+    return driving_lanes_at(*base->xs, 0.0, travel, q);
 }
 
-// The chain from an arm, across plain joins, up to `limit` metres.
+// How a chain walks (N1, design 2.3). with_travel: the chain walks in its lanes' travel direction (a fork's chains; a merge's walk
+// against it). facing_right: the facing lane (the lane on the side toward the partner chain) is the chain's rightmost lane in the
+// travel direction (counted grows to the right), else its leftmost.
+struct WalkFrame { bool with_travel = true; bool facing_right = false; };
+LaneDirection travel_of(const WalkFrame& f, bool leaves) { return leaves == f.with_travel ? LaneDirection::Forward : LaneDirection::Backward; }
+// Lateral key of a lane at a node, left to right in travel: (arm position on the far side of the node, counted). A degree-two node
+// lists no arms: position 0.
+std::int64_t lateral_key(const std::vector<LaneGraphEnd>& arms, const Lane& l) {
+    std::int64_t pos = 0;
+    for (std::size_t k = 0; k < arms.size(); ++k) if (arms[k].way_id == l.way_id) { pos = static_cast<std::int64_t>(k); break; }
+    return pos * 256 + l.counted;
+}
+bool same_lane(const Lane& a, std::int64_t way, int counted, LaneDirection dir) {
+    return a.way_id == way && a.counted == counted && a.direction == dir;
+}
+
+// The chain from an arm up to `limit` metres. At every node it arrives at it follows the lane links of its facing lane (N1 rule 1):
+// Continue / Join -> that lane; Split -> the target on the facing side; End (no target) -> the next lane inward that continues
+// becomes the facing lane; then a lane that Begins on the facing side of the target becomes the facing lane. A walk against travel
+// reads every link reversed (a Join is a split, an End a begin). It stops (rule 2) at a dead end, an at-grade node, a node on one
+// of `partner` (the partner chain's ways), or the length limit.
 Chain walk_chain(const RoadReferenceBuilder& b, const RoadRules& rr, const LaneGraphRules& lg, GraphCache& cache, std::int64_t way,
-                 std::uint32_t ref, bool leaves, double limit) {
+                 std::uint32_t ref, bool leaves, const WalkFrame& f, double limit, const std::vector<std::int64_t>& partner) {
     Chain c;
-    for (int guard = 0; guard < 64; ++guard) {
+    const RoadGraph& gr = b.graph();
+    LaneDirection dir = travel_of(f, leaves);
+    const std::size_t n0 = lane_count(b, rr, way, dir);
+    int facing = f.facing_right && n0 > 0 ? static_cast<int>(n0) - 1 : 0;
+    const auto on_partner = [&](std::int64_t node) {
+        for (const auto pw : partner) {
+            const auto* w = find_way(gr, pw);
+            if (w && std::find(w->node_ids.begin(), w->node_ids.end(), node) != w->node_ids.end()) return true;
+        }
+        return false;
+    };
+    for (int guard = 0; guard < 256; ++guard) {
         const auto st = stretch_at(b, way, ref, leaves);
-        if (!st || !sample_stretch(b, rr, way, *st, leaves, limit, c)) break;
-        if (static_cast<double>(c.s.size()) > limit) break;
-        const auto* w = find_way(b.graph(), way);
+        const std::size_t before = c.s.size();
+        if (!st || !sample_stretch(b, rr, way, *st, leaves, limit, c)) { c.stop = ChainStop::Missing; break; }
+        c.legs.push_back({way, ref, leaves, before == 0 ? 0.0 : static_cast<double>(before - 1), 0.0});
+        if (static_cast<double>(c.s.size()) > limit) { c.stop = ChainStop::Limit; break; }
+        const auto* w = find_way(gr, way);
         const std::int64_t node = w->node_ids[leaves ? st->end_ref : st->start_ref];
-        const auto j = b.join(way, *st, /*end=*/leaves);
-        if (!j || !*j) { c.stop_node = node; break; }
-        if (!plain_join(graph_at(cache, b, node, rr, lg))) { c.stop_node = node; break; }
-        way = (*j)->way_id; ref = (*j)->ref; leaves = (*j)->leaves_node;
+        c.stop_node = node;
+        if (on_partner(node)) { c.stop = ChainStop::Partner; break; }
+        const NodeLaneGraph& g = graph_at(cache, b, node, rr, lg);
+        if (g.flags & kLgAtGrade) { c.stop = ChainStop::AtGrade; break; }
+        // Links in walk order: src the lane on the arriving way, dst the lane it leads to.
+        const auto src = [&](const LaneLink& l) -> const Lane& { return f.with_travel ? l.from : l.to; };
+        const auto dst = [&](const LaneLink& l) -> const Lane& { return f.with_travel ? l.to : l.from; };
+        const auto& far = f.with_travel ? g.out_arms : g.in_arms;
+        // The arriving way's first lane, from the facing lane inward, that leads on; its target on the facing side.
+        const Lane* pick = nullptr;
+        std::int64_t pick_key = 0;
+        const int step = f.facing_right ? -1 : 1;
+        for (int k = facing; k >= 0 && k < 256 && !pick; k += step)
+            for (const auto& l : g.links) {
+                if (l.kind == LaneLinkKind::Turn || dst(l).way_id == 0 || !same_lane(src(l), way, k, dir)) continue;
+                const std::int64_t key = lateral_key(far, dst(l));
+                if (!pick || (f.facing_right ? key > pick_key : key < pick_key)) { pick = &dst(l); pick_key = key; }
+            }
+        if (!pick) { c.stop = ChainStop::DeadEnd; break; }
+        Lane next = *pick;
+        // A lane beginning (in walk order) on the target's way on its facing side becomes the facing lane.
+        for (const auto& l : g.links) {
+            if (l.kind == LaneLinkKind::Turn || src(l).way_id != 0) continue;
+            const Lane& d = dst(l);
+            if (d.way_id != next.way_id || d.direction != next.direction) continue;
+            if (f.facing_right ? d.counted > next.counted : d.counted < next.counted) next = d;
+        }
+        // The target lane's way end at this node the walk continues on.
+        const bool want_leaves = (next.direction == LaneDirection::Forward) == f.with_travel;
+        const LaneGraphEnd* e = nullptr;
+        for (const auto& x : g.ends) if (x.way_id == next.way_id && x.leaves_node == want_leaves) { e = &x; break; }
+        if (!e) { c.stop = ChainStop::DeadEnd; break; }
+        way = e->way_id; ref = e->ref; leaves = e->leaves_node; dir = next.direction; facing = next.counted;
+        c.stop_node = 0;
     }
+    if (c.stop == ChainStop::Limit) c.stop_node = 0;
+    for (std::size_t k = 0; k < c.legs.size(); ++k)
+        c.legs[k].to_m = k + 1 < c.legs.size() ? c.legs[k + 1].from_m : (c.s.empty() ? 0.0 : static_cast<double>(c.s.size() - 1));
     return c;
+}
+std::vector<std::int64_t> chain_ways(const Chain& c) {
+    std::vector<std::int64_t> v;
+    for (const auto& l : c.legs) v.push_back(l.way_id);
+    std::sort(v.begin(), v.end()); v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
 }
 
 void push_unique(std::vector<std::int64_t>& v, std::int64_t w) { if (v.empty() || v.back() != w) v.push_back(w); }
@@ -230,13 +323,22 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
     // Side order is left to right in travel; a fork walks with travel, a merge against it.
     r.secondary_left = fork ? si < pi : si > pi;
     const double max = static_cast<double>(rules.shared_max_m);
-    const Chain cs = walk_chain(b, rr, lg, cache, sec.way_id, sec.ref, sec.leaves_node, max);
-    const Chain cp = walk_chain(b, rr, lg, cache, r.primary.way_id, r.primary.ref, r.primary.leaves_node, max + 100.0);
+    // N1: both chains follow their facing lane. The primary is walked once without a partner, the secondary stops on that chain,
+    // and the primary is walked again stopping on the secondary chain (a fixed order, no iteration).
+    const WalkFrame fs{fork, r.secondary_left == fork};    // secondary faces walk-right when it lies left
+    const WalkFrame fp{fork, r.secondary_left != fork};
+    const Chain cp0 = walk_chain(b, rr, lg, cache, r.primary.way_id, r.primary.ref, r.primary.leaves_node, fp, max + 100.0, {});
+    const Chain cs = walk_chain(b, rr, lg, cache, sec.way_id, sec.ref, sec.leaves_node, fs, max, chain_ways(cp0));
+    const Chain cp = walk_chain(b, rr, lg, cache, r.primary.way_id, r.primary.ref, r.primary.leaves_node, fp, max + 100.0, chain_ways(cs));
     r.fit_failed = cs.fit_failed || cp.fit_failed;
     r.secondary_chain_m = cs.s.empty() ? 0.0 : static_cast<double>(cs.s.size() - 1);
     r.primary_chain_m = cp.s.empty() ? 0.0 : static_cast<double>(cp.s.size() - 1);
     r.secondary_stop_node = cs.stop_node;
     r.primary_stop_node = cp.stop_node;
+    r.secondary_stop = cs.stop;
+    r.primary_stop = cp.stop;
+    r.secondary_legs = cs.legs;
+    r.primary_legs = cp.legs;
     if (cs.s.empty() || cp.s.empty()) { r.no_partner = cs.s.empty() || cp.s.empty(); return r; }
     std::size_t at_p = 0;
     bool first = true;
@@ -258,29 +360,29 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
         if (first || gap < r.min_gap_m) r.min_gap_m = gap;
         first = false;
         at_p = best;
+        // N1 rule 4: a gap below minus the primary's paved width projects onto the wrong part of the primary chain.
+        ++r.projection_samples;
+        if (gap < -(p.left - p.right)) ++r.projection_invalid;
         if (gap >= rules.nose_gap_m) { r.reached = true; r.nose_m = d; break; }
     }
-    if (!r.reached && cs.stop_node != 0 && cs.stop_node != r.node_id) {
-        // Q3: does the secondary chain end on the primary chain (a node of one of the primary chain's ways)?
-        std::vector<std::int64_t> pw;
-        for (const auto& q : cp.s) push_unique(pw, q.way);
-        for (const auto id : pw) {
-            const auto* w = find_way(b.graph(), id);
-            if (w && std::find(w->node_ids.begin(), w->node_ids.end(), cs.stop_node) != w->node_ids.end()) { r.rejoin = true; break; }
-        }
-        if (r.rejoin) {
-            r.rejoin_node = cs.stop_node;
-            r.rejoin_m = static_cast<double>(cs.s.size() - 1);
-            // the whole secondary chain; the primary chain up to the same station
-            for (const auto& q : cs.s) push_unique(r.secondary_ways, q.way);
-            const std::size_t np = std::min(cp.s.size() - 1, cs.s.size() - 1);
-            for (std::size_t k = 0; k <= np; ++k) push_unique(r.primary_ways, cp.s[k].way);
-            return r;
-        }
+    r.bad_projection = static_cast<double>(r.projection_invalid) > rules.projection_invalid_max_fraction * static_cast<double>(r.projection_samples);
+    if (!r.reached && cs.stop == ChainStop::Partner) {
+        // Q3a / N1 rule 2: the secondary chain ends on the primary chain.
+        r.rejoin = true;
+        r.rejoin_node = cs.stop_node;
+        r.rejoin_m = static_cast<double>(cs.s.size() - 1);
+        // the whole secondary chain; the primary chain up to the same station
+        for (const auto& q : cs.s) push_unique(r.secondary_ways, q.way);
+        const std::size_t np = std::min(cp.s.size() - 1, cs.s.size() - 1);
+        for (std::size_t k = 0; k <= np; ++k) push_unique(r.primary_ways, cp.s[k].way);
+        r.secondary_open_m = r.rejoin_m;
+        r.primary_open_m = static_cast<double>(np);
+        return r;
     }
     const std::size_t ns = std::min(cs.s.size() - 1, static_cast<std::size_t>(r.nose_m));
     for (std::size_t k = 0; k <= ns; ++k) push_unique(r.secondary_ways, cs.s[k].way);
     for (std::size_t k = 0; k <= at_p; ++k) push_unique(r.primary_ways, cp.s[k].way);
+    if (r.reached) { r.secondary_open_m = static_cast<double>(ns); r.primary_open_m = static_cast<double>(at_p); }
     return r;
 }
 
@@ -469,8 +571,12 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
     });
 
     // Fallback nodes. Q3b: a not-reached interval that does not rejoin its primary.
-    for (const auto& si : plan.intervals)
-        if (!si.no_partner && !si.reached && !si.rejoin) plan.fallback_nodes.push_back({si.node_id, SurfaceFallback::NoRejoin, si.secondary.way_id});
+    // N1 rule 4: too many invalid projections -> bad_projection (before the rejoin / nose outcome is read).
+    for (const auto& si : plan.intervals) {
+        if (si.no_partner) continue;
+        if (si.bad_projection) plan.fallback_nodes.push_back({si.node_id, SurfaceFallback::BadProjection, si.secondary.way_id});
+        else if (!si.reached && !si.rejoin) plan.fallback_nodes.push_back({si.node_id, SurfaceFallback::NoRejoin, si.secondary.way_id});
+    }
     std::vector<std::int64_t> fb_nodes;
     const auto refresh_fb = [&]() {
         fb_nodes.clear();
@@ -586,6 +692,63 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
                 }
                 if (c) c->nose_m = std::max(c->nose_m, left);
                 left -= sw[wi].length_m;
+            }
+        }
+    }
+    // N1 rule 3: the open (facing) sides. Every live interval with a nose or a rejoin opens the facing side of each chain from the
+    // node to its open length; intervals on one side of a way that overlap are merged, keeping every owning node.
+    {
+        const auto ref_station = [&](std::size_t wi, std::uint32_t ref) {
+            double s = 0;
+            const auto& ids = g.ways[wi].node_ids;
+            for (std::uint32_t k = 1; k <= ref && k < ids.size(); ++k) {
+                const auto* a = find_node(g, ids[k - 1]);
+                const auto* bn = find_node(g, ids[k]);
+                if (!a || !bn) continue;
+                const double dx = mm(bn->position.x - a->position.x), dy = mm(bn->position.y - a->position.y);
+                s += std::sqrt(dx * dx + dy * dy);
+            }
+            return s;
+        };
+        std::vector<std::vector<OpenInterval>> raw(nways);
+        for (const auto& si : plan.intervals) {
+            if (!live(si) || (si.secondary_open_m <= 0 && si.primary_open_m <= 0)) continue;
+            for (int which = 0; which < 2; ++which) {
+                const auto& legs = which == 0 ? si.secondary_legs : si.primary_legs;
+                const double open = which == 0 ? si.secondary_open_m : si.primary_open_m;
+                // facing side in the walk frame: the secondary faces right when it lies left of the primary
+                const bool facing_walk_left = which == 0 ? !si.secondary_left : si.secondary_left;
+                for (const auto& leg : legs) {
+                    if (leg.from_m >= open) break;
+                    const std::size_t wi = way_index(leg.way_id);
+                    if (wi >= nways) continue;
+                    const double s0 = ref_station(wi, leg.ref), run = std::min(leg.to_m, open) - leg.from_m;
+                    OpenInterval oi;
+                    oi.left = leg.leaves ? facing_walk_left : !facing_walk_left;
+                    oi.from_m = std::clamp(leg.leaves ? s0 : s0 - run, 0.0, sw[wi].length_m);
+                    oi.to_m = std::clamp(leg.leaves ? s0 + run : s0, 0.0, sw[wi].length_m);
+                    oi.nodes = {si.node_id};
+                    raw[wi].push_back(std::move(oi));
+                }
+            }
+        }
+        for (std::size_t wi = 0; wi < nways; ++wi) {
+            auto& v = raw[wi];
+            if (v.empty()) continue;
+            std::sort(v.begin(), v.end(), [](const OpenInterval& a, const OpenInterval& b) {
+                if (a.left != b.left) return !a.left;
+                if (a.from_m != b.from_m) return a.from_m < b.from_m;
+                if (a.to_m != b.to_m) return a.to_m < b.to_m;
+                return a.nodes < b.nodes;
+            });
+            for (auto& x : v) {
+                auto& out = sw[wi].open;
+                if (!out.empty() && out.back().left == x.left && x.from_m <= out.back().to_m) {
+                    out.back().to_m = std::max(out.back().to_m, x.to_m);
+                    out.back().nodes.insert(out.back().nodes.end(), x.nodes.begin(), x.nodes.end());
+                    std::sort(out.back().nodes.begin(), out.back().nodes.end());
+                    out.back().nodes.erase(std::unique(out.back().nodes.begin(), out.back().nodes.end()), out.back().nodes.end());
+                } else out.push_back(std::move(x));
             }
         }
     }

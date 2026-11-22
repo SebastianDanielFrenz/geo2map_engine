@@ -26,6 +26,7 @@ struct SurfacePlanRules {
     double relax_zero_offset_mm = 0;     // Q1: a join whose linked boundaries and lane widths all match within this claims no relax
     std::int32_t component_max_ways = 0;     // go criterion bounds (census)
     std::int32_t component_max_extent_m = 0;
+    double projection_invalid_max_fraction = 0;   // N1 rule 4: more invalid nose-search samples than this share -> bad_projection
     ContentHash content_sha256{};
     friend bool operator==(const SurfacePlanRules&, const SurfacePlanRules&) = default;
 };
@@ -33,6 +34,18 @@ struct SurfacePlanRules {
 // value in range (nose_gap_m and relax_zero_offset_mm numbers, the rest integers) and a source beginning with "[assumed]" or "[measured]".
 Result<SurfacePlanRules> load_surface_plan_rules(std::span<const std::byte> json);
 const SurfacePlanRules& builtin_surface_plan_rules_de();
+
+// Why a chain walk stopped (N1, design 2.3): its length limit, no outgoing link for any of its lanes (or no way to continue on),
+// an at-grade node, the partner chain, or a missing stretch / sample.
+enum class ChainStop : std::uint8_t { Limit = 0, DeadEnd = 1, AtGrade = 2, Partner = 3, Missing = 4 };
+const char* chain_stop_name(ChainStop s);
+// One way of a chain: entered at `ref`, walked along the refs when `leaves`; chain distances [from_m, to_m].
+struct ChainLeg {
+    std::int64_t way_id = 0;
+    std::uint32_t ref = 0;
+    bool leaves = false;
+    double from_m = 0, to_m = 0;
+};
 
 // The shared interval of one secondary way end: from the node along the secondary chain and its partner primary chain to the nose.
 struct SharedInterval {
@@ -56,10 +69,17 @@ struct SharedInterval {
     // to its length limit or the window edge).
     double secondary_chain_m = 0, primary_chain_m = 0;
     std::int64_t secondary_stop_node = 0, primary_stop_node = 0;
+    ChainStop secondary_stop = ChainStop::Limit, primary_stop = ChainStop::Limit;
+    std::vector<ChainLeg> secondary_legs, primary_legs;
+    // N1 rule 3: how far along each chain the facing side is open (nose, or the rejoin for a lane group; 0 when neither).
+    double secondary_open_m = 0, primary_open_m = 0;
+    // N1 rule 4: nose-search samples whose gap is below -(primary paved width): invalid projections.
+    std::int32_t projection_samples = 0, projection_invalid = 0;
+    bool bad_projection = false;
 };
 
 // Why a node or component is built by the one fallback (plain separate ribbons) instead of a shared surface.
-enum class SurfaceFallback : std::uint8_t { None = 0, NoRejoin = 1, Cycle = 2, OverWays = 3, OverExtent = 4, Truncated = 5 };
+enum class SurfaceFallback : std::uint8_t { None = 0, NoRejoin = 1, Cycle = 2, OverWays = 3, OverExtent = 4, Truncated = 5, BadProjection = 6 };
 const char* surface_fallback_name(SurfaceFallback f);
 struct SurfaceFallbackNode {
     std::int64_t node_id = 0;
@@ -79,6 +99,13 @@ struct SurfaceEndClaim {
     double claim_m = 0;
     bool linked = false;     // the end has a non-Turn link at its node
 };
+// N1 rule 3: an open (facing) side of a way, stations along the way's refs; `left` in the refs' direction. Overlapping intervals
+// on one side are merged; `nodes` lists every fork/merge node that owns a part (ascending).
+struct OpenInterval {
+    bool left = false;
+    double from_m = 0, to_m = 0;
+    std::vector<std::int64_t> nodes;
+};
 struct SurfaceWay {
     std::int64_t way_id = 0;
     double length_m = 0;               // polyline length
@@ -87,6 +114,7 @@ struct SurfaceWay {
     bool lane_group = false;           // Q3a: part of a rejoining secondary chain - claimed whole, never anchored
     bool truncated = false;            // a node of the way is missing from the graph
     std::int64_t component = 0;        // the lowest way id of its component (0: the way has no linked end)
+    std::vector<OpenInterval> open;    // ascending (left, from_m)
 };
 struct SurfaceComponent {
     std::int64_t id = 0;               // the lowest way id
@@ -102,7 +130,7 @@ struct SurfacePlan {
     std::vector<SurfaceWay> ways;            // ascending way id; only ways with at least one linked end
     std::vector<SurfaceComponent> components;   // ascending id
     std::vector<std::vector<std::int64_t>> cycles;   // strongly connected sets of the secondary -> primary dependency, ascending
-    std::vector<SurfaceFallbackNode> fallback_nodes;   // NoRejoin / Cycle, ascending (node, way)
+    std::vector<SurfaceFallbackNode> fallback_nodes;   // NoRejoin / BadProjection / Cycle, ascending (node, way)
     std::size_t nodes_matched = 0;
     std::size_t fork_merge_nodes = 0;  // grade-separated nodes with at least one secondary end
 };

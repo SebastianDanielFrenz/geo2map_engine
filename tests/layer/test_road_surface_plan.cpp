@@ -17,6 +17,14 @@
 //   SA10 a no-rejoin interval not sent to the fallback                                     -> Q3 fails
 //   SA11 a cycle broken at its lowest way id                                               -> P7 fails
 //   SA12 the over-ways / over-extent component flags not set                               -> Q4 fails
+// R2c (ROADS N1: chains follow their facing lane through every link kind; SA2 is gone with plain_join):
+//   SA13 the split pick takes the target away from the facing side                       -> N1 link kinds (Join/Split) fails
+//   SA14 an End does not move the facing lane inward (only the facing lane is tried)     -> N1 link kinds (End/Begin against travel) fails
+//   SA15 the Begin rule removed                                                          -> N1 link kinds (Begin) fails
+//   SA16 open intervals on one side are not merged                                       -> N1 open intervals fails
+//   SA17 the projection guard never fires                                                -> N1 bad projection fails
+//   SA18 the walk does not stop on the partner chain                                     -> Q3 fails
+//   SA19 the walk does not stop at an at-grade node                                      -> N1 link kinds (rule 2) fails
 #include "road_fixture.h"
 #include "g2m/layer/road_surface_plan.h"
 #include <catch2/catch_test_macros.hpp>
@@ -162,7 +170,7 @@ TEST_CASE("P2 surface plan: a merge measures the same interval walked against tr
     CHECK(std::abs(i->nose_m - want) <= builtin_surface_plan_rules_de().nose_step_m);
 }
 
-TEST_CASE("P3 surface plan: the interval follows plain joins and stops at others", "[layer][surface_plan][roads]") {
+TEST_CASE("P3 surface plan: the interval follows plain joins and, N1, non-plain nodes", "[layer][surface_plan][roads]") {
     SECTION("a plain join 1->1 inside the branch") {
         const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -32}}, {5, {50, -4}}},
             {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link")),
@@ -174,16 +182,222 @@ TEST_CASE("P3 surface plan: the interval follows plain joins and stops at others
         CHECK(i->secondary_ways == std::vector<std::int64_t>{12, 13});
         CHECK(way_of(p, 13)->start.nose_m > 0);   // the rest of the nose claimed on the next way
     }
-    SECTION("a lane add at the join: not plain, the chain ends there") {
+    SECTION("N1: a lane add at the join is not plain; the chain walks on through it and reaches the nose") {
         const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -32}}, {5, {50, -4}}},
             {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link")),
              way(13, {5, 4}, oneway(2, "trunk_link"))});
         const auto p = plan(g);
         const auto* i = interval_of(p, 2, 12);
         REQUIRE(i);
-        CHECK_FALSE(i->reached);
-        CHECK(i->secondary_ways == std::vector<std::int64_t>{12});
+        CHECK(i->reached);
+        CHECK(i->secondary_ways == std::vector<std::int64_t>{12, 13});
+        CHECK(p.fallback_nodes.empty());
     }
+}
+
+namespace {
+const NodeLaneGraph lane_graph_at(const RoadGraph& g, std::int64_t node) {
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    return match_node_lanes(*b, node, builtin_road_rules_de(), builtin_lane_graph_rules_de());
+}
+std::string links_text(const NodeLaneGraph& ng) {
+    std::string s;
+    for (const auto& l : ng.links)
+        s += std::to_string(l.from.way_id) + "/" + std::to_string(l.from.counted) + "->" + std::to_string(l.to.way_id) + "/" +
+             std::to_string(l.to.counted) + ":" + lane_link_kind_name(l.kind) + " ";
+    return s;
+}
+bool has_kind(const NodeLaneGraph& ng, LaneLinkKind k) {
+    for (const auto& l : ng.links) if (l.kind == k) return true;
+    return false;
+}
+std::vector<std::int64_t> leg_ways(const std::vector<ChainLeg>& legs) {
+    std::vector<std::int64_t> v;
+    for (const auto& l : legs) v.push_back(l.way_id);
+    return v;
+}
+} // namespace
+
+// N1 rule 1 (design 2.3): the chain walks through a node along the links of its facing lane. Trunk 11 -> 10 on +x; the trunk_link 12
+// leaves on the right, so the secondary's facing lane is its leftmost (toward the trunk). Node 5 at (50, -4) is the case node.
+TEST_CASE("N1 surface plan: the chain follows its facing lane through each link kind", "[layer][surface_plan][roads]") {
+    const std::vector<std::pair<std::int64_t, std::pair<int, int>>> base{{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {50, -4}}};
+    const auto with = [&](std::vector<std::pair<std::int64_t, std::pair<int, int>>> more) { auto v = base; v.insert(v.end(), more.begin(), more.end()); return v; };
+    SECTION("Split: the target on the facing side (the left arm)") {
+        const auto g = graph_of(with({{4, {400, -32}}, {6, {200, -150}}}),
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(2, "trunk_link")),
+             way(13, {5, 4}, oneway(1, "trunk_link")), way(15, {5, 6}, oneway(1, "trunk_link"))});
+        const auto ng = lane_graph_at(g, 5);
+        CAPTURE(links_text(ng));
+        const auto p = plan(g);
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        CAPTURE(leg_ways(i->secondary_legs), chain_stop_name(i->secondary_stop));
+        REQUIRE(i->secondary_legs.size() >= 2);
+        CHECK(i->secondary_legs[1].way_id == 13);
+    }
+    SECTION("Continue at a merge: the facing lane continues while another arm's lane ends") {
+        const auto g = graph_of(with({{4, {400, -32}}, {6, {-100, -60}}}),
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link")),
+             way(16, {6, 5}, oneway(1, "trunk_link")), way(13, {5, 4}, oneway(1, "trunk_link"))});
+        const auto ng = lane_graph_at(g, 5);
+        CAPTURE(links_text(ng));
+        REQUIRE(has_kind(ng, LaneLinkKind::Continue));
+        REQUIRE(has_kind(ng, LaneLinkKind::End));
+        const auto p = plan(g);
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        CAPTURE(leg_ways(i->secondary_legs), chain_stop_name(i->secondary_stop));
+        CHECK(leg_ways(i->secondary_legs) == std::vector<std::int64_t>{12, 13});
+        CHECK(i->reached);
+    }
+    SECTION("Join, and Split within one way: the joined lane; the split target on the facing side") {
+        // Join: 12's two lanes join into 13's one. Split: 13's one lane splits into 14's two; at node 7 14's lanes go to 17 (left) and
+        // 18 (right): the walk must hold the left (facing) lane.
+        const auto g = graph_of(with({{4, {180, -14}}, {7, {280, -22}}, {8, {480, -30}}, {9, {400, -150}}}),
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(2, "trunk_link")),
+             way(13, {5, 4}, oneway(1, "trunk_link")), way(14, {4, 7}, oneway(2, "trunk_link")),
+             way(17, {7, 8}, oneway(1, "trunk_link")), way(18, {7, 9}, oneway(1, "trunk_link"))});
+        const auto n5 = lane_graph_at(g, 5), n4 = lane_graph_at(g, 4), n7 = lane_graph_at(g, 7);
+        CAPTURE(links_text(n5), links_text(n4), links_text(n7));
+        REQUIRE(has_kind(n5, LaneLinkKind::Join));
+        REQUIRE(has_kind(n4, LaneLinkKind::Split));
+        std::int64_t left_to = 0;
+        for (const auto& l : n7.links) if (l.from.way_id == 14 && l.from.counted == 0 && l.to.way_id != 0) left_to = l.to.way_id;
+        REQUIRE(left_to != 0);
+        const auto p = plan(g);
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        CAPTURE(leg_ways(i->secondary_legs), chain_stop_name(i->secondary_stop));
+        REQUIRE(i->secondary_legs.size() >= 4);
+        CHECK(i->secondary_legs[1].way_id == 13);
+        CHECK(i->secondary_legs[2].way_id == 14);
+        CHECK(i->secondary_legs[3].way_id == left_to);
+    }
+    SECTION("End and Begin, read against travel: the facing lane begins upstream (End in walk order), the next lane inward leads on") {
+        // Node 5: 12 (two 8 m lanes, the left tagged merge_to_right) and 16 merge into 13 (3 lanes); 13's left lane Begins at 5.
+        // Node 4: 13 merges into trunk 20 -> 21 on its left. The merge at 4 walks back along 13: its facing (left) lane has no
+        // source at 5, so the next lane inward (fed by the join of 12's lanes) leads on to 12.
+        const auto g = graph_of(with({{4, {400, -32}}, {6, {-100, 2}}, {30, {150, -10}}, {31, {700, -60}}}),
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)),
+             way(12, {2, 5}, {{"highway", "trunk_link"}, {"oneway", "yes"}, {"lanes", "2"}, {"turn:lanes", "merge_to_right|"}, {"width:lanes", "8|8"}}),
+             way(16, {6, 5}, oneway(1, "trunk_link")), way(13, {5, 4}, oneway(3, "trunk_link")),
+             way(20, {30, 4}, oneway(2)), way(21, {4, 31}, oneway(3))});
+        const auto n5 = lane_graph_at(g, 5), n4 = lane_graph_at(g, 4);
+        CAPTURE(links_text(n5), links_text(n4));
+        bool begins_left = false;
+        for (const auto& l : n5.links) if (l.kind == LaneLinkKind::Begin && l.to.way_id == 13 && l.to.counted == 0) begins_left = true;
+        REQUIRE(begins_left);
+        const auto p = plan(g);
+        const auto* i = interval_of(p, 4, 13);
+        REQUIRE(i);
+        CHECK_FALSE(i->fork);
+        CHECK(i->primary.way_id == 20);
+        CAPTURE(leg_ways(i->secondary_legs), chain_stop_name(i->secondary_stop));
+        REQUIRE(i->secondary_legs.size() >= 2);
+        CHECK(i->secondary_legs[1].way_id == 12);
+    }
+    SECTION("Begin in walk order: a lane that begins on the facing side of the target becomes the facing lane") {
+        // As the Join section, but 12 (two 8 m lanes, left tagged merge_to_right) and 16 merge into 13 (3 lanes) whose left lane
+        // Begins at 5; at 4 13's lanes split three ways and the walk must take the begun (left) lane's arm.
+        const auto g = graph_of(with({{4, {300, -24}}, {6, {-100, 2}}, {7, {600, -20}}, {8, {550, -90}}, {9, {420, -200}}}),
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)),
+             way(12, {2, 5}, {{"highway", "trunk_link"}, {"oneway", "yes"}, {"lanes", "2"}, {"turn:lanes", "merge_to_right|"}, {"width:lanes", "8|8"}}),
+             way(16, {6, 5}, oneway(1, "trunk_link")), way(13, {5, 4}, oneway(3, "trunk_link")),
+             way(17, {4, 7}, oneway(1, "trunk_link")), way(18, {4, 8}, oneway(1, "trunk_link")), way(19, {4, 9}, oneway(1, "trunk_link"))});
+        const auto n5 = lane_graph_at(g, 5), n4 = lane_graph_at(g, 4);
+        CAPTURE(links_text(n5), links_text(n4));
+        bool begins_left = false;
+        for (const auto& l : n5.links) if (l.kind == LaneLinkKind::Begin && l.to.way_id == 13 && l.to.counted == 0) begins_left = true;
+        REQUIRE(begins_left);
+        std::int64_t left_to = 0, joined_to = 0;
+        for (const auto& l : n4.links) {
+            if (l.from.way_id == 13 && l.from.counted == 0 && l.to.way_id != 0) left_to = l.to.way_id;
+            if (l.from.way_id == 13 && l.from.counted == 1 && l.to.way_id != 0) joined_to = l.to.way_id;
+        }
+        REQUIRE(left_to != 0);
+        REQUIRE(left_to != joined_to);
+        const auto p = plan(g);
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        CAPTURE(leg_ways(i->secondary_legs), chain_stop_name(i->secondary_stop));
+        REQUIRE(i->secondary_legs.size() >= 3);
+        CHECK(i->secondary_legs[2].way_id == left_to);
+    }
+    SECTION("rule 2: a dead end and an at-grade node stop the chain") {
+        const auto gd = graph_of(base,
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link"))});
+        const auto pd = plan(gd);
+        const auto* id = interval_of(pd, 2, 12);
+        REQUIRE(id);
+        CHECK(id->secondary_stop == ChainStop::DeadEnd);
+        CHECK(id->secondary_stop_node == 5);
+        const auto ga = graph_of(with({{7, {50, -200}}, {8, {50, 200}}}),
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link")),
+             way(17, {7, 5}, twoway(2)), way(18, {5, 8}, twoway(2))});
+        const auto pa = plan(ga);
+        const auto* ia = interval_of(pa, 2, 12);
+        REQUIRE(ia);
+        CHECK(ia->secondary_stop == ChainStop::AtGrade);
+        CHECK(ia->secondary_stop_node == 5);
+    }
+}
+
+// N1 rule 3: overlapping open intervals on one side of a way merge and keep every owning node; a nested node keeps its own interval.
+TEST_CASE("N1 surface plan: open intervals of two nodes merge on a way", "[layer][surface_plan][roads]") {
+    // Two exits on the right of a two-lane trunk, 30 m apart: 10a (2 -> 6), 10b (6 -> 3). Both noses open the trunk's right side.
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {6, {30, 0}}, {3, {700, 0}}, {4, {400, -32}}, {9, {430, -40}}},
+        {way(11, {1, 2}, oneway(2)), way(101, {2, 6}, oneway(2)), way(102, {6, 3}, oneway(2)),
+         way(12, {2, 4}, oneway(1, "trunk_link")), way(16, {6, 9}, oneway(1, "trunk_link"))});
+    const auto p = plan(g);
+    const auto* a = interval_of(p, 2, 12);
+    const auto* b = interval_of(p, 6, 16);
+    REQUIRE(a); REQUIRE(b);
+    CHECK(a->reached);
+    CHECK(b->reached);   // nested: the second node keeps its own interval
+    CAPTURE(leg_ways(a->primary_legs), a->primary_open_m, b->primary_open_m);
+    const auto* t = way_of(p, 102);
+    REQUIRE(t);
+    REQUIRE_FALSE(t->open.empty());
+    std::size_t right = 0;
+    for (const auto& o : t->open) {
+        CAPTURE(o.left, o.from_m, o.to_m);
+        CHECK_FALSE(o.left);   // the trunk's right side, along its refs
+        ++right;
+        CHECK(o.nodes == std::vector<std::int64_t>{2, 6});
+        CHECK(o.from_m == 0);
+    }
+    CHECK(right == 1);
+    // the branch's own facing side: 12 walks along its refs and faces left
+    const auto* s = way_of(p, 12);
+    REQUIRE(s);
+    REQUIRE(s->open.size() == 1);
+    CHECK(s->open.front().left);
+    CHECK(s->open.front().nodes == std::vector<std::int64_t>{2});
+}
+
+// N1 rule 4: a secondary that crosses over to the other side of its primary (a flyover) projects onto the wrong part of the primary:
+// gaps below minus the primary's paved width; more than projection_invalid_max_fraction of such samples -> bad_projection.
+TEST_CASE("N1 surface plan: a bad projection falls back", "[layer][surface_plan][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {100, -5}}, {5, {160, 40}}, {6, {350, 40}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4, 5, 6}, oneway(1, "trunk_link"))});
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    auto rules = builtin_surface_plan_rules_de();
+    const auto p = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), rules);
+    const auto* i = interval_of(p, 2, 12);
+    REQUIRE(i);
+    CAPTURE(i->projection_samples, i->projection_invalid, i->min_gap_m);
+    CHECK(i->bad_projection);
+    REQUIRE(p.fallback_nodes.size() == 1);
+    CHECK(p.fallback_nodes.front().reason == SurfaceFallback::BadProjection);
+    CHECK(p.fallback_nodes.front().node_id == 2);
+    // the share is data: with the whole interval allowed invalid the node is a plain no-rejoin
+    rules.projection_invalid_max_fraction = 1.0;
+    const auto q = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), rules);
+    REQUIRE(q.fallback_nodes.size() == 1);
+    CHECK(q.fallback_nodes.front().reason == SurfaceFallback::NoRejoin);
 }
 
 TEST_CASE("P4 surface plan: a short way between two joins is unanchored and ties its neighbours", "[layer][surface_plan][roads]") {
@@ -268,10 +482,9 @@ TEST_CASE("Q3 surface plan: a not-reached secondary rejoins (lane group) or fall
         CHECK(std::binary_search(c->ways.begin(), c->ways.end(), std::int64_t{10}));
         CHECK(c->fallback == SurfaceFallback::None);
     }
-    SECTION("a branch whose chain ends elsewhere (P3's lane add): the node falls back, nothing claimed there") {
-        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -32}}, {5, {50, -4}}},
-            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link")),
-             way(13, {5, 4}, oneway(2, "trunk_link"))});
+    SECTION("a branch whose chain ends before its gore opens (a dead end after 50 m): the node falls back, nothing claimed there") {
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {50, -4}}},
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link"))});
         const auto p = plan(g);
         const auto* i = interval_of(p, 2, 12);
         REQUIRE(i);
@@ -281,7 +494,7 @@ TEST_CASE("Q3 surface plan: a not-reached secondary rejoins (lane group) or fall
         CHECK(p.fallback_nodes.front().node_id == 2);
         CHECK(p.fallback_nodes.front().reason == SurfaceFallback::NoRejoin);
         CHECK(p.fallback_nodes.front().way_id == 12);
-        CHECK(way_of(p, 12)->start.claim_m == 0);
+        for (const auto& w : p.ways) if (w.way_id == 12) CHECK(w.start.claim_m == 0);
         for (const auto& c : p.components) CHECK_FALSE(std::binary_search(c.nodes.begin(), c.nodes.end(), std::int64_t{2}));
     }
 }
