@@ -360,9 +360,10 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
         if (first || gap < r.min_gap_m) r.min_gap_m = gap;
         first = false;
         at_p = best;
-        // N1 rule 4: a gap below minus the primary's paved width projects onto the wrong part of the primary chain.
+        // N1 rule 4 / R2d P1: a gap below minus both paved widths projects onto the wrong part of the primary chain (at the node
+        // itself the two ways overlap by (w_s + w_p) / 2, so the primary width alone is crossed by a secondary as wide as it).
         ++r.projection_samples;
-        if (gap < -(p.left - p.right)) ++r.projection_invalid;
+        if (gap < -((p.left - p.right) + (a.left - a.right))) ++r.projection_invalid;
         if (gap >= rules.nose_gap_m) { r.reached = true; r.nose_m = d; break; }
     }
     r.bad_projection = static_cast<double>(r.projection_invalid) > rules.projection_invalid_max_fraction * static_cast<double>(r.projection_samples);
@@ -377,6 +378,26 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
         for (std::size_t k = 0; k <= np; ++k) push_unique(r.primary_ways, cp.s[k].way);
         r.secondary_open_m = r.rejoin_m;
         r.primary_open_m = static_cast<double>(np);
+        return r;
+    }
+    // R2d P2: the secondary stops at an at-grade node before the nose, or the primary stops at one first (also before a nose found
+    // beyond the primary chain's end): one surface up to that station on both chains.
+    const double ls = static_cast<double>(cs.s.size() - 1), lp = static_cast<double>(cp.s.size() - 1);
+    const bool sec_junction = !r.reached && cs.stop == ChainStop::AtGrade;
+    const bool prim_junction = cp.stop == ChainStop::AtGrade && lp <= ls && (!r.reached || r.nose_m > lp);
+    if (sec_junction || prim_junction) {
+        const bool prim_first = prim_junction && (!sec_junction || lp < ls);
+        r.reached = false;
+        r.nose_m = rules.shared_max_m;
+        r.to_junction = true;
+        r.junction_node = prim_first ? cp.stop_node : cs.stop_node;
+        r.junction_m = prim_first ? lp : ls;
+        const std::size_t js = static_cast<std::size_t>(std::min(r.junction_m, ls));
+        const std::size_t jp = static_cast<std::size_t>(std::min(r.junction_m, lp));
+        for (std::size_t k = 0; k <= js; ++k) push_unique(r.secondary_ways, cs.s[k].way);
+        for (std::size_t k = 0; k <= jp; ++k) push_unique(r.primary_ways, cp.s[k].way);
+        r.secondary_open_m = static_cast<double>(js);
+        r.primary_open_m = static_cast<double>(jp);
         return r;
     }
     const std::size_t ns = std::min(cs.s.size() - 1, static_cast<std::size_t>(r.nose_m));
@@ -575,7 +596,7 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
     for (const auto& si : plan.intervals) {
         if (si.no_partner) continue;
         if (si.bad_projection) plan.fallback_nodes.push_back({si.node_id, SurfaceFallback::BadProjection, si.secondary.way_id});
-        else if (!si.reached && !si.rejoin) plan.fallback_nodes.push_back({si.node_id, SurfaceFallback::NoRejoin, si.secondary.way_id});
+        else if (!si.reached && !si.rejoin && !si.to_junction) plan.fallback_nodes.push_back({si.node_id, SurfaceFallback::NoRejoin, si.secondary.way_id});
     }
     std::vector<std::int64_t> fb_nodes;
     const auto refresh_fb = [&]() {
@@ -670,9 +691,9 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
     // Nose claims: a reached interval claims its nose along both chains; a rejoining one (Q3a) makes its secondary chain a lane group
     // and claims the primary chain up to the rejoin station. No other interval claims.
     for (const auto& si : plan.intervals) {
-        if (!live(si) || (!si.reached && !si.rejoin)) continue;
+        if (!live(si) || (!si.reached && !si.rejoin && !si.to_junction)) continue;
         if (si.rejoin) for (const auto w : si.secondary_ways) if (const auto wi = way_index(w); wi < nways) sw[wi].lane_group = true;
-        const double nose = si.rejoin ? si.rejoin_m : si.nose_m;
+        const double nose = si.rejoin ? si.rejoin_m : si.to_junction ? si.junction_m : si.nose_m;
         for (const auto* chain : {&si.secondary_ways, &si.primary_ways}) {
             if (si.rejoin && chain == &si.secondary_ways) continue;
             double left = nose;
@@ -779,7 +800,7 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
         for (const auto x : ends) { d.unite(ends.front(), x); in_comp[x] = 1; end_node.push_back({x, id}); }
     }
     for (const auto& si : plan.intervals) {
-        if (!live(si) || !si.rejoin) continue;
+        if (!live(si) || (!si.rejoin && !si.to_junction)) continue;
         std::vector<std::size_t> ends;
         end_index(si.primary, ends);
         for (const auto w : si.secondary_ways) if (const auto wi = way_index(w); wi < nways) { ends.push_back(2 * wi); ends.push_back(2 * wi + 1); }

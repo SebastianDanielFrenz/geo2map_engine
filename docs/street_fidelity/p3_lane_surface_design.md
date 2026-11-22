@@ -126,7 +126,17 @@ the out arms left to right when their number equals k; otherwise the angle rule 
   merged into one, keeping the list of owning nodes. A nested node keeps its own interval; nothing is suppressed.
 - **Projection guard (N1 rule 4).** A nose-search sample whose gap is below minus the primary paved width at that
   station is invalid; a node with more than `projection_invalid_max_fraction` (data) invalid samples is built by the
-  fallback with reason `bad_projection`.
+  fallback with reason `bad_projection`. (R2d, ruling P1) The threshold is minus the primary AND secondary paved widths at
+  the sample: at the node the two ways overlap by half their summed widths, so the primary width alone was crossed by every
+  secondary at least as wide as its primary (53 of 75 region `bad_projection` nodes had reached their nose).
+- **To the junction (R2d, ruling P2).** A third outcome next to nose and rejoin, not a fallback: when the secondary chain
+  stops at an at-grade node before the nose is reached, or the primary chain stops at one first (also when a nose would only
+  be found beyond the primary chain's end), the two ways are one surface up to that node: the facing sides of both chains
+  are open from the fork/merge node to that station, there is no nose, the interval is recorded `to_junction` and unioned
+  into one component as for a rejoin. The at-grade node itself is not this layer's work. Only `dead_end` and `limit`
+  stops remain case (b) (`no_rejoin`).
+- Rejected P3: count the fallback share only over grade-separated fork/merge nodes. A slip lane at a junction is the same
+  pavement defect as a gore; hiding it from the metric hides A1-type defects.
 - Rejected alternatives (vault G2M-037): N2 (end the interval at the secondary's stop node: re-creates defect A1 one
   node further on) and N3 (keep (b) as ruled and raise the 2 % limit: most (b) cases were an artefact of the chain rule).
 

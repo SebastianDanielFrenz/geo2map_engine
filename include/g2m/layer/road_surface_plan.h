@@ -76,6 +76,11 @@ struct SharedInterval {
     // N1 rule 4: nose-search samples whose gap is below -(primary paved width): invalid projections.
     std::int32_t projection_samples = 0, projection_invalid = 0;
     bool bad_projection = false;
+    // R2d ruling P2, a not-reached interval: a chain stops at an at-grade node (the secondary, or the primary first) before the nose:
+    // one paved surface up to that node, open facing sides from the node to `junction_m` on both chains, no nose, no fallback.
+    bool to_junction = false;
+    std::int64_t junction_node = 0;
+    double junction_m = 0;
 };
 
 // Why a node or component is built by the one fallback (plain separate ribbons) instead of a shared surface.

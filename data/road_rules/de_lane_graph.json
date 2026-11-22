@@ -29,7 +29,7 @@
     "relax_min_m":            { "value": 30,   "source": "[assumed] the shortest relax a linked primary-primary end claims when its lanes do not match (ROADS Q1, 2026-11-22: a matching join claims 0, see relax_zero_offset_mm)" },
     "relax_zero_offset_mm":   { "value": 0.5,  "source": "[assumed] ROADS Q1 2026-11-22: a join claims no relax when every linked lane boundary on both sides and every linked lane width match within this; a plain split of one carriageway (bridge, tag change) then anchors its ways" },
     "relax_max_m":            { "value": 80,   "source": "[assumed] the longest relax: a 6.7 m offset at 12 m/m; larger offsets are tag errors, not designs" },
-    "projection_invalid_max_fraction": { "value": 0.2, "source": "[assumed] ROADS N1 rule 4, 2026-11-22: a nose-search sample whose gap is below minus the primary paved width projects onto the wrong part of the primary chain; a node with more than this share of such samples falls back (bad_projection)" },
+    "projection_invalid_max_fraction": { "value": 0.2, "source": "[assumed] ROADS N1 rule 4, 2026-11-22: a nose-search sample whose gap is below minus the primary and secondary paved widths (R2d ruling P1) projects onto the wrong part of the primary chain; a node with more than this share of such samples falls back (bad_projection)" },
     "component_max_ways":     { "value": 64,   "source": "[assumed] go criterion: a surface component solved as one unit holds at most this many ways" },
     "component_max_extent_m": { "value": 1500, "source": "[assumed] go criterion: a component's claimed geometry fits a 1500 m bbox diagonal, about one L2 tile (1024 m) plus half a tile of context" }
   }

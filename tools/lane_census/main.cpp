@@ -23,7 +23,8 @@
 //   --surfaces (R2, design 2.3/2.5): one region-wide graph over every L2 tile of the box, plan_road_surfaces on it, raw records:
 //   SI node E N secondary primary fork|merge L|R reached nose min_gap fit_failed no_partner sec_ways prim_ways same_way rejoin
 //      rejoin_node rejoin_m sec_chain_m prim_chain_m sec_stop_node prim_stop_node sec_stop prim_stop proj_samples proj_invalid
-//      bad_projection   (R2c: stop = limit / dead_end / at_grade / partner / missing)
+//      bad_projection to_junction junction_node junction_m   (R2c: stop = limit / dead_end / at_grade / partner / missing;
+//      R2d: to_junction = a chain stopped at an at-grade node before the nose)
 //   OI way L|R from to nodes=a,b,..   (R2c, N1 rule 3: one merged open interval of a way, stations along its refs)
 //   SW way highway length claim_start claim_end anchored lane_group truncated component; a claim is
 //      relax/offset/nose/taper/claim/boundary_diff/width_diff/relax_zero
@@ -224,14 +225,15 @@ int run_surfaces(TileStore& store, const char* scope, const TileKey& k0, const T
     };
     for (const auto& i : plan.intervals) {
         const auto* n = node_at(i.node_id);
-        std::printf("SI %lld %.2f %.2f %lld %lld %s %c %d %.0f %.3f %d %d %s %s %d %d %lld %.0f %.0f %.0f %lld %lld %s %s %d %d %d\n", static_cast<long long>(i.node_id),
+        std::printf("SI %lld %.2f %.2f %lld %lld %s %c %d %.0f %.3f %d %d %s %s %d %d %lld %.0f %.0f %.0f %lld %lld %s %s %d %d %d %d %lld %.0f\n", static_cast<long long>(i.node_id),
                     n ? n->position.x / 1000.0 : 0.0, n ? n->position.y / 1000.0 : 0.0, static_cast<long long>(i.secondary.way_id),
                     static_cast<long long>(i.primary.way_id), i.fork ? "fork" : "merge", i.secondary_left ? 'L' : 'R', i.reached ? 1 : 0, i.nose_m,
                     i.min_gap_m, i.fit_failed ? 1 : 0, i.no_partner ? 1 : 0, ids_text(i.secondary_ways).c_str(), ids_text(i.primary_ways).c_str(),
                     i.same_way ? 1 : 0, i.rejoin ? 1 : 0, static_cast<long long>(i.rejoin_node), i.rejoin_m,
                     i.secondary_chain_m, i.primary_chain_m, static_cast<long long>(i.secondary_stop_node),
                     static_cast<long long>(i.primary_stop_node), chain_stop_name(i.secondary_stop), chain_stop_name(i.primary_stop),
-                    i.projection_samples, i.projection_invalid, i.bad_projection ? 1 : 0);
+                    i.projection_samples, i.projection_invalid, i.bad_projection ? 1 : 0, i.to_junction ? 1 : 0,
+                    static_cast<long long>(i.junction_node), i.junction_m);
     }
     for (const auto& w : plan.ways) {
         const auto* rw = way_at(w.way_id);

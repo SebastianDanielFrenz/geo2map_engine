@@ -25,6 +25,12 @@
 //   SA17 the projection guard never fires                                                -> N1 bad projection fails
 //   SA18 the walk does not stop on the partner chain                                     -> Q3 fails
 //   SA19 the walk does not stop at an at-grade node                                      -> N1 link kinds (rule 2) fails
+// R2d (ROADS rulings P1, P2):
+//   SA20 the guard threshold back to -(primary width) only                               -> P1 fails (the 2-lane branch)
+//   SA21 no to_junction when the secondary stops at an at-grade node                     -> P2 (secondary) fails
+//   SA22 no to_junction when the primary stops at an at-grade node first                 -> P2 (primary) fails
+//   SA23 to_junction intervals not unioned with their primary end: no test fails; the union is implied (the junction claim
+//        makes every chain way unanchored, which unions its ends), kept for symmetry with the rejoin
 #include "road_fixture.h"
 #include "g2m/layer/road_surface_plan.h"
 #include <catch2/catch_test_macros.hpp>
@@ -398,6 +404,75 @@ TEST_CASE("N1 surface plan: a bad projection falls back", "[layer][surface_plan]
     const auto q = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), rules);
     REQUIRE(q.fallback_nodes.size() == 1);
     CHECK(q.fallback_nodes.front().reason == SurfaceFallback::NoRejoin);
+}
+
+// R2d P1: at the node the two ways overlap, gap -(w_s + w_p) / 2, which is below -w_p as soon as w_s >= w_p (two equal links:
+// exactly -w_p, and any dip of the branch below it). The guard counts only gaps below -(w_p + w_s); a real wrong projection (the
+// flyover of "N1 bad projection") still falls back.
+TEST_CASE("P1 surface plan: a link splitting from a link no wider than itself is no bad projection", "[layer][surface_plan][roads]") {
+    for (const int lanes : {1, 2}) {
+        CAPTURE(lanes);
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {300, -24}}},
+            {way(11, {1, 2}, oneway(1, "trunk_link")), way(10, {2, 3}, oneway(1, "trunk_link")), way(12, {2, 4}, oneway(lanes, "trunk_link"))});
+        const auto p = plan(g);
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        REQUIRE(i->primary.way_id == 10);
+        const double wp = edges_of(g, 10).left - edges_of(g, 10).right, ws = edges_of(g, 12).left - edges_of(g, 12).right;
+        CAPTURE(wp, ws, i->projection_samples, i->projection_invalid, i->min_gap_m, i->nose_m);
+        CHECK(ws == lanes * wp);
+        CHECK(i->reached);
+        CHECK(i->min_gap_m < -wp + 0.05);           // at (or, wider, below) the old threshold at the node
+        CHECK(i->projection_invalid == 0);
+        CHECK_FALSE(i->bad_projection);
+        CHECK(p.fallback_nodes.empty());
+    }
+}
+
+// R2d P2: a chain that stops at an at-grade node before the nose shares one surface with its partner up to that node.
+TEST_CASE("P2 surface plan: a chain stopping at an at-grade node is a shared surface to the junction", "[layer][surface_plan][roads]") {
+    SECTION("the secondary stops at the junction") {
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {700, 0}}, {5, {50, -4}}, {7, {50, -200}}, {8, {50, 200}}},
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link")),
+             way(17, {7, 5}, twoway(2)), way(18, {5, 8}, twoway(2))});
+        const auto p = plan(g);
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        CAPTURE(i->min_gap_m, i->junction_m, chain_stop_name(i->secondary_stop), chain_stop_name(i->primary_stop));
+        CHECK_FALSE(i->reached);
+        CHECK_FALSE(i->rejoin);
+        CHECK(i->to_junction);
+        CHECK(i->junction_node == 5);
+        CHECK(i->junction_m == i->secondary_open_m);
+        CHECK(i->secondary_open_m > 40);
+        CHECK(p.fallback_nodes.empty());
+        const auto* s = way_of(p, 12);
+        REQUIRE(s);
+        REQUIRE(s->open.size() == 1);
+        CHECK(std::abs(s->open.front().to_m - s->length_m) < 1.5);
+        // one component with the primary end, as for a rejoin
+        const auto* c = comp_with(p.components, 12);
+        REQUIRE(c);
+        CHECK(std::binary_search(c->ways.begin(), c->ways.end(), std::int64_t{10}));
+    }
+    SECTION("the primary stops at a junction first") {
+        // The trunk crosses a two-way road at grade 40 m after the exit; the branch diverges slowly and dead-ends far on.
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {40, 0}}, {9, {700, 0}}, {4, {500, -40}}, {7, {40, -200}}, {8, {40, 200}}},
+            {way(11, {1, 2}, oneway(2)), way(10, {2, 3}, oneway(1)), way(19, {3, 9}, oneway(1)), way(12, {2, 4}, oneway(1, "trunk_link")),
+             way(17, {7, 3}, twoway(2)), way(18, {3, 8}, twoway(2))});
+        const auto p = plan(g);
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        CAPTURE(i->min_gap_m, i->junction_m, chain_stop_name(i->secondary_stop), chain_stop_name(i->primary_stop), i->primary_chain_m);
+        REQUIRE(i->primary_stop == ChainStop::AtGrade);
+        CHECK_FALSE(i->reached);
+        CHECK(i->to_junction);
+        CHECK(i->junction_node == 3);
+        CHECK(std::abs(i->junction_m - 40) < 1.5);
+        CHECK(i->secondary_open_m == i->junction_m);
+        CHECK(i->primary_open_m == i->junction_m);
+        CHECK(p.fallback_nodes.empty());
+    }
 }
 
 TEST_CASE("P4 surface plan: a short way between two joins is unanchored and ties its neighbours", "[layer][surface_plan][roads]") {
