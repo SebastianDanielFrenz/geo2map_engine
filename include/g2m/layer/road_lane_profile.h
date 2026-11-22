@@ -1,0 +1,173 @@
+// Street fidelity P3, layer 3: lateral placement (design docs/street_fidelity/p3_lane_surface_design.md section 2.4, vault
+// G2M-037). For every surface component of the plan (road_surface_plan.h) the construction gives each way a lane profile: its free
+// placement (resolve_cross_section_base) plus an offset c(s) and per-band width deltas, each a sum of C1 knot functions, built in the
+// dependency order of 2.4 (rule 2 primary-primary nodes, rule 4 scaling, rule 3 secondaries in topological order). One checker
+// (I1-I5) decides whether the component keeps it or takes the fallback.
+//
+// Phase R3: measurement only. Nothing served reads this; roads.geom stays encoding 10. Only + - * / and the det math; no iteration
+// to convergence; nothing iterates an unordered container. Bounds and tolerances: the "profile" block of
+// data/road_rules/de_lane_graph.json.
+#pragma once
+#include "g2m/core/hash.h"
+#include "g2m/core/result.h"
+#include "g2m/layer/road_cross_section.h"
+#include "g2m/layer/road_lane_graph.h"
+#include "g2m/layer/road_reference.h"
+#include "g2m/layer/road_rules.h"
+#include "g2m/layer/road_surface_plan.h"
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace g2m {
+
+struct LaneProfileRules {
+    double max_shift_per_m = 0;          // I4 bound on |dc/ds| (ruling Q2)
+    std::int32_t min_lane_mm = 0, max_lane_mm = 0;   // I3 band (ruling Q3)
+    std::int32_t overlap_tol_mm = 0;     // I1 / I5 (ruling Q5)
+    std::int32_t continuity_tol_mm = 0;  // I2 (ruling Q5)
+    std::int32_t max_knots = 0;          // a way's offset with more knots takes the fallback `knots` (ruling Q4)
+    double shared_min_cos = 0;           // rule 3: cos(theta) below this at an overlapping sample = no shared surface (ruling A)
+    double max_shared_shift_per_m = 0;   // I4 (ii): the shear bound inside a shared-overlap stretch (ruling A)
+    ContentHash content_sha256{};
+    friend bool operator==(const LaneProfileRules&, const LaneProfileRules&) = default;
+};
+// Reads the "profile" block of a g2m.lane_graph_rules/1 file (strict: unknown or missing keys rejected, {value, source} entries with
+// a source beginning "[assumed]" or "[measured]").
+Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> json);
+const LaneProfileRules& builtin_lane_profile_rules_de();
+
+struct ProfileKnot {
+    double s_m = 0, v_m = 0;
+    friend bool operator==(const ProfileKnot&, const ProfileKnot&) = default;
+};
+// A C1 function over ascending knots: between two knots v_k + (v_k+1 - v_k) S((s - s_k) / (s_k+1 - s_k)) with S road_smooth_step;
+// the first value before the first knot, the last after the last. Two knots at the same station are a step (never constructed).
+struct KnotFunction {
+    std::vector<ProfileKnot> knots;
+    double at(double s) const noexcept;
+    double slope(double s) const noexcept;
+    // the largest |dv/ds| (2 |dv| / ds of a segment, at its midpoint)
+    double max_slope() const noexcept;
+    friend bool operator==(const KnotFunction&, const KnotFunction&) = default;
+};
+
+enum class ProfileRule : std::uint8_t { Relax = 2, Secondary = 3 };
+// One term of a way's offset or of a band's width delta.
+struct ProfilePart {
+    KnotFunction f;                    // stations along the way's fitted reference, value in metres
+    ProfileRule rule = ProfileRule::Relax;
+    std::int64_t node_id = 0;          // the node the part was built for
+    bool taper = false;                // a width ramp of a lane that begins / ends / splits (I3 is not checked over it)
+    std::int8_t end = -1;              // 0: anchored at station 0, 1: at the way's end, -1: at an inner station (never scaled)
+    friend bool operator==(const ProfilePart&, const ProfilePart&) = default;
+};
+struct WayProfile {
+    std::int64_t way_id = 0;
+    double length_m = 0;               // fitted reference length
+    RoadCrossSection free;             // rule 1: the way's own tags
+    std::vector<ProfilePart> offset;   // c(s) = sum, metres, positive left of the reference
+    std::vector<std::vector<ProfilePart>> width;   // per band: width delta (m) = sum
+    double scale_start = 1, scale_end = 1;         // rule 4: the factor the end's Relax parts were scaled by
+    double offset_m(double s) const noexcept;
+    double offset_slope(double s) const noexcept;
+    double band_width_m(std::size_t band, double s) const noexcept;
+    bool in_taper(std::size_t band, double s) const noexcept;
+    // bands.size() + 1 boundaries, left to right, as RoadCrossSection::boundaries_at with c(s) and the width deltas
+    bool boundaries_at(double s, std::span<double> out) const noexcept;
+    std::size_t offset_knots() const noexcept;
+    // max |dc/ds| (analytic slopes summed at every part segment midpoint and every metre)
+    double max_offset_slope() const noexcept;
+    friend bool operator==(const WayProfile&, const WayProfile&) = default;
+};
+
+enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11 };
+const char* profile_fallback_name(ProfileFallback f);
+
+// The one invariant checker's result. margin[k] (I1..I5 at k = 0..4): the bound minus the worst measured value (I1 / I2 / I5 metres,
+// I3 metres to the nearer band edge, I4 per metre); negative = violated; `measured` false when the component has nothing to measure.
+// I4 (ruling A): outside shared-overlap stretches |dc/ds| of every way; inside them the facing edge's lateral rate in the primary's
+// frame. The shear (|dc/ds| of the secondary inside a stretch) has its own margin and fallback.
+struct InvariantReport {
+    double margin[5] = {0, 0, 0, 0, 0};
+    bool measured[5] = {false, false, false, false, false};
+    std::int64_t worst_way[5] = {0, 0, 0, 0, 0};
+    double worst_s[5] = {0, 0, 0, 0, 0};
+    bool split_sum_exact = true;       // I2: every Split / Join pair sums to the single lane's width in integer mm
+    bool i1_rate = false;              // the worst I1 violation lies on an open side whose construction was rate-limited
+    double shear_margin = 0;           // max_shared_shift_per_m minus the largest shear
+    bool shear_measured = false;
+    ProfileFallback reason = ProfileFallback::None;   // the first failing invariant (I1 reported as Rate when i1_rate)
+};
+// Landing figures of one secondary end (census, acceptance): travel frame at the node, metres.
+struct ProfileLanding {
+    std::int64_t node_id = 0, secondary_way = 0, primary_way = 0;
+    bool fork = false, live = false;   // live: a shared interval (nose, rejoin, junction) drove rule 3
+    bool node_valid = false;
+    double gap_node_m = 0;             // facing driving-lane edges apart at the node (+ apart, - overlapping)
+    double centre_m = 0;               // the largest |linked lane centre - its partner lane's centre| at the node
+    bool gap_valid = false;
+    double min_gap_m = 0;              // the smallest solved facing gap from the node to the open end (I5 stations)
+    double max_gap_m = 0;              // the largest
+    std::size_t invalid = 0;           // I5 stations without a valid projection
+    double open_m = 0;
+    bool rate_clamped = false;
+};
+struct ComponentProfile {
+    std::int64_t id = 0;
+    std::vector<WayProfile> ways;      // ascending way id
+    std::size_t intervals = 0;         // live shared intervals placed by rule 3
+    bool fork_merge = false;           // the component holds a secondary end
+    bool rate_clamped = false;
+    // one per live interval rule 3 placed, ascending (node, secondary way)
+    struct IntervalNote {
+        std::int64_t node_id = 0, secondary_way = 0;
+        bool clamped = false;          // unused since ruling A (rule 3 follows its target inside the overlap)
+        double need_rate = 0;          // the largest |du/ds| of the targets (per metre)
+        double class_rate = 0;         // 1 / taper.shift_m_per_m of the secondary's class (the ramp-out rate)
+        bool node_target = false;      // c(0) came from linked lanes (else from the gap rule at the node)
+        double overlap_m = 0;          // chain length of the shared-overlap stretch (0: none)
+        double d_lo = -1, d_hi = -1;   // the stretch along the secondary chain (d_lo < 0: none)
+        bool cos_node_valid = false, cos_last_valid = false;
+        double cos_node = 1;           // cos(theta) at the node (d = 0)
+        double cos_last = 1;           // at the last sample with g < 0
+        double min_cos = 1;            // the smallest over the samples with g < 0
+        bool angle = false;            // min_cos < shared_min_cos
+    };
+    std::vector<IntervalNote> notes;
+    // One per secondary way a shared-overlap stretch lies on (ascending node, interval way, way, s_lo). Shear figures filled by check.
+    struct SharedStretch {
+        std::int64_t node_id = 0, secondary_way = 0, way_id = 0;
+        double s_lo = 0, s_hi = 0;     // stations along the way's fitted reference
+        double max_shear = 0;          // the largest |dc/ds| inside
+        double over_half_m = 0;        // metres with |dc/ds| > 0.5
+        double max_edge_rate = 0;      // the facing edge's lateral rate in the primary's frame (I4 ii), per interval
+    };
+    std::vector<SharedStretch> stretches;
+    std::size_t max_offset_knots = 0;
+    ProfileFallback fallback = ProfileFallback::None;
+    InvariantReport report;
+    std::vector<ProfileLanding> landings;
+};
+
+// Solves the components of `plan` (made by plan_road_surfaces over the same builder and rules). Not thread safe (caches).
+class LaneProfileSolver {
+public:
+    LaneProfileSolver(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneGraphRules& lg_rules,
+                      const SurfacePlanRules& surface_rules, const LaneProfileRules& rules, const SurfacePlan& plan);
+    ~LaneProfileSolver();
+    LaneProfileSolver(const LaneProfileSolver&) = delete;
+    LaneProfileSolver& operator=(const LaneProfileSolver&) = delete;
+    // Rules 1-4 for plan.components[index]; fallback Plan / Geometry / Knots are set here, the invariants are not checked.
+    ComponentProfile construct(std::size_t index) const;
+    // The one checker (I1-I5) over `profile` (tests may alter it first); also fills profile.landings.
+    InvariantReport check(std::size_t index, ComponentProfile& profile) const;
+    // construct + check; a failing invariant sets fallback to its reason.
+    ComponentProfile solve(std::size_t index) const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+} // namespace g2m

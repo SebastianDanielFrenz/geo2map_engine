@@ -33,11 +33,21 @@
 //   FB node reason way   (R2b: a node built by the fallback: no_rejoin / cycle)
 //   NODES_MATCHED n; FORK_MERGE_NODES n
 //   --geom-box E0 N0 E1 N1 (with --surfaces): WG way highway x,y;x,y;... for every way with a node in that box.
+//   --profiles (R3, design 2.4): the --surfaces graph and plan, then LaneProfileSolver::solve per component:
+//   PC id ways nodes fallback fork_merge intervals rate_clamped max_knots split_exact i1_rate m1..m5 (margin, "-" unmeasured)
+//      w1..w5 (worst way per invariant) shear (shear margin, "-" no shared-overlap stretch)
+//   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
+//   PL component node secondary primary fork|merge live node_valid gap_node centre gap_valid min_gap open
+//   PN component node secondary clamped need_rate class_rate node_target overlap_m cos_node_valid cos_node cos_last_valid cos_last
+//      min_cos angle   (one per live interval rule 3 placed)
+//   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate   (one per shared-overlap stretch per way)
+//   PT way highway band kind width_mm   (a counted non-parking band outside [min_lane_mm, max_lane_mm] by its own tags)
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
 #include "g2m/core/tile_key.h"
 #include "g2m/layer/road_cross_section.h"
 #include "g2m/layer/road_graph_tile.h"
 #include "g2m/layer/road_lane_graph.h"
+#include "g2m/layer/road_lane_profile.h"
 #include "g2m/layer/road_reference.h"
 #include "g2m/layer/road_rules.h"
 #include "g2m/layer/road_surface_plan.h"
@@ -266,12 +276,90 @@ int run_surfaces(TileStore& store, const char* scope, const TileKey& k0, const T
     }
     return 0;
 }
+// R3: the surface plan as run_surfaces, then the lane profile of every component.
+int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const TileKey& k1) {
+    std::vector<RoadGraph> graphs;
+    for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
+        for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) {
+            TileKey key = k0; key.x = tx; key.y = ty;
+            auto g = derive_graph(store, scope, key);
+            if (g) graphs.push_back(std::move(*g));
+        }
+    std::vector<const RoadGraph*> ptrs;
+    for (const auto& g : graphs) ptrs.push_back(&g);
+    const auto merged = merge_road_graphs(ptrs);
+    if (!merged) { std::cerr << "merge: " << merged.error().message << '\n'; return 1; }
+    graphs.clear();
+    const auto builder = RoadReferenceBuilder::make(*merged);
+    if (!builder) { std::cerr << "builder: " << builder.error().message << '\n'; return 1; }
+    const RoadRules& rr = builtin_road_rules_de();
+    const LaneGraphRules& lg = builtin_lane_graph_rules_de();
+    const SurfacePlanRules& sr = builtin_surface_plan_rules_de();
+    const LaneProfileRules& pr = builtin_lane_profile_rules_de();
+    const auto plan = plan_road_surfaces(*builder, rr, lg, sr);
+    std::fprintf(stderr, "graph: %zu nodes, %zu ways, %zu components\n", merged->nodes.size(), merged->ways.size(), plan.components.size());
+    const auto way_at = [&](std::int64_t id) -> const RoadGraphWay* {
+        const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const RoadGraphWay& a, std::int64_t v) { return a.osm_id < v; });
+        return it != merged->ways.end() && it->osm_id == id ? &*it : nullptr;
+    };
+    const LaneProfileSolver solver(*builder, rr, lg, sr, pr, plan);
+    for (std::size_t i = 0; i < plan.components.size(); ++i) {
+        const auto& c = plan.components[i];
+        const ComponentProfile cp = solver.solve(i);
+        const auto& r = cp.report;
+        std::string m, w;
+        for (int k = 0; k < 5; ++k) {
+            char b[64];
+            if (r.measured[k]) std::snprintf(b, sizeof b, " %.4f", r.margin[k]); else std::snprintf(b, sizeof b, " -");
+            m += b;
+            w += " " + std::to_string(r.worst_way[k]);
+        }
+        char shear[32] = "-";
+        if (r.shear_measured) std::snprintf(shear, sizeof shear, "%.4f", r.shear_margin);
+        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
+                    profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
+                    r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear);
+        for (const auto& p : cp.ways) {
+            const auto* rw = way_at(p.way_id);
+            std::printf("PW %lld %s %lld %.5f %zu %.4f %.4f\n", static_cast<long long>(p.way_id), rw ? tag_of(*rw, "highway").c_str() : "?",
+                        static_cast<long long>(c.id), p.max_offset_slope(), p.offset_knots(), p.scale_start, p.scale_end);
+        }
+        for (const auto& nt : cp.notes)
+            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
+                        static_cast<long long>(nt.secondary_way), nt.clamped ? 1 : 0, nt.need_rate, nt.class_rate, nt.node_target ? 1 : 0,
+                        nt.overlap_m, nt.cos_node_valid ? 1 : 0, nt.cos_node, nt.cos_last_valid ? 1 : 0, nt.cos_last, nt.min_cos, nt.angle ? 1 : 0);
+        for (const auto& ss : cp.stretches) {
+            const auto* sw = way_at(ss.way_id);
+            std::printf("PS %lld %lld %lld %lld %s %.2f %.2f %.5f %.1f %.5f\n", static_cast<long long>(c.id), static_cast<long long>(ss.node_id),
+                        static_cast<long long>(ss.secondary_way), static_cast<long long>(ss.way_id), sw ? tag_of(*sw, "highway").c_str() : "?",
+                        ss.s_lo, ss.s_hi, ss.max_shear, ss.over_half_m, ss.max_edge_rate);
+        }
+        for (const auto& l : cp.landings)
+            std::printf("PL %lld %lld %lld %lld %s %d %d %.4f %.4f %d %.4f %.1f %.4f %zu %d\n", static_cast<long long>(c.id), static_cast<long long>(l.node_id),
+                        static_cast<long long>(l.secondary_way), static_cast<long long>(l.primary_way), l.fork ? "fork" : "merge", l.live ? 1 : 0,
+                        l.node_valid ? 1 : 0, l.gap_node_m, l.centre_m, l.gap_valid ? 1 : 0, l.min_gap_m, l.open_m, l.max_gap_m, l.invalid, l.rate_clamped ? 1 : 0);
+    }
+    for (const auto& sw : plan.ways) {
+        const auto* rw = way_at(sw.way_id);
+        if (!rw) continue;
+        const auto base = resolve_cross_section_base(*rw, rr);
+        if (!base || !base->xs) continue;
+        for (std::size_t b = 0; b < base->xs->bands.size(); ++b) {
+            const auto& bd = base->xs->bands[b];
+            if (!bd.counted || bd.kind == LaneKind::Parking) continue;
+            if (bd.width_mm >= pr.min_lane_mm && bd.width_mm <= pr.max_lane_mm) continue;
+            std::printf("PT %lld %s %zu %d %d\n", static_cast<long long>(sw.way_id), tag_of(*rw, "highway").c_str(), b, static_cast<int>(bd.kind),
+                        static_cast<int>(bd.width_mm));
+        }
+    }
+    return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     std::string store_dir, scope;
     double e0 = 0, n0 = 0, e1 = 0, n1 = 0;
-    bool box = false, quiet = false, wide = false, surfaces = false, geom = false;
+    bool box = false, quiet = false, wide = false, surfaces = false, geom = false, profiles = false;
     double gbox[4] = {0, 0, 0, 0};
     std::set<std::int64_t> only;
     for (int i = 1; i < argc; ++i) {
@@ -283,6 +371,7 @@ int main(int argc, char** argv) {
         else if (a == "--quiet") quiet = true;
         else if (a == "--wide-lanes") wide = true;
         else if (a == "--surfaces") surfaces = true;
+        else if (a == "--profiles") profiles = true;
         else if (a == "--geom-box" && i + 4 < argc) { for (int k = 0; k < 4; ++k) gbox[k] = std::atof(argv[i + 1 + k]); i += 4; geom = true; }
         else { std::cerr << "usage: g2m_lane_census --store DIR --scope SCOPE [--box E0 N0 E1 N1] [--node ID]... [--quiet]\n"; return 1; }
     }
@@ -306,6 +395,7 @@ int main(int argc, char** argv) {
         cache.emplace(std::make_pair(k.y, k.x), ptr);
         return ptr;
     };
+    if (profiles) return run_profiles(**store, scope.c_str(), *k0, *k1);
     if (surfaces) return run_surfaces(**store, scope.c_str(), *k0, *k1, geom ? gbox : nullptr);
     std::map<std::string, std::size_t> by_class, hist;
     std::map<std::string, std::map<std::string, std::size_t>> e10_by_reason;   // reason -> matcher class -> count

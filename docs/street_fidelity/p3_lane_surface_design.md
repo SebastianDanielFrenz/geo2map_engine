@@ -151,15 +151,35 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
 2. **Primary-primary node** (plain join, or the primary pair of a fork/merge): the world position of every linked
    lane boundary at the node is the mean of the two ways' free positions; each way reaches it with an offset knot at
    the node that decays over `relax_m_per_m * |offset|`, clamped to [`relax_min_m`, `relax_max_m`]. A `Begin`/`End`
-   lane has width 0 at the node and its class taper length; a `Split`/`Join` lane has the partner's width at the node.
+   lane has width 0 at the node and its class taper length. **Split/Join (R3 ruling Q1):** at the node the pair of lanes
+   shares the single lane's width in proportion to the pair's own widths (integer mm, the remainder to the lane on the
+   facing side of the pair), so the pair's outer boundaries are the single lane's; each lane of the pair then ramps to its
+   own width over the class `width_change_m`.
    **Zero relax (R2b, ruling Q1):** a join claims relax 0 when every linked lane boundary on both sides matches within
    `relax_zero_offset_mm` (0.5 mm, data) AND every linked lane's width matches within the same value; otherwise the clamp
    applies as written (so a 1 mm mismatch still claims `relax_min_m`). The width test matters: two ways whose outer
    boundaries agree but whose lane split differs still need a ramp.
-3. **Secondary end**: the secondary's lanes are placed against the primary carriageway's solved boundary: at the
-   node each linked lane of the secondary lies on the lane it is linked to; from the node to the nose the secondary's
-   facing lane edge follows the primary's outer lane edge plus the open gap its own reference gives, with the lateral
-   rate bounded by `max_shift_per_m` (class data); past the nose it is on its free placement.
+3. **Secondary end (R3 ruling Q4, rewritten by ruling A, 2026-11-22)**: the secondary's lanes are placed against the
+   primary carriageway's solved boundary. The facing edge is the outer edge of the primary's outermost DRIVING lane on
+   the facing side (on an open side the lanes abut, no shoulder, verge or edge line between them). At the node each
+   linked lane of the secondary lies on the lane it is linked to (that gives c(0); without a linked lane, c(0) is the
+   rule below at the node). From the node to the open end, sampled every `nose_step_m`, with g(s) the free facing gap
+   (the secondary edge with every part placed so far against the free primary edge) and theta(s) the angle between the
+   two directions at the sample (cos from the dot product of the two unit tangents, no trig call), all lanes of the
+   secondary shift rigidly (widths unchanged by rule 3, no squeezing) by
+   - c_s(s) = -g(s) / cos(theta(s)) + d_p(s') while g(s) < 0, with **no rate limit**: inside the overlap the
+     secondary's own centreline is a mapper's connector, so a rate in its frame has no physical meaning; the rate the
+     driver sees is the facing edge's in the primary's frame (I4 ii);
+   - c_s(s) = d_p(s') while g(s) >= 0,
+   d_p the primary facing edge's shift from its free position at the projected station s'.
+   **Angle limit:** a sample with g < 0 and cos(theta) < `profile.shared_min_cos` means the node has no shared surface:
+   the component takes the fallback with reason `angle`.
+   **Ramp-out:** the class rate `1 / taper.shift_m_per_m` (de.json, read only) applies only to returning the remaining
+   overlap shift to 0 after the last sample with g < 0, and the d_p part to 0 after the open end, each by one smooth
+   step (no step). There is no iteration. Every sample is a knot; a function with more than `profile.max_knots` knots
+   takes the fallback (reason `knots`).
+   (Superseded: a forward pass rate-limited by the class rate. Measured on MTZ it lagged the OSM gap shape by 5-15x and
+   sent 93 % of the fork/merge components to the fallback; see vault G2M-037, R3 ruling A.)
 4. **Two knots on one way** (a short way constrained at both ends): c(s) = c_start * S_start(s) + c_end * S_end(s)
    with each S built on the **served** lengths: if the two relax lengths exceed the way, both are scaled by the same
    factor, and every probe that reads a neighbour's boundary uses those served lengths. (Stage 16's bug was the
@@ -167,11 +187,23 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
 
 Invariants, checked by the census on every surface and asserted in tests:
 
-- I1 no overlap: lanes of one surface never overlap by more than `overlap_tol_mm`.
-- I2 continuity: across every non-`Turn` link the two lane boundaries agree within `continuity_tol_mm`.
-- I3 width: a lane is inside [`min_lane_mm`, `max_lane_mm`] of its class except inside a taper.
-- I4 shift rate: |dc/ds| <= `max_shift_per_m` of the class.
-- I5 one edge: every station of a surface has exactly one left and one right outer edge.
+All tolerances and bounds are keys of the `profile` block of `data/road_rules/de_lane_graph.json` (R3 rulings Q2, Q3, Q5).
+
+- I1 no overlap: lanes of one surface never overlap by more than `overlap_tol_mm`; on a closed side no other way of
+  the component is abreast within `overlap_tol_mm`.
+- I2 continuity: across every non-`Turn` link the two lane boundaries agree within `continuity_tol_mm` (a Split/Join
+  pair's outer boundaries against the single lane's; their widths sum to the single lane's exactly, in integer mm).
+- I3 width (Q3): a lane the construction gives a width is inside [`min_lane_mm`, `max_lane_mm`], widened to include
+  the lane's own free (tagged) width, except inside a taper. Lanes outside the band by their own tags are counted
+  separately by the census, never as violations.
+- I4 shift rate (Q2, split by ruling A): (i) outside shared-overlap stretches |dc/ds| <= `profile.max_shift_per_m`
+  (one value, 2 / `relax_m_per_m`, the peak slope of the relax smooth step). (ii) Inside them (from one sample before
+  the first g < 0 to the last g < 0, per interval) the facing edge's lateral rate measured in the PRIMARY's frame is
+  within `profile.max_shift_per_m`, and the shear (|dc/ds| of the secondary's own sections) is within
+  `profile.max_shared_shift_per_m`; beyond it the fallback reason is `shear`.
+- I5 one edge (Q5): at every `nose_step_m` station of an open side the partner way is abreast (a valid projection) with
+  a facing gap in [-`overlap_tol_mm`, `nose_gap_m` + `overlap_tol_mm`]; a closed side is I1's.
+A component failing any invariant takes the fallback with the invariant id (`I1`..`I5`, or `angle`, `shear`, `knots`) as reason.
 
 **Fallback (the only one)**: a component (2.5) in which the construction cannot meet I1-I5, or that exceeds the
 component bounds, is built as plain separate ribbons from the free placements (what encoding 10 does at a refused

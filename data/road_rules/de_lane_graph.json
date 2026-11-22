@@ -32,5 +32,15 @@
     "projection_invalid_max_fraction": { "value": 0.2, "source": "[assumed] ROADS N1 rule 4, 2026-11-22: a nose-search sample whose gap is below minus the primary and secondary paved widths (R2d ruling P1) projects onto the wrong part of the primary chain; a node with more than this share of such samples falls back (bad_projection)" },
     "component_max_ways":     { "value": 64,   "source": "[assumed] go criterion: a surface component solved as one unit holds at most this many ways" },
     "component_max_extent_m": { "value": 1500, "source": "[assumed] go criterion: a component's claimed geometry fits a 1500 m bbox diagonal, about one L2 tile (1024 m) plus half a tile of context" }
+  },
+  "profile": {
+    "max_shift_per_m":   { "value": 0.167, "source": "[assumed] ROADS R3 ruling Q2, 2026-11-22: the I4 bound on |dc/ds|, 2 / relax_m_per_m (the peak slope of the relax smooth step); outside shared-overlap stretches; inside them it bounds the facing edge's lateral rate in the primary's frame (ruling A, 2026-11-22)" },
+    "min_lane_mm":       { "value": 2500,  "source": "[assumed] ROADS R3 ruling Q3: the narrowest lane the construction may give (de.json's min_lane_mm); widened to the lane's own tagged width" },
+    "max_lane_mm":       { "value": 6000,  "source": "[assumed] ROADS R3 ruling Q3: the widest lane the construction may give outside a taper; widened to the lane's own tagged width" },
+    "overlap_tol_mm":    { "value": 250,   "source": "[assumed] ROADS R3 ruling Q5: I1/I5 tolerance, half a lane-marking width plus fit noise" },
+    "continuity_tol_mm": { "value": 10,    "source": "[assumed] ROADS R3 ruling Q5: I2 tolerance across a link, one centimetre" },
+    "max_knots":         { "value": 128,   "source": "[assumed] ROADS R3 ruling Q4: a knot function with more knots takes the fallback (reason knots); 400 m at 5 m steps is 81" },
+    "shared_min_cos":    { "value": 0.5,   "source": "[assumed] ROADS R3 ruling A, 2026-11-22: below cos(theta) 0.5 (60 deg) between the secondary and the primary at an overlapping sample the node has no shared surface (fallback reason angle); to be set from the census theta distribution" },
+    "max_shared_shift_per_m": { "value": 1.0, "source": "[assumed] ROADS R3 ruling A, 2026-11-22: the shear bound, |dc/ds| of the secondary's own sections inside a shared-overlap stretch (fallback reason shear)" }
   }
 }

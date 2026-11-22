@@ -38,7 +38,7 @@ Result<LaneGraphRules> load_lane_graph_rules(std::span<const std::byte> bytes) {
     if (j.is_discarded()) return make_error(ErrorCode::Malformed, "lane graph rules: not valid JSON");
     Reader rd;
     const auto fail = [&]() { return make_error(ErrorCode::InvalidArgument, "lane graph rules: " + rd.err); };
-    if (!rd.keys(j, "root", {"format", "country", "note", "lane_graph", "surface"})) return fail();
+    if (!rd.keys(j, "root", {"format", "country", "note", "lane_graph", "surface", "profile"})) return fail();
     std::string format, country, note;
     if (!rd.text(j, "root", "format", format)) return fail();
     if (format != "g2m.lane_graph_rules/1") return make_error(ErrorCode::Unsupported, "lane graph rules: format '" + format + "'");
