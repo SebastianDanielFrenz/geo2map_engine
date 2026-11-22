@@ -18,6 +18,8 @@
 //   S13 begin_end_link_factor_percent ignored (full price for link lanes)                        -> L11 fails
 // R1c (2026-11-22):
 //   S14 row_place: every block left-aligned (the rightmost arm's block not right-aligned)         -> L4, L11 fail
+// R3 (2026-11-22, ROADS ruling B):
+//   S15 no pass-through pre-match (Flow lanes keep pt = -1)                                      -> L12 fails (Continue + End as at the census node)
 // A flipped reference normal is not a sabotage the matcher can see: it mirrors every lane of every arm about the node (an
 // isometry), so no link cost changes.
 #include "road_fixture.h"
@@ -277,6 +279,21 @@ TEST_CASE("L6 lane graph: a taper 1+2->2 ends (or joins) the link lane", "[layer
     CHECK((has(r, 12, 0, 0, 0, LaneLinkKind::End) || has(r, 12, 0, 11, 1, LaneLinkKind::Join)));
     CHECK(lane_graph_class_name(r) == "merge.taper");
     CHECK(role(r, 10) == CarriagewayRole::Primary);
+    CHECK(role(r, 12) == CarriagewayRole::Secondary);
+}
+
+TEST_CASE("L12 lane graph (R3 ruling B): a way passing through the node continues its own lanes", "[layer][lane_graph][roads]") {
+    // way 10 runs through node 2; way 12 joins from the left. The row puts both in lanes on the one out lane, so without the
+    // pre-match the cost ties and the tie-break (Continue first, lanes left to right) continued the joining lane and ended the
+    // through lane - a lane that "ends" at a node its own way passes through
+    const auto g = graph_of({{1, {-200, 0}}, {2, {0, 0}}, {3, {200, 0}}, {4, {-150, 15}}},
+        {way(10, {1, 2, 3}, oneway(1)), way(12, {4, 2}, oneway(1))});
+    const auto r = match(g, 2);
+    CHECK((r.flags & kLgPassThrough) != 0);
+    CHECK((has(r, 10, 0, 10, 0, LaneLinkKind::Continue) || has(r, 10, 0, 10, 0, LaneLinkKind::Join)));
+    CHECK(!has(r, 10, 0, 0, 0, LaneLinkKind::End));
+    CHECK((has(r, 12, 0, 0, 0, LaneLinkKind::End) || (has(r, 12, 0, 10, 0, LaneLinkKind::Join) && has(r, 10, 0, 10, 0, LaneLinkKind::Join))));
+    CHECK(!has(r, 12, 0, 10, 0, LaneLinkKind::Continue));
     CHECK(role(r, 12) == CarriagewayRole::Secondary);
 }
 

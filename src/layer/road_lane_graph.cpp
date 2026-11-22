@@ -156,6 +156,7 @@ struct NodeLane {
     double u = 0;                 // lateral position the matcher uses in a row flow (the lane's place in the aligned row)
     int idx = 0;                  // index on its side of the flow
     std::int64_t be_cost = 0;     // its Begin (out lane) or End (in lane) price
+    int pt = -1;                  // pass-through partner (ROADS ruling B): index on the other side of the flow, -1 none
 };
 struct Arm {
     RoadNodeArm arm;
@@ -254,19 +255,13 @@ public:
     Matcher(const Flow& f, const std::vector<Arm>& arms, const LaneGraphRules& r) : f_(f), arms_(arms), r_(r) {}
     FlowResult run() {
         const int n = static_cast<int>(f_.in.size()), m = static_cast<int>(f_.out.size());
-        cells_.assign(static_cast<std::size_t>((n + 1) * (m + 1)), {});
-        cell(0, 0)[0] = Cand{0, -1, -1, -1, 0, true};
-        for (int i = 0; i <= n; ++i)
-            for (int j = 0; j <= m; ++j)
-                for (int k = 0; k < 2; ++k) {
-                    const Cand c = cell(i, j)[k];
-                    if (!c.valid) continue;
-                    if (i < n && j < m) relax(i + 1, j + 1, i, j, k, kContinue, c.cost + link_cost(f_.in[i], f_.out[j]));
-                    if (i < n && j + 1 < m) relax(i + 1, j + 2, i, j, k, kSplit, c.cost + split_cost(f_.in[i], f_.out[j], f_.out[j + 1]));
-                    if (i + 1 < n && j < m) relax(i + 2, j + 1, i, j, k, kJoin, c.cost + join_cost(f_.in[i], f_.in[i + 1], f_.out[j]));
-                    if (i < n) relax(i + 1, j, i, j, k, kEnd, c.cost + f_.in[i].be_cost);
-                    if (j < m) relax(i, j + 1, i, j, k, kBegin, c.cost + f_.out[j].be_cost);
-                }
+        // ROADS ruling B: a lane of a way passing through the node links to its own continuation only (Continue, or one lane of a
+        // Join / Split with another way's lane) and never Ends / Begins; the matcher assigns the other arms' lanes around it. When the
+        // pre-match leaves no monotone path (crossing pairs), the matcher runs free.
+        bool pt = false;
+        for (const auto& l : f_.in) if (l.pt >= 0) pt = true;
+        fill(n, m, pt);
+        if (pt && !cell(n, m)[0].valid) fill(n, m, false);
         FlowResult out;
         const auto& fin = cell(n, m);
         out.cost = fin[0].cost;
@@ -296,6 +291,30 @@ public:
         return out;
     }
 private:
+    // with the pass-through constraint: an in lane i / out lane j with a partner may only be linked to it
+    static bool ok_pair(const NodeLane& a, int ai, const NodeLane& b, int bj) { return (a.pt < 0 || a.pt == bj) && (b.pt < 0 || b.pt == ai); }
+    void fill(int n, int m, bool pt) {
+        cells_.assign(static_cast<std::size_t>((n + 1) * (m + 1)), {});
+        cell(0, 0)[0] = Cand{0, -1, -1, -1, 0, true};
+        for (int i = 0; i <= n; ++i)
+            for (int j = 0; j <= m; ++j)
+                for (int k = 0; k < 2; ++k) {
+                    const Cand c = cell(i, j)[k];
+                    if (!c.valid) continue;
+                    if (i < n && j < m && (!pt || ok_pair(f_.in[i], i, f_.out[j], j)))
+                        relax(i + 1, j + 1, i, j, k, kContinue, c.cost + link_cost(f_.in[i], f_.out[j]));
+                    if (i < n && j + 1 < m &&
+                        (!pt || ((f_.in[i].pt < 0 || f_.in[i].pt == j || f_.in[i].pt == j + 1) && (f_.out[j].pt < 0 || f_.out[j].pt == i) &&
+                                 (f_.out[j + 1].pt < 0 || f_.out[j + 1].pt == i))))
+                        relax(i + 1, j + 2, i, j, k, kSplit, c.cost + split_cost(f_.in[i], f_.out[j], f_.out[j + 1]));
+                    if (i + 1 < n && j < m &&
+                        (!pt || ((f_.out[j].pt < 0 || f_.out[j].pt == i || f_.out[j].pt == i + 1) && (f_.in[i].pt < 0 || f_.in[i].pt == j) &&
+                                 (f_.in[i + 1].pt < 0 || f_.in[i + 1].pt == j))))
+                        relax(i + 2, j + 1, i, j, k, kJoin, c.cost + join_cost(f_.in[i], f_.in[i + 1], f_.out[j]));
+                    if (i < n && (!pt || f_.in[i].pt < 0)) relax(i + 1, j, i, j, k, kEnd, c.cost + f_.in[i].be_cost);
+                    if (j < m && (!pt || f_.out[j].pt < 0)) relax(i, j + 1, i, j, k, kBegin, c.cost + f_.out[j].be_cost);
+                }
+    }
     std::array<Cand, 2>& cell(int i, int j) { return cells_[static_cast<std::size_t>(i * (static_cast<int>(f_.out.size()) + 1) + j)]; }
     std::int64_t lateral(double ax, double ay, double bx, double by) const {
         const double dx = ax - bx, dy = ay - by;
@@ -553,6 +572,20 @@ NodeLaneGraph match_node_lanes(const RoadReferenceBuilder& builder, std::int64_t
         }
         for (std::size_t i = 0; i < f.in.size(); ++i) { f.in[i].idx = static_cast<int>(i); f.in[i].be_cost = rules.cost_end; }
         for (std::size_t j = 0; j < f.out.size(); ++j) { f.out[j].idx = static_cast<int>(j); f.out[j].be_cost = rules.cost_begin; }
+        // ROADS ruling B: the lanes of a way passing through the node (the same way id on an in and an out arm) are paired with their own
+        // continuation lane for lane, in row order, when both arms carry the same number of lanes
+        for (const int a : ins)
+            for (const int b : outs) {
+                if (a == b || arms[static_cast<std::size_t>(a)].arm.way_id != arms[static_cast<std::size_t>(b)].arm.way_id) continue;
+                std::vector<std::size_t> li, lo;
+                for (std::size_t i = 0; i < f.in.size(); ++i) if (f.in[i].arm == a) li.push_back(i);
+                for (std::size_t j = 0; j < f.out.size(); ++j) if (f.out[j].arm == b) lo.push_back(j);
+                if (li.size() != lo.size()) continue;
+                for (std::size_t k = 0; k < li.size(); ++k) {
+                    f.in[li[k]].pt = static_cast<int>(lo[k]);
+                    f.out[lo[k]].pt = static_cast<int>(li[k]);
+                }
+            }
         // A fork or merge: one arm on one side, k >= 2 on the other. The lateral cost runs on one row (row_place), and a lane of a *_link
         // arm beside a non-link single arm begins / ends at begin_end_link_factor_percent of the price.
         if ((ins.size() == 1 && outs.size() >= 2) || (outs.size() == 1 && ins.size() >= 2)) {
