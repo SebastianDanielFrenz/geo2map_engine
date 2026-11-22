@@ -1,0 +1,22 @@
+{
+  "format": "g2m.lane_graph_rules/1",
+  "country": "de",
+  "note": "Street fidelity P3 (docs/street_fidelity/p3_lane_surface_design.md, vault G2M-037). Separate from de.json so that roads.geom does not read it before phase R5 (its hash joins the roads.geom config text then). Every value is {value, source}; source starts with [assumed] or [measured]. Costs are integers in cost units; one cost unit is about one metre of lateral misalignment.",
+  "lane_graph": {
+    "direction_probe_m":   { "value": 10,   "source": "[assumed] same as merge_lane.direction_probe_m, so the matcher reads an arm's direction where encoding 10 reads it" },
+    "lateral_cost_per_m":  { "value": 1000, "source": "[assumed] the unit: 1000 cost per metre between linked lane centres at the node (free placement)" },
+    "cost_begin":          { "value": 5000, "source": "[assumed] Begin and End together (10 m) exceed merge_lane.max_landing_offset_mm (8 m): OSM draws a ramp into the carriageway line at the node, so a lane offset up to the largest landed offset still reads as one lane continuing, not as one lane ending beside another that begins" },
+    "cost_end":            { "value": 5000, "source": "[assumed] symmetric with cost_begin" },
+    "cost_split":          { "value": 5500, "source": "[assumed] a bit dearer than Begin: a lane that widens into two is rarer than an added lane in German design (RAA)" },
+    "cost_join":           { "value": 5500, "source": "[assumed] symmetric with cost_split" },
+    "cost_turn_mismatch":  { "value": 12000, "source": "[assumed] a tagged turn token that does not allow the arm the lane is sent to outweighs a Begin and an End together (tags beat free placement)" },
+    "cost_merge_continue": { "value": 6000, "source": "[assumed] a lane tagged merge_to_* that continues (or splits) instead of ending or joining: above cost_join, so the tag decides between Continue and Join at equal geometry" },
+    "cost_ref_mismatch":   { "value": 1500, "source": "[assumed] a link between two arms that both carry a ref and share none, only where the lane could go to another arm" },
+    "cost_name_mismatch":  { "value": 500,  "source": "[assumed] as cost_ref_mismatch for names, weaker because names change at junctions more often than refs" },
+    "max_lanes_per_side":  { "value": 24,   "source": "[assumed] a side with more counted lanes is not matched (flag too_many_lanes); the dynamic programme is O(n m) and would cope, the bound keeps a corrupt tag from running wild" },
+    "turn_through_max_deg":{ "value": 30,   "source": "[assumed] at-grade nodes only: an out arm within this deflection is 'through' for turn:lanes" },
+    "turn_slight_max_deg": { "value": 60,   "source": "[assumed] at-grade nodes only: up to this deflection an arm is 'slight'" },
+    "turn_sharp_min_deg":  { "value": 135,  "source": "[assumed] at-grade nodes only: from this deflection an arm is 'sharp'" },
+    "margin_near_percent": { "value": 10,   "source": "[assumed] census only: a node whose runner-up costs at most this much more is reported as near" }
+  }
+}
