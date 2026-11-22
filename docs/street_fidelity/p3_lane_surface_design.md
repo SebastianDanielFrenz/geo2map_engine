@@ -143,8 +143,9 @@ the out arms left to right when their number equals k; otherwise the angle rule 
 ### 2.4 Lateral placement (layer 3)
 
 Each way keeps its fitted reference line (`road_reference.h`, unchanged). Its lanes are placed by a lateral offset
-function c(s) added to the tag-derived free placement, and by per-band width functions w_b(s). Both are piecewise
-C1 smooth-step functions over a knot list (today: at most one ramp per end). The values come from a **construction in
+function c(s) added to the tag-derived free placement, and by per-band width functions w_b(s). Both are sums of
+parts; a part is a C1 function over a knot list, either a **smooth step** between knots (rules 2 and 4) or a
+**monotone cubic Hermite** (rule 3, ROADS ruling 3). The values come from a **construction in
 dependency order**, not from pairwise repair and not from a numerical optimiser:
 
 1. **Free placement**: anchor and widths from the way's own tags (as `resolve_cross_section_base` gives them).
@@ -172,11 +173,26 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
      driver sees is the facing edge's in the primary's frame (I4 ii);
    - c_s(s) = d_p(s') while g(s) >= 0,
    d_p the primary facing edge's shift from its free position at the projected station s'.
-   **Angle limit:** a sample with g < 0 and cos(theta) < `profile.shared_min_cos` means the node has no shared surface:
-   the component takes the fallback with reason `angle`.
+   **Angle limit (ROADS ruling 4, 2026-11-22):**
+   - (a) when c(0) comes from linked lanes, the node sample is left out of the angle test and of -g/cos (the link
+     fixes c(0));
+   - (b) when c(0) is free, g < 0 ONLY at the node sample and cos(theta(0)) < `profile.shared_min_cos`, the node is
+     a **junction**, not a gore: no shared interval, no open sides, plain ends (rule 3 decays nothing beyond c(0)).
+     It is not a fallback and not a fork/merge for this layer (out of the fallback numerator and denominator);
+   - (c) any other sample with g < 0 and cos(theta) < `profile.shared_min_cos`: the component takes the fallback with
+     reason `angle`.
+   (Open, ROADS Q1 of stop 4: a lane-linked end with no overlap beyond the node is not covered by (b).)
+   **Shape (ROADS ruling 3):** the two offset parts (the overlap part -g/cos and the d_p part) are monotone cubic
+   Hermite functions through the samples, Fritsch-Carlson slopes: an interior knot takes the mean of its two secants
+   when they have the same sign, else 0; per segment both slopes are limited to [0, 3] x the secant (the box inside
+   the monotonicity region), so no segment overshoots its knot values - an overshoot would be an I1/I5 failure by
+   construction (Catmull-Rom is rejected for that reason). End slopes: at the node the linked lane's own profile
+   slope (the primary facing edge's slope for the d_p part, 0 for the overlap part and when free), at the last
+   sample 0. Closed form, + - * / and min only, slopes truncated toward zero to 1e-9, so the same knots give the
+   same bits from any tile context.
    **Ramp-out:** the class rate `1 / taper.shift_m_per_m` (de.json, read only) applies only to returning the remaining
-   overlap shift to 0 after the last sample with g < 0, and the d_p part to 0 after the open end, each by one smooth
-   step (no step). There is no iteration. Every sample is a knot; a function with more than `profile.max_knots` knots
+   overlap shift to 0 after the last sample with g < 0, and the d_p part to 0 after the open end, each by one cubic
+   with zero end slopes (the last Hermite segment, length max(2 |v| x `taper.shift_m_per_m`, `nose_step_m`)). There is no iteration. Every sample is a knot; a function with more than `profile.max_knots` knots
    takes the fallback (reason `knots`).
    (Superseded: a forward pass rate-limited by the class rate. Measured on MTZ it lagged the OSM gap shape by 5-15x and
    sent 93 % of the fork/merge components to the fallback; see vault G2M-037, R3 ruling A.)
@@ -259,7 +275,9 @@ Defect A2 is the second row: a ramp lane that ends beside a through lane gets a 
 Evolution of the entry, not a new product:
 
 - `RoadCrossSection` becomes the **lane profile**: bands as today, but `WidthRamp start/end` and `OffsetCorrection`
-  are replaced by knot lists (station mm, value mm, smooth-step between knots; at most `kMaxKnots` per function).
+  are replaced by knot lists (station mm, value mm; at most `kMaxKnots` per function). Each profile part carries a
+  **kind flag** (step: smooth step between knots; hermite: cubic Hermite) and every hermite knot carries its slope
+  (mm/m, truncated as in 2.4), so a consumer evaluates the part exactly as layer 3 built it (ROADS ruling 3, for R5).
 - Per side: a list of **open intervals** (from mm, to mm, neighbour way id). Consumers draw no shoulder, verge, edge
   line or falloff on an open side.
 - Per interior boundary: a list of **marking runs** (from mm, to mm, marking kind).

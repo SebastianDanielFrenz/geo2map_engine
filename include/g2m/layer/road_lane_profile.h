@@ -41,18 +41,32 @@ const LaneProfileRules& builtin_lane_profile_rules_de();
 
 struct ProfileKnot {
     double s_m = 0, v_m = 0;
+    double d_m = 0;   // dv/ds at the knot: read only by a Hermite function
     friend bool operator==(const ProfileKnot&, const ProfileKnot&) = default;
 };
-// A C1 function over ascending knots: between two knots v_k + (v_k+1 - v_k) S((s - s_k) / (s_k+1 - s_k)) with S road_smooth_step;
-// the first value before the first knot, the last after the last. Two knots at the same station are a step (never constructed).
+// Step: between two knots v_k + (v_k+1 - v_k) S((s - s_k) / (s_k+1 - s_k)) with S road_smooth_step (slope 0 at every knot).
+// Hermite (rule-3 offset parts, ROADS ruling 3): the cubic Hermite through (s_k, v_k, d_k) and (s_k+1, v_k+1, d_k+1).
+enum class KnotKind : std::uint8_t { Step = 0, Hermite = 1 };
+// A C1 function over ascending knots; the first value before the first knot, the last after the last. Two knots at the same
+// station are a step (never constructed).
 struct KnotFunction {
+    KnotKind kind = KnotKind::Step;
     std::vector<ProfileKnot> knots;
     double at(double s) const noexcept;
     double slope(double s) const noexcept;
-    // the largest |dv/ds| (2 |dv| / ds of a segment, at its midpoint)
+    // the largest |dv/ds| (Step: 2 |dv| / ds of a segment, at its midpoint; Hermite: the extremum of each segment's quadratic slope)
     double max_slope() const noexcept;
+    // the knot's own slope when s is a knot station (Hermite), else slope(s)
+    double slope_at_or_knot(double s) const noexcept;
     friend bool operator==(const KnotFunction&, const KnotFunction&) = default;
 };
+
+// A monotone cubic Hermite through ascending (s, v) knots (d ignored), Fritsch-Carlson: an interior knot takes the mean of its two
+// secants when they have the same sign, else 0; the end slopes are given (d_first, d_last) and set to 0 when their sign differs from
+// the end secant's; then per segment both slopes are limited to [0, 3] x the secant (0 on a flat segment), the box inside the
+// Fritsch-Carlson monotonicity region - so no segment overshoots its two knot values. Closed form, + - * / and min only (no sqrt,
+// no trig); slopes truncated toward zero to 1e-9 m/m, so the same knots give the same bits in any tile context.
+KnotFunction monotone_hermite(const std::vector<ProfileKnot>& knots, double d_first, double d_last);
 
 enum class ProfileRule : std::uint8_t { Relax = 2, Secondary = 3 };
 // One term of a way's offset or of a band's width delta.
@@ -74,6 +88,9 @@ struct WayProfile {
     double offset_m(double s) const noexcept;
     double offset_slope(double s) const noexcept;
     double band_width_m(std::size_t band, double s) const noexcept;
+    double band_width_slope(std::size_t band, double s) const noexcept;
+    // d/ds of boundaries_at: the slope of every boundary from the parts (the free widths are constant along the way)
+    bool boundary_slopes_at(double s, std::span<double> out) const noexcept;
     bool in_taper(std::size_t band, double s) const noexcept;
     // bands.size() + 1 boundaries, left to right, as RoadCrossSection::boundaries_at with c(s) and the width deltas
     bool boundaries_at(double s, std::span<double> out) const noexcept;
@@ -119,7 +136,8 @@ struct ComponentProfile {
     std::int64_t id = 0;
     std::vector<WayProfile> ways;      // ascending way id
     std::size_t intervals = 0;         // live shared intervals placed by rule 3
-    bool fork_merge = false;           // the component holds a secondary end
+    bool fork_merge = false;           // the component holds a secondary end that is not a junction (ROADS ruling 4b)
+    std::size_t junctions = 0;         // intervals whose outcome is junction
     bool rate_clamped = false;
     // one per live interval rule 3 placed, ascending (node, secondary way)
     struct IntervalNote {
@@ -134,7 +152,10 @@ struct ComponentProfile {
         double cos_node = 1;           // cos(theta) at the node (d = 0)
         double cos_last = 1;           // at the last sample with g < 0
         double min_cos = 1;            // the smallest over the samples with g < 0
-        bool angle = false;            // min_cos < shared_min_cos
+        bool angle = false;            // min_cos < shared_min_cos over the samples beyond the node (and the node when c(0) is free)
+        // ROADS ruling 4b: g < 0 only at the node, c(0) not from linked lanes, theta(0) below shared_min_cos - a junction, not a
+        // gore: no shared interval, no open sides, a plain end (rule3_decay); not a fallback, not a fork/merge for this layer
+        bool junction = false;
     };
     std::vector<IntervalNote> notes;
     // One per secondary way a shared-overlap stretch lies on (ascending node, interval way, way, s_lo). Shear figures filled by check.

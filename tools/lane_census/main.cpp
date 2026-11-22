@@ -35,11 +35,11 @@
 //   --geom-box E0 N0 E1 N1 (with --surfaces): WG way highway x,y;x,y;... for every way with a node in that box.
 //   --profiles (R3, design 2.4): the --surfaces graph and plan, then LaneProfileSolver::solve per component:
 //   PC id ways nodes fallback fork_merge intervals rate_clamped max_knots split_exact i1_rate m1..m5 (margin, "-" unmeasured)
-//      w1..w5 (worst way per invariant) shear (shear margin, "-" no shared-overlap stretch)
+//      w1..w5 (worst way per invariant) shear (shear margin, "-" no shared-overlap stretch) junctions (intervals with outcome junction)
 //   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
 //   PL component node secondary primary fork|merge live node_valid gap_node centre gap_valid min_gap open
 //   PN component node secondary clamped need_rate class_rate node_target overlap_m cos_node_valid cos_node cos_last_valid cos_last
-//      min_cos angle   (one per live interval rule 3 placed)
+//      min_cos angle junction r1_class secondary_highway   (one per live interval rule 3 saw; junction: ROADS ruling 4b)
 //   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate   (one per shared-overlap stretch per way)
 //   PT way highway band kind width_mm   (a counted non-parking band outside [min_lane_mm, max_lane_mm] by its own tags)
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
@@ -316,18 +316,22 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         }
         char shear[32] = "-";
         if (r.shear_measured) std::snprintf(shear, sizeof shear, "%.4f", r.shear_margin);
-        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
+        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
                     profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
-                    r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear);
+                    r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions);
         for (const auto& p : cp.ways) {
             const auto* rw = way_at(p.way_id);
             std::printf("PW %lld %s %lld %.5f %zu %.4f %.4f\n", static_cast<long long>(p.way_id), rw ? tag_of(*rw, "highway").c_str() : "?",
                         static_cast<long long>(c.id), p.max_offset_slope(), p.offset_knots(), p.scale_start, p.scale_end);
         }
-        for (const auto& nt : cp.notes)
-            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
+        for (const auto& nt : cp.notes) {
+            const auto* sw = way_at(nt.secondary_way);
+            const std::string r1 = lane_graph_class_name(match_node_lanes(*builder, nt.node_id, rr, lg));
+            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
                         static_cast<long long>(nt.secondary_way), nt.clamped ? 1 : 0, nt.need_rate, nt.class_rate, nt.node_target ? 1 : 0,
-                        nt.overlap_m, nt.cos_node_valid ? 1 : 0, nt.cos_node, nt.cos_last_valid ? 1 : 0, nt.cos_last, nt.min_cos, nt.angle ? 1 : 0);
+                        nt.overlap_m, nt.cos_node_valid ? 1 : 0, nt.cos_node, nt.cos_last_valid ? 1 : 0, nt.cos_last, nt.min_cos, nt.angle ? 1 : 0,
+                        nt.junction ? 1 : 0, r1.c_str(), sw ? tag_of(*sw, "highway").c_str() : "?");
+        }
         for (const auto& ss : cp.stretches) {
             const auto* sw = way_at(ss.way_id);
             std::printf("PS %lld %lld %lld %lld %s %.2f %.2f %.5f %.1f %.5f\n", static_cast<long long>(c.id), static_cast<long long>(ss.node_id),

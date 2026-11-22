@@ -122,7 +122,7 @@ struct SurfaceWay {
     std::vector<OpenInterval> open;    // ascending (left, from_m)
 };
 struct SurfaceComponent {
-    std::int64_t id = 0;               // the lowest way id
+    std::int64_t id = 0;               // the smallest node id (a node lies in exactly one component)
     std::vector<std::int64_t> ways;    // ascending
     std::vector<std::int64_t> nodes;   // the linked nodes, ascending
     double extent_m = 0;               // bbox diagonal of the claimed geometry (whole ways for unanchored ones)
