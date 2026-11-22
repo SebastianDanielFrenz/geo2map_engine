@@ -1,0 +1,199 @@
+# Street fidelity P3: lanes and paved surfaces (rewrite of the road join logic)
+
+Status: design, R0. Branch `claude/road-rewrite` (from main 86ae54a). Nothing in this document is built yet; the
+served path (roads.geom encoding 10) stays the default until phase R6. Decision record: vault G2M-037.
+
+## 1. Why
+
+Today every OSM way is its own ribbon with its own cross-section (`road_cross_section.h`). Where ways meet, the
+sections are repaired pairwise: degree-two joins, the degree-three merge-lane classification, landing offsets, centre
+corrections, gore shoulders, tapers, each with refusal reasons and a guard that re-resolves without the rule. Sixteen
+stages of this (ROADS 1-16, vault G2M-036) fixed the measured cases and left a structure in which
+
+- the paved surface is never represented: two ways that share pavement each bring their own shoulders, edge lines and
+  edge falloff, and a rule has to take them away again (gore shoulders);
+- a lane has no identity across a node: lane continuity is re-derived per rule from counts and positions;
+- markings are a per-way flag (`marked_right`, edge-line bits), so a line between a ramp lane and a through lane is
+  whatever each way's own edge happens to be;
+- each new interchange shape needs a new case.
+
+Three defects at the A 66 lane add near 50.116392 / 8.535834 are the acceptance cases and are structural:
+
+- A1: a strip of edge falloff lies inside the pavement between the two continuing lanes and the off-ramp.
+- A2: opposite carriageway: the on-ramp carries solid lines into the lanes it joins.
+- A3: the north-west-bound carriageway is drawn with 3 lanes where it has 2.
+
+## 2. Model
+
+The unit is the lane and the paved surface, not the way. Five layers, each a pure function of the one before.
+
+### 2.1 Lane graph (layer 1)
+
+- A **lane** is (way id, counted-lane index, travel direction) with the tags `resolve_cross_section_base` already
+  reads (kind, width, turn, change). That function stays; it is the only reader of way tags.
+- At every OSM node shared by two or more road ways, one **matcher** produces **lane links**: (lane in, lane out,
+  link kind). Link kinds: `Continue` (one in, one out), `Split` (one in, two out: a lane that widens into two),
+  `Join` (two in, one out), `Begin` (a lane that starts at the node with no predecessor: an added lane), `End`
+  (a lane that ends: a dropped lane), `Turn` (links through an at-grade junction area; kept for traffic, never used
+  for geometry).
+- The matcher is one cost assignment, not a classifier with refusal reasons. For a node it enumerates the order-
+  preserving assignments of incoming to outgoing lanes (lanes never cross; with at most 32 bands per way and usually
+  <= 6 lanes the count is small) and takes the cheapest. Cost terms, all weights in `de.json` (`lane_graph`):
+  - turn:lanes tokens against the arm a lane is sent to (through / slight / merge_to tokens);
+  - `destination:lanes` / ref and name continuity of the arm;
+  - lateral distance between the lane centres at the node in the ways' own free placement (geometry as a cost,
+    not as a gate);
+  - a price per `Begin`, `End`, `Split`, `Join`.
+  Ties break on way ids, so the result is a pure function of the node's star: the incident ways' tags and their
+  geometry within `direction_probe_m`. That is tile invariant by construction, like today's join resolve.
+- Node classes fall out of the result and are only names for census output: fork, merge, lane add, lane drop, taper,
+  plain join. No code path branches on them.
+- An **at-grade junction** (the P2 junction rings, `road_junction.h`) is where the matcher finds crossing movements
+  (links whose in and out arms are not both one-way continuations of each other). There the lane graph records `Turn`
+  links and geometry stays with the junction builder, unchanged.
+
+### 2.2 Carriageway roles (layer 2a)
+
+At a node with `Continue`/`Split`/`Join`/`Begin`/`End` links between one arm on one side and two arms on the other
+(a fork or a merge), exactly one of the two arms is **primary**: the one that carries more linked lanes; then ref
+continuity; then the smaller deflection; then the lower way id. The other arm is **secondary** at that node. At a plain
+join both ways are primary. Roles are per (way, end).
+
+### 2.3 Shared surfaces (layer 2b)
+
+- At a secondary end, the secondary way and the primary carriageway beside it are **one paved surface** from the node
+  to the **nose**: the first station (step `nose_step_m`) where the gap between their facing lane edges reaches
+  `nose_gap_m` (the room two shoulders and a verge need; data). The search is capped at `shared_max_m`.
+- Inside a shared interval the facing side of both ways is **open**: no shoulder, no verge, no edge line, no edge
+  falloff, no carve boundary. The pavement between the facing lane edges is filled by the surface builder (the gore
+  area). This replaces the gore-shoulder rule and removes defect A1 by construction: an edge can only exist on a side
+  that is not open.
+- Past the nose both ways have their own full outer bands; the bands ramp in from the nose with the class taper.
+- A surface therefore has exactly one left and one right outer edge at every station.
+
+### 2.4 Lateral placement (layer 3)
+
+Each way keeps its fitted reference line (`road_reference.h`, unchanged). Its lanes are placed by a lateral offset
+function c(s) added to the tag-derived free placement, and by per-band width functions w_b(s). Both are piecewise
+C1 smooth-step functions over a knot list (today: at most one ramp per end). The values come from a **construction in
+dependency order**, not from pairwise repair and not from a numerical optimiser:
+
+1. **Free placement**: anchor and widths from the way's own tags (as `resolve_cross_section_base` gives them).
+2. **Primary-primary node** (plain join, or the primary pair of a fork/merge): the world position of every linked
+   lane boundary at the node is the mean of the two ways' free positions; each way reaches it with an offset knot at
+   the node that decays over `relax_m_per_m * |offset|`, clamped to [`relax_min_m`, `relax_max_m`]. A `Begin`/`End`
+   lane has width 0 at the node and its class taper length; a `Split`/`Join` lane has the partner's width at the node.
+3. **Secondary end**: the secondary's lanes are placed against the primary carriageway's solved boundary: at the
+   node each linked lane of the secondary lies on the lane it is linked to; from the node to the nose the secondary's
+   facing lane edge follows the primary's outer lane edge plus the open gap its own reference gives, with the lateral
+   rate bounded by `max_shift_per_m` (class data); past the nose it is on its free placement.
+4. **Two knots on one way** (a short way constrained at both ends): c(s) = c_start * S_start(s) + c_end * S_end(s)
+   with each S built on the **served** lengths: if the two relax lengths exceed the way, both are scaled by the same
+   factor, and every probe that reads a neighbour's boundary uses those served lengths. (Stage 16's bug was the
+   absence of this rule.)
+
+Invariants, checked by the census on every surface and asserted in tests:
+
+- I1 no overlap: lanes of one surface never overlap by more than `overlap_tol_mm`.
+- I2 continuity: across every non-`Turn` link the two lane boundaries agree within `continuity_tol_mm`.
+- I3 width: a lane is inside [`min_lane_mm`, `max_lane_mm`] of its class except inside a taper.
+- I4 shift rate: |dc/ds| <= `max_shift_per_m` of the class.
+- I5 one edge: every station of a surface has exactly one left and one right outer edge.
+
+**Fallback (the only one)**: a component (2.5) in which the construction cannot meet I1-I5, or that exceeds the
+component bounds, is built as plain separate ribbons from the free placements (what encoding 10 does at a refused
+node) and counted. There are no per-rule guards.
+
+### 2.5 Components and tile determinism (the go/no-go)
+
+Tiles derive independently and must agree byte for byte. The construction of a way depends on its neighbours; the
+dependency must have a bounded, tile-independent extent.
+
+- A way end is **anchored** when the way is longer than the sum of the relax / shared lengths claimed at its two
+  ends: its two ends are then independent.
+- A **component** is the set of way ends connected through nodes (always) and through unanchored ways. All ways of a
+  component are solved together, in a fixed order (primaries before the secondaries that attach to them; ties by way
+  id; a cyclic attachment is broken at the lowest way id and counted).
+- Bounds, data: `component_max_ways`, `component_max_extent_m`. A component over either bound takes the fallback as a
+  whole. Because the component is a property of the graph, every tile that touches it computes the same component
+  and the same result, provided its dependency ring covers `component_max_extent_m` plus the profile margins.
+- R2 measures the component size distribution on the home region (L2 x 442-467, y 5409-5453) before any geometry
+  is written. Go when p100 fits a ring the bake can afford (today's context ring is the reference) and the fallback
+  share is below 1 % of nodes; otherwise the bounds or the anchoring rule are revised first.
+
+### 2.6 Markings (layer 4)
+
+One table, keyed on what lies on the two sides of a lane boundary at a station. No per-way marking flags.
+
+| left of boundary | right of boundary | marking |
+|---|---|---|
+| lane, same direction, both `Continue` ahead | lane | broken lane line (class pattern) |
+| lane | lane that ends, begins, or links to the other arm within `block_marking_m` | wide broken block marking |
+| lane, opposite direction | lane | centre line of the class (existing rules) |
+| lane | open side (shared pavement, before the lines diverge) | none |
+| lane | gore area (boundaries diverged, before the nose) | solid edge, hatched area between |
+| lane | outer edge (shoulder or verge) | solid edge line |
+| change=no / not_left / not_right tagged | | solid or solid+broken, overrides the rows above |
+
+Defect A2 is the second row: a ramp lane that ends beside a through lane gets a block marking, never an edge line.
+
+### 2.7 Output (layer 5): roads.geom encoding 11
+
+Evolution of the entry, not a new product:
+
+- `RoadCrossSection` becomes the **lane profile**: bands as today, but `WidthRamp start/end` and `OffsetCorrection`
+  are replaced by knot lists (station mm, value mm, smooth-step between knots; at most `kMaxKnots` per function).
+- Per side: a list of **open intervals** (from mm, to mm, neighbour way id). Consumers draw no shoulder, verge, edge
+  line or falloff on an open side.
+- Per interior boundary: a list of **marking runs** (from mm, to mm, marking kind).
+- Per tile: **gore areas** (polygon in mm, hatched or plain) and the lane links of the tile's nodes (for traffic).
+- `JoinRecord`, `MergeLaneRules`, the merge trace and the join kinds are removed. `carriageway_edges`,
+  `carve_footprint`, `driving_lanes_at`, `boundaries_at` keep their signatures and read the knot lists, so carving,
+  the grip raster, junctions, furniture and traffic need no change beyond honouring open sides.
+- `road_ribbons.cpp` draws lines from marking runs instead of `marked_right` and edge-line flag bits, skips open
+  sides, and fills gore areas. racing_game reads encoding 11 through the same g2m::world ribbon product; its own
+  change is the pin and any shader flag that goes away.
+
+## 3. What stays, what goes
+
+Stays: road graph, reference fitting, profiles / completion / DEM, bridges, tunnels, underpasses, structures, the
+at-grade junction builder and furniture, rules loading, tile baking and its determinism tests, the census and probe
+tools (re-pointed at the new records).
+
+Goes at R6: `road_cross_section_join.cpp` (1866 lines), the join half of `road_cross_section.cpp`, the merge-lane
+rule block of `de.json` and `road_rules`, the ROADS-n config marker tokens, `JunctionDecline::MergeLane`.
+
+## 4. Module layout (new files; nothing existing is edited before R5)
+
+- `include/g2m/layer/road_lane_graph.h`, `src/layer/road_lane_graph.cpp`: lanes, links, the matcher, roles.
+- `include/g2m/layer/road_surface_plan.h`, `src/layer/road_surface_plan.cpp`: components, anchoring, shared
+  intervals, noses.
+- `include/g2m/layer/road_lane_profile.h`, `src/layer/road_lane_profile.cpp`: knot functions, the construction,
+  invariant checks, the fallback.
+- `include/g2m/layer/road_marking_table.h`, `src/layer/road_marking_table.cpp`: the table of 2.6.
+- `tools/g2m_lane_census`: per-node matcher output, component sizes, invariant violations, fallback counts.
+- `data/road_rules/de.json` block `lane_graph` / `surface` (every weight, tolerance and bound above; none in code).
+
+All of it uses only + - * / and the det math already in the layer (D7), allocates nothing per station, and takes the
+same `RoadReferenceBuilder` the join resolve takes.
+
+## 5. Phases
+
+| phase | content | who | exit |
+|---|---|---|---|
+| R0 | this document, vault ticket | coordinator (Fable) | committed |
+| R1 | lane graph + matcher + roles, `g2m_lane_census` on the region; no geometry, no served change | Opus worker | matcher agrees with the encoding-10 classification on the 459 landed nodes or the difference is explained per node; A3 diagnosed |
+| R2 | components, anchoring, shared intervals / noses, size distribution | Opus worker | go/no-go of 2.5, owner sign-off |
+| R3 | knot functions, the construction, I1-I5 census, fallback | Opus worker, tests by a Sonnet session | I1-I5 hold on >= 99 % of region components, no worse than encoding 10 on the stage 16 acceptance set |
+| R4 | marking table and gore areas | Sonnet session, reviewed | A1, A2 views correct |
+| R5 | encoding 11, consumer API on knot lists, ribbons from marking runs, racing_game pin | Opus worker (encoding), Sonnet (ribbons, game side) | goldens re-recorded once, CI all legs |
+| R6 | switch default, delete the join code and rule block, re-bake both stores | Opus worker | owner drive |
+
+Until R6 both paths build; `g2m_lane_census` compares them.
+
+## 6. Open points for the owner
+
+- Go/no-go after R2 (component sizes).
+- Encoding 11 changes what racing_game reads; old stores need a re-bake (allowed).
+- Lanes wider than 5 m on one-lane streets (1066 ways, 88 km): the lane profile gives the excess to shoulders unless
+  ruled otherwise.
