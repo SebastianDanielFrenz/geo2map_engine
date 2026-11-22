@@ -31,6 +31,8 @@
 //   SA22 no to_junction when the primary stops at an at-grade node first                 -> P2 (primary) fails
 //   SA23 to_junction intervals not unioned with their primary end: no test fails; the union is implied (the junction claim
 //        makes every chain way unanchored, which unions its ends), kept for symmetry with the rejoin
+// R3 (ROADS ruling 1, component ids):
+//   SA24 the id back to the smallest way id                                              -> R3 component id fails
 #include "road_fixture.h"
 #include "g2m/layer/road_surface_plan.h"
 #include <catch2/catch_test_macros.hpp>
@@ -510,6 +512,25 @@ TEST_CASE("P4 surface plan: a short way between two joins is unanchored and ties
         CHECK(c->ways == std::vector<std::int64_t>{21, 22, 23});
         CHECK(c->nodes == std::vector<std::int64_t>{2, 3});
     }
+}
+
+TEST_CASE("R3 surface plan: a component's id is its smallest node id, so an anchored way's two end components differ", "[layer][surface_plan][roads]") {
+    // the anchored middle way has the smallest way id: a way-based id gave both end components the same id
+    const auto g = graph_of({{1, {0, 0}}, {2, {100, 0}}, {3, {130, 0}}, {4, {300, 0}}},
+        {way(31, {1, 2}, oneway(2)), way(20, {2, 3}, oneway(2)), way(33, {3, 4}, oneway(2))});
+    const auto p = plan(g);
+    REQUIRE(way_of(p, 20));
+    REQUIRE(way_of(p, 20)->anchored);
+    const auto* a = comp_with(p.components, 31);
+    const auto* b = comp_with(p.components, 33);
+    REQUIRE(a); REQUIRE(b);
+    REQUIRE(a != b);
+    CHECK(a->id == 2);
+    CHECK(b->id == 3);
+    std::vector<std::int64_t> ids;
+    for (const auto& c : p.components) ids.push_back(c.id);
+    std::sort(ids.begin(), ids.end());
+    CHECK(std::adjacent_find(ids.begin(), ids.end()) == ids.end());
 }
 
 TEST_CASE("Q1 surface plan: relax_zero needs matching widths, not only matching boundaries", "[layer][surface_plan][roads]") {

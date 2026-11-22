@@ -817,7 +817,6 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
         const std::size_t r = d.find(x), wi = x / 2;
         auto& c = comps[r];
         const std::int64_t id = g.ways[wi].osm_id;
-        if (c.ways.empty() || c.id > id) c.id = id;
         c.ways.push_back(id);
         c.truncated = c.truncated || sw[wi].truncated;
         const auto& cl = x % 2 == 0 ? sw[wi].start : sw[wi].end;
@@ -827,6 +826,9 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
     for (auto& [r, c] : comps) {
         std::sort(c.ways.begin(), c.ways.end()); c.ways.erase(std::unique(c.ways.begin(), c.ways.end()), c.ways.end());
         std::sort(c.nodes.begin(), c.nodes.end()); c.nodes.erase(std::unique(c.nodes.begin(), c.nodes.end()), c.nodes.end());
+        // the id: the smallest node id (every node lies in exactly one component: all its non-Turn ends are united); a component
+        // without a node (none is expected) keeps the negated smallest way id so it can never collide with a node id
+        c.id = c.nodes.empty() ? -c.ways.front() : c.nodes.front();
         const double dx = c.max_x - c.min_x, dy = c.max_y - c.min_y;
         c.extent_m = std::sqrt(dx * dx + dy * dy);
         if (c.truncated) c.fallback = SurfaceFallback::Truncated;
