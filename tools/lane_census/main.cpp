@@ -20,6 +20,13 @@
 //   --wide-lanes: instead, one line per way owned by the tile of its first node whose base cross-section has a counted band wider than
 //   5000 mm (owner question, R1 M6):
 //   WL way highway oneway max_width_mm width_provenance counted lanes=.. width=.. width:lanes=.. parking shoulder cycleway length_m
+//   --surfaces (R2, design 2.3/2.5): one region-wide graph over every L2 tile of the box, plan_road_surfaces on it, raw records:
+//   SI node E N secondary primary fork|merge L|R reached nose min_gap fit_failed no_partner sec_ways prim_ways
+//   SW way highway length claim_start claim_end anchored anchored_zero_relax truncated component; a claim is
+//      relax/offset/nose/taper/claim
+//   SC id ways nodes extent truncated min_x min_y max_x max_y ways=a,b,.. nodes=a,b,..   (SC0: the zero-relax variant, same fields)
+//   CY way,way,...   (a cycle of the secondary -> primary dependency)
+//   --geom-box E0 N0 E1 N1 (with --surfaces): WG way highway x,y;x,y;... for every way with a node in that box.
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
 #include "g2m/core/tile_key.h"
 #include "g2m/layer/road_cross_section.h"
@@ -27,6 +34,7 @@
 #include "g2m/layer/road_lane_graph.h"
 #include "g2m/layer/road_reference.h"
 #include "g2m/layer/road_rules.h"
+#include "g2m/layer/road_surface_plan.h"
 #include "g2m/server/tile_store.h"
 
 #include <algorithm>
@@ -165,12 +173,89 @@ const char* prov_name(Provenance p) {
     switch (p) { case Provenance::Tagged: return "tagged"; case Provenance::Derived: return "derived"; case Provenance::Inferred: return "inferred"; case Provenance::Official: return "official"; }
     return "?";
 }
+
+std::string claim_text(const SurfaceEndClaim& c) {
+    char buf[128];
+    std::snprintf(buf, sizeof buf, "%.1f/%.3f/%.1f/%.1f/%.1f", c.relax_m, c.relax_offset_m, c.nose_m, c.taper_m, c.claim_m);
+    return buf;
+}
+std::string ids_text(const std::vector<std::int64_t>& v) {
+    std::string s;
+    for (std::size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + std::to_string(v[i]);
+    return s.empty() ? "-" : s;
+}
+void print_components(const char* tag, const std::vector<SurfaceComponent>& cs) {
+    for (const auto& c : cs)
+        std::printf("%s %lld %zu %zu %.1f %d %.1f %.1f %.1f %.1f ways=%s nodes=%s\n", tag, static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
+                    c.extent_m, c.truncated ? 1 : 0, c.min_x, c.min_y, c.max_x, c.max_y, ids_text(c.ways).c_str(), ids_text(c.nodes).c_str());
+}
+// R2: one graph over every L2 tile of the box (merged, world degrees inside it), the surface plan on it.
+int run_surfaces(TileStore& store, const char* scope, const TileKey& k0, const TileKey& k1, const double* gbox) {
+    std::vector<RoadGraph> graphs;
+    for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
+        for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) {
+            TileKey key = k0; key.x = tx; key.y = ty;
+            auto g = derive_graph(store, scope, key);
+            if (g) graphs.push_back(std::move(*g));
+        }
+    std::vector<const RoadGraph*> ptrs;
+    for (const auto& g : graphs) ptrs.push_back(&g);
+    const auto merged = merge_road_graphs(ptrs);
+    if (!merged) { std::cerr << "merge: " << merged.error().message << '\n'; return 1; }
+    graphs.clear();
+    const auto builder = RoadReferenceBuilder::make(*merged);
+    if (!builder) { std::cerr << "builder: " << builder.error().message << '\n'; return 1; }
+    std::fprintf(stderr, "graph: %zu nodes, %zu ways\n", merged->nodes.size(), merged->ways.size());
+    const auto plan = plan_road_surfaces(*builder, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    const auto node_at = [&](std::int64_t id) -> const RoadGraphNode* {
+        const auto it = std::lower_bound(merged->nodes.begin(), merged->nodes.end(), id, [](const RoadGraphNode& a, std::int64_t v) { return a.osm_id < v; });
+        return it != merged->nodes.end() && it->osm_id == id ? &*it : nullptr;
+    };
+    const auto way_at = [&](std::int64_t id) -> const RoadGraphWay* {
+        const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const RoadGraphWay& a, std::int64_t v) { return a.osm_id < v; });
+        return it != merged->ways.end() && it->osm_id == id ? &*it : nullptr;
+    };
+    for (const auto& i : plan.intervals) {
+        const auto* n = node_at(i.node_id);
+        std::printf("SI %lld %.2f %.2f %lld %lld %s %c %d %.0f %.3f %d %d %s %s\n", static_cast<long long>(i.node_id),
+                    n ? n->position.x / 1000.0 : 0.0, n ? n->position.y / 1000.0 : 0.0, static_cast<long long>(i.secondary.way_id),
+                    static_cast<long long>(i.primary.way_id), i.fork ? "fork" : "merge", i.secondary_left ? 'L' : 'R', i.reached ? 1 : 0, i.nose_m,
+                    i.min_gap_m, i.fit_failed ? 1 : 0, i.no_partner ? 1 : 0, ids_text(i.secondary_ways).c_str(), ids_text(i.primary_ways).c_str());
+    }
+    for (const auto& w : plan.ways) {
+        const auto* rw = way_at(w.way_id);
+        std::printf("SW %lld %s %.1f %s %s %d %d %d %lld\n", static_cast<long long>(w.way_id), rw ? tag_of(*rw, "highway").c_str() : "?", w.length_m,
+                    claim_text(w.start).c_str(), claim_text(w.end).c_str(), w.anchored ? 1 : 0, w.anchored_zero_relax ? 1 : 0, w.truncated ? 1 : 0,
+                    static_cast<long long>(w.component));
+    }
+    print_components("SC", plan.components);
+    print_components("SC0", plan.components_zero_relax);
+    for (const auto& c : plan.cycles) std::printf("CY %s\n", ids_text(c).c_str());
+    std::printf("NODES_MATCHED %zu\n", plan.nodes_matched);
+    if (gbox) {
+        for (const auto& w : merged->ways) {
+            bool in = false;
+            std::string pts;
+            for (const auto id : w.node_ids) {
+                const auto* n = node_at(id);
+                if (!n) continue;
+                const double e = n->position.x / 1000.0, nn = n->position.y / 1000.0;
+                in = in || (e >= gbox[0] && e <= gbox[2] && nn >= gbox[1] && nn <= gbox[3]);
+                char b[64]; std::snprintf(b, sizeof b, "%s%.2f,%.2f", pts.empty() ? "" : ";", e, nn); pts += b;
+            }
+            if (in) std::printf("WG %lld %s %s %s %s\n", static_cast<long long>(w.osm_id), tag_of(w, "highway").c_str(),
+                                tag_of(w, "oneway").empty() ? "-" : tag_of(w, "oneway").c_str(), tag_of(w, "lanes").empty() ? "-" : tag_of(w, "lanes").c_str(), pts.c_str());
+        }
+    }
+    return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     std::string store_dir, scope;
     double e0 = 0, n0 = 0, e1 = 0, n1 = 0;
-    bool box = false, quiet = false, wide = false;
+    bool box = false, quiet = false, wide = false, surfaces = false, geom = false;
+    double gbox[4] = {0, 0, 0, 0};
     std::set<std::int64_t> only;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
@@ -180,6 +265,8 @@ int main(int argc, char** argv) {
         else if (a == "--node" && i + 1 < argc) only.insert(std::atoll(argv[++i]));
         else if (a == "--quiet") quiet = true;
         else if (a == "--wide-lanes") wide = true;
+        else if (a == "--surfaces") surfaces = true;
+        else if (a == "--geom-box" && i + 4 < argc) { for (int k = 0; k < 4; ++k) gbox[k] = std::atof(argv[i + 1 + k]); i += 4; geom = true; }
         else { std::cerr << "usage: g2m_lane_census --store DIR --scope SCOPE [--box E0 N0 E1 N1] [--node ID]... [--quiet]\n"; return 1; }
     }
     if (store_dir.empty() || scope.empty() || !box) { std::cerr << "--store, --scope and --box are required\n"; return 1; }
@@ -202,6 +289,7 @@ int main(int argc, char** argv) {
         cache.emplace(std::make_pair(k.y, k.x), ptr);
         return ptr;
     };
+    if (surfaces) return run_surfaces(**store, scope.c_str(), *k0, *k1, geom ? gbox : nullptr);
     std::map<std::string, std::size_t> by_class, hist;
     std::map<std::string, std::map<std::string, std::size_t>> e10_by_reason;   // reason -> matcher class -> count
     std::map<std::string, std::size_t> verdicts;
