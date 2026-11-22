@@ -39,6 +39,7 @@ set(G2M_LAYERS_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/landcover_classifier.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/road_cross_section.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/road_lane_graph.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/road_surface_plan.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/road_cross_section_join.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/road_cross_section_api.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/road_envelope.cpp

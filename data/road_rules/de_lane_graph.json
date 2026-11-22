@@ -20,5 +20,15 @@
     "margin_near_percent": { "value": 10,   "source": "[assumed] census only: a node whose runner-up costs at most this much more is reported as near" },
     "role_deflection_margin_deg": { "value": 5, "source": "[assumed] roles (design 2.2, criterion 3): a branch counts as the straighter one only when it is at least this much straighter; below that the 10 m probe chord does not tell the branches apart reliably, so the lane count decides" },
     "begin_end_link_factor_percent": { "value": 50, "source": "[assumed] at a fork or merge a lane of a *_link arm beside a non-link single arm begins or ends at half the price: a ramp lane that starts or tapers at the gore is the normal case, a through lane that does so is not" }
+  },
+  "surface": {
+    "nose_gap_m":             { "value": 3.0,  "source": "[assumed] the gore nose: where the facing lane edges of a secondary and its primary are a shoulder plus a gore marking apart (2.5 m hard shoulder + 0.5 m)" },
+    "nose_step_m":            { "value": 5,    "source": "[assumed] station step of the nose search; finer than any lane-add taper, coarse enough to stay cheap" },
+    "shared_max_m":           { "value": 400,  "source": "[assumed] the nose search gives up here: longer than the longest German exit lane (RAA ~250 m) with margin; not reached = a measurement finding, not a geometry" },
+    "relax_m_per_m":          { "value": 12,   "source": "[assumed] a primary-primary boundary offset relaxes over 12 m per metre (about 1:12, between the lateral-shift tapers of de.json's classes)" },
+    "relax_min_m":            { "value": 30,   "source": "[assumed] the shortest relax a linked primary-primary end claims, clamped literally (also at zero offset; the census reports the zero-offset variant)" },
+    "relax_max_m":            { "value": 80,   "source": "[assumed] the longest relax: a 6.7 m offset at 12 m/m; larger offsets are tag errors, not designs" },
+    "component_max_ways":     { "value": 64,   "source": "[assumed] go criterion: a surface component solved as one unit holds at most this many ways" },
+    "component_max_extent_m": { "value": 1500, "source": "[assumed] go criterion: a component's claimed geometry fits a 1500 m bbox diagonal, about one L2 tile (1024 m) plus half a tile of context" }
   }
 }
