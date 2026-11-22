@@ -434,8 +434,9 @@ NodeLaneGraph match_node_lanes(const RoadReferenceBuilder& builder, std::int64_t
         f.ref_terms = ins.size() > 1 || outs.size() > 1;
         f.allowed.assign(arms.size(), 0);
         if (outs.size() > 1) {
-            // Turn tokens at a fork: through = the straightest out arm, the left family = arms left of it or the leftmost arm, the right
-            // family = arms right of it or the rightmost arm.
+            // Turn tokens at a fork: through = the straightest out arm and every out arm deflected by at most turn_through_max_deg (a
+            // tagged through lane may follow a branch that bends more than a straighter one), the left family = arms left of the
+            // straightest or the leftmost arm, the right family = arms right of it or the rightmost arm.
             const Arm& src = arms[static_cast<std::size_t>(ins.front())];
             const double dx = -src.ux, dy = -src.uy;
             std::size_t straight = 0;
@@ -447,7 +448,8 @@ NodeLaneGraph match_node_lanes(const RoadReferenceBuilder& builder, std::int64_t
             }
             for (std::size_t k = 0; k < outs.size(); ++k) {
                 std::uint16_t bits = 0;
-                if (k == straight) bits |= kTurnThrough;
+                const Arm& b = arms[static_cast<std::size_t>(outs[k])];
+                if (k == straight || movement_bits(dx, dy, b.ux, b.uy, rules) == kTurnThrough) bits |= kTurnThrough;
                 if (k < straight || k == 0) bits |= kLeftFamily;
                 if (k > straight || k + 1 == outs.size()) bits |= kRightFamily;
                 f.allowed[static_cast<std::size_t>(outs[k])] = bits;

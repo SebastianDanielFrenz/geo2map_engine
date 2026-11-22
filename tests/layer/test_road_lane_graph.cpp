@@ -9,6 +9,7 @@
 //   S5 the roles ignore ref continuity (Score::ref always false)                                 -> L5b fails
 //   S6 Matcher::before ignores the move-sequence tie-break (cost only, the first candidate stays)  -> L9 fails
 //   S7 loader: the source prefix check removed                                                   -> the loader test fails
+//   S8 a fork allows `through` on the straightest out arm only (the M2 finding, see the R1 report)   -> L4 fails
 // A flipped reference normal is not a sabotage the matcher can see: it mirrors every lane of every arm about the node (an
 // isometry), so no link cost changes.
 #include "road_fixture.h"
@@ -170,6 +171,19 @@ TEST_CASE("L4 lane graph: a fork 3->2+1 with turn:lanes", "[layer][lane_graph][r
         const auto ru = match(u, 2);
         CHECK(has(ru, 11, 1, 10, 1, LaneLinkKind::Continue));
         CHECK(has(ru, 0, 0, 12, 0, LaneLinkKind::Begin));
+    }
+    SECTION("a tagged through branch may bend more than the other branch") {
+        // slight_left|through|through: the two through lanes follow the 2-lane branch that bends 12 deg right, although the 1-lane
+        // branch is straighter (a link fork in the census, node class fork.drop, not End/Begin).
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {200, -42}}, {4, {200, 0}}},
+            {way(11, {1, 2}, with(oneway(3, "motorway_link"), {{"turn:lanes", "slight_left|through|through"}})),
+             way(10, {2, 3}, oneway(2, "motorway_link")), way(12, {2, 4}, oneway(1, "motorway_link"))});
+        const auto r = match(g, 2);
+        CHECK(has(r, 11, 0, 12, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 11, 1, 10, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 11, 2, 10, 1, LaneLinkKind::Continue));
+        CHECK(lane_graph_class_name(r) == "fork.drop");
+        CHECK(role(r, 10) == CarriagewayRole::Primary);
     }
 }
 
