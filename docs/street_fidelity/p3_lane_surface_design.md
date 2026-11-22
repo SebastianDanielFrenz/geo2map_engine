@@ -229,9 +229,11 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   the lane's own free (tagged) width, except inside a taper. Lanes outside the band by their own tags are counted
   separately by the census, never as violations.
 - I4 shift rate (Q2, split by ruling A): (i) outside shared-overlap stretches |dc/ds| <= `profile.max_shift_per_m`
-  (one value, 2 / `relax_m_per_m`, the peak slope of the relax smooth step). (ii) Inside them (from one sample before
-  the first g < 0 to the last g < 0, per interval) the facing edge's lateral rate measured in the PRIMARY's frame is
-  within `profile.max_shift_per_m`, and the shear (|dc/ds| of the secondary's own sections) is within
+  (one value, 2 / `relax_m_per_m`, the peak slope of the relax smooth step). (ii) Inside them (ROADS, binding, R3): the
+  rate along the primary's station of (secondary facing edge - primary outer driving-lane edge), i.e. of the solved
+  gap, evaluated only between samples whose free gap g < 0 at both, is within `profile.max_shift_per_m` (0 by
+  construction up to interpolation error; once g >= 0 the facing edge leaves at the link's divergence angle, which is
+  no shift and is not bounded - beyond the last g < 0 sample only (i) applies, to the secondary's own ramp-out); the shear (|dc/ds| of the secondary's own sections) is within
   `profile.max_shared_shift_per_m`; beyond it the fallback reason is `shear`.
 - I5 one edge (Q5): at every `nose_step_m` station of an open side the partner way is abreast (a valid projection) with
   a facing gap in [-`overlap_tol_mm`, `nose_gap_m` + `overlap_tol_mm`]; a closed side is I1's.

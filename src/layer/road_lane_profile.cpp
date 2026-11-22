@@ -917,8 +917,8 @@ struct LaneProfileSolver::Impl {
             const GapAt ga = gap_at(si, pc, dd, pr);
             double o = 0, p = last_p;
             if (ga.valid) {
-                p = ga.d_shift;
-                if (dd == 0.0) { out.cos_node = ga.cos_theta; out.cos_node_valid = true; p_slope0 = ga.d_shift_slope; }
+                p = ga.d_shift / std::max(ga.cos_theta, min_cos);   // the primary-frame shift carried in the secondary frame (as -g / cos)
+                if (dd == 0.0) { out.cos_node = ga.cos_theta; out.cos_node_valid = true; p_slope0 = ga.d_shift_slope / std::max(ga.cos_theta, min_cos); }
                 // ROADS ruling 4a: with c(0) from linked lanes the node sample is out of the angle test and of -g / cos
                 if (ga.g_cur < 0 && dd == 0.0 && out.node_target) {
                 } else if (ga.g_cur < 0) {
@@ -1354,7 +1354,8 @@ struct LaneProfileSolver::Impl {
                     }
                 }
                 if (si) {
-                    // I4 (ii): the facing edge's lateral rate in the primary's frame over the shared-overlap stretch
+                    // I4 (ii) (ROADS, binding): the rate along the primary's station of (secondary facing edge - primary outer driving-lane
+                    // edge), i.e. of the solved gap, only between samples whose free gap is < 0 at both; beyond the overlap only I4 (i)
                     for (const auto& nt : cp.notes) {
                         if (nt.node_id != n || nt.secondary_way != e.way_id || nt.d_lo < 0) continue;
                         const auto pc = chain_samples(si->primary_legs);
@@ -1362,13 +1363,13 @@ struct LaneProfileSolver::Impl {
                         double pt = 0, pa = 0, worst = 0;
                         for (double dd = nt.d_lo; dd <= nt.d_hi + 1e-9; dd += 1.0) {
                             const GapAt ga = gap_at(*si, pc, dd, pr);
-                            if (!ga.valid) { have = false; continue; }
+                            if (!ga.valid || ga.g_free >= 0.0) { have = false; continue; }
                             if (have && std::abs(ga.a_sol - pa) >= 0.5) {
-                                const double rate = std::abs(ga.t_sol - pt) / std::abs(ga.a_sol - pa);
+                                const double rate = std::abs(ga.g_solved - pt) / std::abs(ga.a_sol - pa);
                                 if (rate > worst) worst = rate;
                                 wr.note(3, rules.max_shift_per_m - rate, e.way_id, dd, 1);
                             }
-                            if (!have || std::abs(ga.a_sol - pa) >= 0.5) { pt = ga.t_sol; pa = ga.a_sol; }
+                            if (!have || std::abs(ga.a_sol - pa) >= 0.5) { pt = ga.g_solved; pa = ga.a_sol; }
                             have = true;
                         }
                         for (auto& ss : cp.stretches)
