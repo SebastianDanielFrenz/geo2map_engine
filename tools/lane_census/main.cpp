@@ -36,11 +36,12 @@
 //   --profiles (R3, design 2.4): the --surfaces graph and plan, then LaneProfileSolver::solve per component:
 //   PC id ways nodes fallback fork_merge intervals rate_clamped max_knots split_exact i1_rate m1..m5 (margin, "-" unmeasured)
 //      w1..w5 (worst way per invariant) shear (shear margin, "-" no shared-overlap stretch) junctions (intervals with outcome junction)
+//      tangled (lanes in no group, rule 2) t1..t5 (where the worst value came from, InvariantReport::worst_tag)
 //   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
 //   PL component node secondary primary fork|merge live node_valid gap_node centre gap_valid min_gap open
 //   PN component node secondary clamped need_rate class_rate node_target overlap_m cos_node_valid cos_node cos_last_valid cos_last
 //      min_cos angle junction r1_class secondary_highway   (one per live interval rule 3 saw; junction: ROADS ruling 4b)
-//   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate   (one per shared-overlap stretch per way)
+//   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate over_one_m   (one per shared-overlap stretch per way)
 //   PT way highway band kind width_mm   (a counted non-parking band outside [min_lane_mm, max_lane_mm] by its own tags)
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
 #include "g2m/core/tile_key.h"
@@ -316,9 +317,9 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         }
         char shear[32] = "-";
         if (r.shear_measured) std::snprintf(shear, sizeof shear, "%.4f", r.shear_margin);
-        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
+        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
                     profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
-                    r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions);
+                    r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions, cp.tangled, r.worst_tag[0], r.worst_tag[1], r.worst_tag[2], r.worst_tag[3], r.worst_tag[4]);
         for (const auto& p : cp.ways) {
             const auto* rw = way_at(p.way_id);
             std::printf("PW %lld %s %lld %.5f %zu %.4f %.4f\n", static_cast<long long>(p.way_id), rw ? tag_of(*rw, "highway").c_str() : "?",
@@ -334,9 +335,9 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         }
         for (const auto& ss : cp.stretches) {
             const auto* sw = way_at(ss.way_id);
-            std::printf("PS %lld %lld %lld %lld %s %.2f %.2f %.5f %.1f %.5f\n", static_cast<long long>(c.id), static_cast<long long>(ss.node_id),
+            std::printf("PS %lld %lld %lld %lld %s %.2f %.2f %.5f %.1f %.5f %.1f\n", static_cast<long long>(c.id), static_cast<long long>(ss.node_id),
                         static_cast<long long>(ss.secondary_way), static_cast<long long>(ss.way_id), sw ? tag_of(*sw, "highway").c_str() : "?",
-                        ss.s_lo, ss.s_hi, ss.max_shear, ss.over_half_m, ss.max_edge_rate);
+                        ss.s_lo, ss.s_hi, ss.max_shear, ss.over_half_m, ss.max_edge_rate, ss.over_one_m);
         }
         for (const auto& l : cp.landings)
             std::printf("PL %lld %lld %lld %lld %s %d %d %.4f %.4f %d %.4f %.1f %.4f %zu %d\n", static_cast<long long>(c.id), static_cast<long long>(l.node_id),

@@ -156,6 +156,18 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    shares the single lane's width in proportion to the pair's own widths (integer mm, the remainder to the lane on the
    facing side of the pair), so the pair's outer boundaries are the single lane's; each lane of the pair then ramps to its
    own width over the class `width_change_m`.
+   **Same-band groups (ROADS stop 3, option a):** the Split/Join rule is written generally. Every non-`Turn` link
+   between lanes of two different ways is an edge; a lane linked to two or more distinct lanes is the single lane of
+   one **group**, the lanes it is linked to are its pair, all taken in the single lane's travel frame (a pair lane
+   reached through the other travel direction of a `Both` band is mirrored). The group's target for the single lane's
+   band is the hull (outer edges) of the pair, widths shared by the integer-mm proportional rule above. A `Split`, a
+   `Join` and two opposite `Continue`s onto one `Both` band (a two-way two-lane road meeting a one-band service road)
+   all come out of this one path; the paved width step between them is an ordinary width change over
+   `width_change_m`, mean at the node. A pair lane that is itself the single lane of another group (many-to-many)
+   forms no group: its links stay plain continues and are counted (`tangled`).
+   A `Begin`/`End` on a band that the same way end also continues or groups (one travel direction of a `Both` band
+   ends while the other continues, e.g. a two-way road meeting a oneway one) starts or ends a travel direction, not the
+   band: it gets no width-0 target.
    **Zero relax (R2b, ruling Q1):** a join claims relax 0 when every linked lane boundary on both sides matches within
    `relax_zero_offset_mm` (0.5 mm, data) AND every linked lane's width matches within the same value; otherwise the clamp
    applies as written (so a 1 mm mismatch still claims `relax_min_m`). The width test matters: two ways whose outer
@@ -176,12 +188,15 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    **Angle limit (ROADS ruling 4, 2026-11-22):**
    - (a) when c(0) comes from linked lanes, the node sample is left out of the angle test and of -g/cos (the link
      fixes c(0));
-   - (b) when c(0) is free, g < 0 ONLY at the node sample and cos(theta(0)) < `profile.shared_min_cos`, the node is
-     a **junction**, not a gore: no shared interval, no open sides, plain ends (rule 3 decays nothing beyond c(0)).
-     It is not a fallback and not a fork/merge for this layer (out of the fallback numerator and denominator);
-   - (c) any other sample with g < 0 and cos(theta) < `profile.shared_min_cos`: the component takes the fallback with
-     reason `angle`.
-   (Open, ROADS Q1 of stop 4: a lane-linked end with no overlap beyond the node is not covered by (b).)
+   - (b) (ROADS Q1 of stop 4, replaces the first form) an end with **no overlap beyond the node sample** (g >= 0 at
+     every sample after s = 0) is a **junction**, whatever theta(0) and whatever the source of c(0): no shared
+     interval, no open sides, a plain end that keeps its lane-linked c(0) at the node (I2 holds there) and decays it
+     as any unshared secondary end. It is not a fallback and not a fork/merge for this layer (out of the fallback
+     numerator and denominator). The first form (free c(0), g < 0 only at the node, theta(0) failing
+     `shared_min_cos`) left lane-linked right-angle branches placed with open sides;
+   - (c) a sample after the node with g < 0 and cos(theta) < `profile.shared_min_cos`, or the node sample failing it
+     with overlap beyond the node: the component takes the fallback with reason `angle`. `shared_min_cos` is used
+     only here.
    **Shape (ROADS ruling 3):** the two offset parts (the overlap part -g/cos and the d_p part) are monotone cubic
    Hermite functions through the samples, Fritsch-Carlson slopes: an interior knot takes the mean of its two secants
    when they have the same sign, else 0; per segment both slopes are limited to [0, 3] x the secant (the box inside
@@ -207,8 +222,9 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
 
 - I1 no overlap: lanes of one surface never overlap by more than `overlap_tol_mm`; on a closed side no other way of
   the component is abreast within `overlap_tol_mm`.
-- I2 continuity: across every non-`Turn` link the two lane boundaries agree within `continuity_tol_mm` (a Split/Join
-  pair's outer boundaries against the single lane's; their widths sum to the single lane's exactly, in integer mm).
+- I2 continuity: across every non-`Turn` link the two lane boundaries agree within `continuity_tol_mm` (a group's
+  pair's outer boundaries - its hull - against the single lane's band edges; their widths sum to the single lane's
+  exactly, in integer mm).
 - I3 width (Q3): a lane the construction gives a width is inside [`min_lane_mm`, `max_lane_mm`], widened to include
   the lane's own free (tagged) width, except inside a taper. Lanes outside the band by their own tags are counted
   separately by the census, never as violations.

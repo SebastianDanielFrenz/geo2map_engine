@@ -7,6 +7,13 @@
 //   SA3 monotone_hermite: d_first ignored (always 0)                                                       -> H3 fails
 //   SA4 rule 3: every end taken as a junction                                                             -> J1, J2 fail
 //   SA5 rule 3: build() uses a step function instead of monotone_hermite                                    -> J2 fails
+// ROADS Q1 (no overlap beyond the node = junction, replaces 4b):
+//   SA8 the old 4b condition (free c(0), overlap at the node only, theta(0) failing)  -> J1 right angle fails
+// Both band continued in one travel direction only:
+//   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
+// ROADS stop 3 option a (same-band groups):
+//   SA6 Continue links never form a group (the pre-ruling path)                -> G1 fails with margin[1] = -1.6775, the old census value
+//   SA7 pair lanes not mirrored into the single lane's travel frame          -> G1 fails (margin[1] = -0.146)
 #include "road_fixture.h"
 #include "g2m/layer/road_lane_profile.h"
 #include "g2m/layer/road_surface_plan.h"
@@ -113,7 +120,7 @@ TEST_CASE("H3 lane profile: end slopes are honoured when they agree with the end
     CHECK(h.knots[1].d_m == std::trunc(h.knots[1].d_m * 1e9) / 1e9);
 }
 
-TEST_CASE("J1 lane profile: a shallow lane-linked branch is a fork, not a junction (ruling 4b; the right-angle case waits for ROADS Q1)", "[layer][lane_profile][roads]") {
+TEST_CASE("J1 lane profile: a lane-linked branch is a fork when it overlaps beyond the node, a junction when it does not (ROADS Q1)", "[layer][lane_profile][roads]") {
     SECTION("shallow: a placed interval, a fork/merge") {
         const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -32}}},
             {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
@@ -125,6 +132,23 @@ TEST_CASE("J1 lane profile: a shallow lane-linked branch is a fork, not a juncti
         CHECK(s->cp.junctions == 0);
         CHECK(s->cp.intervals == 1);
         CHECK(s->cp.fork_merge);
+    }
+    SECTION("right angle: no overlap beyond the node, a junction although c(0) comes from the linked lane") {
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {0, -400}}},
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+        const auto s = solve_with(g, 12);
+        REQUIRE(s);
+        const auto* n = note_of(s->cp, 2, 12);
+        REQUIRE(n);
+        CHECK(n->junction);
+        CHECK(n->node_target);
+        CHECK(s->cp.junctions == 1);
+        CHECK(s->cp.intervals == 0);
+        CHECK_FALSE(s->cp.fork_merge);
+        CHECK(s->cp.fallback != ProfileFallback::Angle);
+        for (const auto& w : s->cp.ways)   // a plain end: no rule-3 Hermite part on the branch
+            if (w.way_id == 12)
+                for (const auto& p : w.offset) CHECK(p.f.kind != KnotKind::Hermite);
     }
 }
 
@@ -161,4 +185,59 @@ TEST_CASE("D1 lane profile: the same component gives the same bits from another 
         CHECK(a->ways[i] == b->ways[i]);
     }
     CHECK(a->cp.fallback == b->cp.fallback);
+}
+
+TEST_CASE("G1 lane profile: two opposite Continues onto one Both band form one group (ROADS stop 3, option a)", "[layer][lane_profile][roads]") {
+    // a two-way two-lane road (2 x 2750 mm) meets a service road (one Both band, 4000 mm) at a degree-two node
+    const auto g = graph_of({{1, {-200, 0}}, {2, {0, 0}}, {3, {200, 0}}},
+        {way(10, {1, 2}, {{"highway", "unclassified"}, {"lanes", "2"}}), way(11, {2, 3}, {{"highway", "service"}})});
+    const auto s = solve_with(g, 11);
+    REQUIRE(s);
+    const auto& r = s->cp.report;
+    CAPTURE(r.margin[1], r.worst_way[1], s->cp.fallback);
+    REQUIRE(r.measured[1]);
+    CHECK(r.margin[1] >= 0.0);
+    CHECK(r.split_sum_exact);
+    // the group target: the Both band and the carriageway hull meet half way, 4.75 m; the two lanes share it in integer mm
+    const WayProfile* svc = nullptr;
+    const WayProfile* unc = nullptr;
+    for (const auto& w : s->cp.ways) { if (w.way_id == 11) svc = &w; if (w.way_id == 10) unc = &w; }
+    REQUIRE(svc);
+    REQUIRE(unc);
+    double both = 0;
+    for (std::size_t b = 0; b < svc->free.bands.size(); ++b)
+        if (svc->free.bands[b].width_mm == 4000) both += svc->band_width_m(b, 0.0);
+    CHECK(std::abs(both - 4.75) < 1e-9);
+    double lanes = 0;
+    for (std::size_t b = 0; b < unc->free.bands.size(); ++b)
+        if (unc->free.bands[b].width_mm == 2750) lanes += unc->band_width_m(b, unc->length_m);
+    CHECK(std::abs(lanes - 4.75) < 1e-9);
+}
+
+TEST_CASE("G2 lane profile: a Join of two same-direction lanes into one comes out of the same group path", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-200, 0}}, {2, {0, 0}}, {3, {200, 0}}}, {way(10, {1, 2}, oneway(2)), way(11, {2, 3}, oneway(1))});
+    const auto s = solve_with(g, 11);
+    REQUIRE(s);
+    const auto& r = s->cp.report;
+    CAPTURE(r.margin[1], s->cp.fallback);
+    REQUIRE(r.measured[1]);
+    CHECK(r.margin[1] >= 0.0);
+    CHECK(r.split_sum_exact);
+}
+
+TEST_CASE("B1 lane profile: a Both band continued in one travel direction only keeps its width at the node", "[layer][lane_profile][roads]") {
+    // a two-way service road (one Both band) meets a one-way service road: R1 continues the Both band one way and begins it the
+    // other way; the Begin starts a travel direction, not the band
+    const auto g = graph_of({{1, {-200, 0}}, {2, {0, 0}}, {3, {200, 0}}},
+        {way(10, {1, 2}, {{"highway", "service"}}), way(11, {2, 3}, {{"highway", "service"}, {"oneway", "yes"}})});
+    const auto s = solve_with(g, 11);
+    REQUIRE(s);
+    const auto& r = s->cp.report;
+    CAPTURE(r.margin[1], r.worst_way[1], s->cp.fallback);
+    REQUIRE(r.measured[1]);
+    CHECK(r.margin[1] >= 0.0);
+    for (const auto& w : s->cp.ways)
+        if (w.way_id == 10)
+            for (std::size_t b = 0; b < w.free.bands.size(); ++b)
+                if (w.free.bands[b].width_mm == 4000) CHECK(w.band_width_m(b, w.length_m) > 3.0);
 }

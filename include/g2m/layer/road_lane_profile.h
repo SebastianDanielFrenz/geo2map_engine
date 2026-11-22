@@ -112,6 +112,10 @@ struct InvariantReport {
     bool measured[5] = {false, false, false, false, false};
     std::int64_t worst_way[5] = {0, 0, 0, 0, 0};
     double worst_s[5] = {0, 0, 0, 0, 0};
+    // where the worst value of an invariant came from (census breakdown). I4: 1 the facing edge's rate in the primary's frame
+    // (inside the shared overlap), 2 a way's slope outside the shared overlap from a rule-2 part, 3 from a rule-3 part, 4 from a
+    // rule-3 ramp-out. I2: 1 a continue, 2 a Begin / End, 3 a group's edges, 4 a group's split sum.
+    int worst_tag[5] = {0, 0, 0, 0, 0};
     bool split_sum_exact = true;       // I2: every Split / Join pair sums to the single lane's width in integer mm
     bool i1_rate = false;              // the worst I1 violation lies on an open side whose construction was rate-limited
     double shear_margin = 0;           // max_shared_shift_per_m minus the largest shear
@@ -138,6 +142,7 @@ struct ComponentProfile {
     std::size_t intervals = 0;         // live shared intervals placed by rule 3
     bool fork_merge = false;           // the component holds a secondary end that is not a junction (ROADS ruling 4b)
     std::size_t junctions = 0;         // intervals whose outcome is junction
+    std::size_t tangled = 0;           // lanes linked to two or more lanes that are themselves such lanes (no group, design 2.4 rule 2)
     bool rate_clamped = false;
     // one per live interval rule 3 placed, ascending (node, secondary way)
     struct IntervalNote {
@@ -164,6 +169,7 @@ struct ComponentProfile {
         double s_lo = 0, s_hi = 0;     // stations along the way's fitted reference
         double max_shear = 0;          // the largest |dc/ds| inside
         double over_half_m = 0;        // metres with |dc/ds| > 0.5
+        double over_one_m = 0;         // metres with |dc/ds| > 1.0
         double max_edge_rate = 0;      // the facing edge's lateral rate in the primary's frame (I4 ii), per interval
     };
     std::vector<SharedStretch> stretches;

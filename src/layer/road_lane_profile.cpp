@@ -458,7 +458,7 @@ struct LaneProfileSolver::Impl {
 
     // ---- rule 2 ----
     struct LaneAt { Lane lane; EndAt end; bool from = false; };
-    struct Group {   // Split / Join: one single lane, its pair (left to right in travel)
+    struct Group {   // one single lane and the distinct lanes linked to it, all in the single lane's travel frame
         LaneAt single;
         std::vector<LaneAt> pair;
     };
@@ -466,41 +466,75 @@ struct LaneProfileSolver::Impl {
         std::vector<std::pair<LaneAt, LaneAt>> cont;
         std::vector<Group> groups;
         std::vector<LaneAt> begin_end;
+        std::size_t tangled = 0;   // lanes linked to two or more lanes that are themselves such lanes (no group)
     };
+    // ROADS ruling (stop 3, option a): every non-Turn link whose two lanes lie on different ways is an edge between two lanes; a
+    // lane (way, band) linked to two or more distinct lanes forms ONE group with that lane as the single lane and the others as
+    // the pair. A Split, a Join and two Continues of opposite travel directions onto one Both band all come out of this one
+    // path. Pair lanes are put into the single lane's travel frame: a pair lane linked through the single lane in the other
+    // travel direction is mirrored (its direction flipped). A pair lane that is itself the single lane of another group
+    // (many-to-many) makes neither a group: their links stay continues and are counted (tangled).
     NodeLinks node_links(const NodeLaneGraph& g) const {
         NodeLinks nl;
-        std::map<std::pair<std::int64_t, std::uint32_t>, Group> splits, joins;   // keyed (way, band*2 + dir)
-        for (const auto& l : g.links) {
+        struct Ref { LaneAt self, other; std::size_t link = 0; };
+        using Key = std::pair<std::int64_t, std::uint8_t>;
+        std::map<Key, std::vector<Ref>> adj;
+        std::vector<std::pair<LaneAt, LaneAt>> edge(g.links.size());
+        std::vector<char> is_edge(g.links.size(), 0), covered(g.links.size(), 0);
+        for (std::size_t i = 0; i < g.links.size(); ++i) {
+            const auto& l = g.links[i];
             if (l.kind == LaneLinkKind::Turn) continue;
             const LaneAt f{l.from, l.from.way_id ? end_of(g, l.from, true) : EndAt{}, true};
             const LaneAt t{l.to, l.to.way_id ? end_of(g, l.to, false) : EndAt{}, false};
-            switch (l.kind) {
-            case LaneLinkKind::Continue: if (f.end.end && t.end.end && l.from.way_id != l.to.way_id) nl.cont.push_back({f, t}); break;
-            case LaneLinkKind::Split: {
-                if (!f.end.end || !t.end.end || l.from.way_id == l.to.way_id) break;
-                auto& gr = splits[{l.from.way_id, static_cast<std::uint32_t>(l.from.band) * 2u + static_cast<std::uint32_t>(l.from.direction)}];
-                gr.single = f; gr.pair.push_back(t);
-                break;
-            }
-            case LaneLinkKind::Join: {
-                if (!f.end.end || !t.end.end || l.from.way_id == l.to.way_id) break;
-                auto& gr = joins[{l.to.way_id, static_cast<std::uint32_t>(l.to.band) * 2u + static_cast<std::uint32_t>(l.to.direction)}];
-                gr.single = t; gr.pair.push_back(f);
-                break;
-            }
-            case LaneLinkKind::Begin: if (t.end.end) nl.begin_end.push_back(t); break;
-            case LaneLinkKind::End: if (f.end.end) nl.begin_end.push_back(f); break;
-            case LaneLinkKind::Turn: break;
-            }
+            if (l.kind == LaneLinkKind::Begin) { if (t.end.end) nl.begin_end.push_back(t); continue; }
+            if (l.kind == LaneLinkKind::End) { if (f.end.end) nl.begin_end.push_back(f); continue; }
+            if (!f.end.end || !t.end.end || l.from.way_id == l.to.way_id) continue;
+            edge[i] = {f, t};
+            is_edge[i] = 1;
+            adj[{l.from.way_id, l.from.band}].push_back({f, t, i});
+            adj[{l.to.way_id, l.to.band}].push_back({t, f, i});
         }
-        for (auto* m : {&splits, &joins})
-            for (auto& [k, gr] : *m) {
-                if (gr.pair.size() < 2) {   // a one-member split is a continue
-                    if (gr.pair.size() == 1) nl.cont.push_back(gr.single.from ? std::make_pair(gr.single, gr.pair[0]) : std::make_pair(gr.pair[0], gr.single));
-                    continue;
-                }
-                nl.groups.push_back(gr);
+        const auto distinct = [](const std::vector<Ref>& v) {
+            std::vector<Key> k;
+            for (const auto& r : v) k.push_back({r.other.lane.way_id, r.other.lane.band});
+            std::sort(k.begin(), k.end());
+            k.erase(std::unique(k.begin(), k.end()), k.end());
+            return k;
+        };
+        std::vector<Key> singles;
+        for (const auto& [k, v] : adj) if (distinct(v).size() >= 2) singles.push_back(k);   // ascending (map order)
+        const auto flip = [](LaneDirection d) {
+            return d == LaneDirection::Forward ? LaneDirection::Backward : d == LaneDirection::Backward ? LaneDirection::Forward : d;
+        };
+        for (const auto& k : singles) {
+            const auto& v = adj.at(k);
+            const auto others = distinct(v);
+            bool tangled = false;
+            for (const auto& o : others) if (std::binary_search(singles.begin(), singles.end(), o)) tangled = true;
+            if (tangled) { ++nl.tangled; continue; }
+            Group gr;
+            gr.single = v.front().self;
+            std::vector<Key> seen;
+            for (const auto& r : v) {
+                covered[r.link] = 1;
+                const Key ok{r.other.lane.way_id, r.other.lane.band};
+                if (std::find(seen.begin(), seen.end(), ok) != seen.end()) continue;
+                seen.push_back(ok);
+                LaneAt p = r.other;
+                if (r.self.lane.direction != gr.single.lane.direction) p.lane.direction = flip(p.lane.direction);
+                gr.pair.push_back(p);
             }
+            nl.groups.push_back(gr);
+        }
+        for (std::size_t i = 0; i < g.links.size(); ++i) if (is_edge[i] && !covered[i]) nl.cont.push_back(edge[i]);
+        // A Begin / End on a band that the same end also continues (a Both band continued in one travel direction only) starts or
+        // ends a travel direction, not the band: the band keeps its width (design 2.4 rule 2).
+        nl.begin_end.erase(std::remove_if(nl.begin_end.begin(), nl.begin_end.end(), [&](const LaneAt& la) {
+            const auto it = adj.find({la.lane.way_id, la.lane.band});
+            if (it == adj.end()) return false;
+            for (const auto& r : it->second) if (r.self.end.which == la.end.which) return true;
+            return false;
+        }), nl.begin_end.end());
         return nl;
     }
     double station_of(const LaneAt& la) const { return node_station(way(la.lane.way_id), la.end.end->ref); }
@@ -904,12 +938,11 @@ struct LaneProfileSolver::Impl {
             last_o = o; last_p = p;
         }
         if (ds.empty()) return out;
-        // ROADS ruling 4b/4c: overlap at the node only, theta(0) failing - a junction (nothing placed); overlap beyond the node with a
-        // failing sample (or the node failing and later samples overlapping) - the angle fallback
-        if (node_angle) {
-            if (d_last == 0.0) { out.junction = true; return out; }
-            out.angle = true;
-        }
+        // ROADS ruling Q1 (replaces 4b): no overlap beyond the node sample (g >= 0 at every sample after d = 0) - a junction whatever
+        // theta(0) and whatever the source of c(0); nothing placed, the plain end keeps its lane-linked c(0) (rule3_decay). 4c: overlap
+        // beyond the node with the node sample failing shared_min_cos - the angle fallback
+        if (d_last <= 0.0) { out.junction = true; return out; }
+        if (node_angle) out.angle = true;
         // ROADS ruling 3: monotone cubic Hermite (Fritsch-Carlson) through the samples. Node slope: the overlap part 0, the d_p part the
         // primary facing edge's own profile slope (so the total follows the linked lane; 0 when free). The last sample and the ramp-out
         // knot carry slope 0: the ramp-out is one cubic from the last sample to 0 over the class length (peak rate 0.75 / shift_m_per_m).
@@ -1067,6 +1100,7 @@ struct LaneProfileSolver::Impl {
         }
         // rule 2 at every component node, then rule 4
         for (const auto n : c.nodes) rule2(n, c.ways, pr);
+        for (const auto n : c.nodes) cp.tangled += node_links(graph(n)).tangled;
         for (auto& [w, p] : pr) rule4(p);
         // rule 3: live intervals in dependency order, then secondary ends without one
         const auto iv = order(intervals_of(c));
@@ -1133,8 +1167,8 @@ struct LaneProfileSolver::Impl {
     // ---- the checker ----
     struct Worst {
         InvariantReport& r;
-        void note(int k, double margin, std::int64_t w, double s) {
-            if (!r.measured[k] || margin < r.margin[k]) { r.margin[k] = margin; r.worst_way[k] = w; r.worst_s[k] = s; }
+        void note(int k, double margin, std::int64_t w, double s, int tag = 0) {
+            if (!r.measured[k] || margin < r.margin[k]) { r.margin[k] = margin; r.worst_way[k] = w; r.worst_s[k] = s; r.worst_tag[k] = tag; }
             r.measured[k] = true;
         }
     };
@@ -1206,8 +1240,18 @@ struct LaneProfileSolver::Impl {
             for (auto& ss : cp.stretches)
                 if (ss.way_id == p.way_id)
                     for (double st = std::ceil(ss.s_lo); st <= ss.s_hi; st += 1.0)
-                        if (std::abs(p.offset_slope(st)) > 0.5) ss.over_half_m += 1.0;
-            wr.note(3, rules.max_shift_per_m - m4, p.way_id, m4s);
+                        if (std::abs(p.offset_slope(st)) > 0.5) { ss.over_half_m += 1.0; if (std::abs(p.offset_slope(st)) > 1.0) ss.over_one_m += 1.0; }
+            int tag4 = 2;
+            double big = -1;
+            for (const auto& part : p.offset) {
+                if (part.f.knots.empty()) continue;
+                const double v = std::abs(part.f.slope(m4s));
+                if (v <= big) continue;
+                big = v;
+                const auto& kn = part.f.knots;
+                tag4 = part.rule == ProfileRule::Secondary ? (kn.size() >= 2 && m4s >= std::min(kn[kn.size() - 2].s_m, kn.back().s_m) && m4s <= std::max(kn[kn.size() - 2].s_m, kn.back().s_m) ? 4 : 3) : 2;
+            }
+            wr.note(3, rules.max_shift_per_m - m4, p.way_id, m4s, tag4);
         }
         for (const auto& ss : cp.stretches) {
             const double m = rules.max_shared_shift_per_m - ss.max_shear;
@@ -1253,18 +1297,18 @@ struct LaneProfileSolver::Impl {
             for (const auto& [a, cc] : nl.cont) {
                 const Edges ea = edges_of(a, &pr), ec = edges_of(cc, &pr);
                 const double dv = std::max(std::abs(ea.left - ec.left), std::abs(ea.right - ec.right));
-                wr.note(1, ctol - dv, a.lane.way_id, station_of(a));
+                wr.note(1, ctol - dv, a.lane.way_id, station_of(a), 1);
             }
             // a Begin / End at a pass-through end is the same band of the same way on its other arm: continuous by construction
             for (const auto& la : nl.begin_end)
-                if (la.end.which >= 0) wr.note(1, ctol - std::abs(edges_of(la, &pr).width()), la.lane.way_id, station_of(la));
+                if (la.end.which >= 0) wr.note(1, ctol - std::abs(edges_of(la, &pr).width()), la.lane.way_id, station_of(la), 2);
             for (const auto& gr : nl.groups) {
                 const Edges es = edges_of(gr.single, &pr);
                 std::vector<Edges> pe;
                 std::int64_t sum = 0;
                 for (const auto& p : gr.pair) { pe.push_back(edges_of(p, &pr)); sum += std::llround(pe.back().width() * 1000.0); }
                 const Edges eo = outer(pe);
-                wr.note(1, ctol - std::max(std::abs(es.left - eo.left), std::abs(es.right - eo.right)), gr.single.lane.way_id, station_of(gr.single));
+                wr.note(1, ctol - std::max(std::abs(es.left - eo.left), std::abs(es.right - eo.right)), gr.single.lane.way_id, station_of(gr.single), 3);
                 if (sum != std::llround(es.width() * 1000.0)) r.split_sum_exact = false;
             }
         }
@@ -1322,7 +1366,7 @@ struct LaneProfileSolver::Impl {
                             if (have && std::abs(ga.a_sol - pa) >= 0.5) {
                                 const double rate = std::abs(ga.t_sol - pt) / std::abs(ga.a_sol - pa);
                                 if (rate > worst) worst = rate;
-                                wr.note(3, rules.max_shift_per_m - rate, e.way_id, dd);
+                                wr.note(3, rules.max_shift_per_m - rate, e.way_id, dd, 1);
                             }
                             if (!have || std::abs(ga.a_sol - pa) >= 0.5) { pt = ga.t_sol; pa = ga.a_sol; }
                             have = true;
@@ -1352,7 +1396,7 @@ struct LaneProfileSolver::Impl {
             }
         // rate: the worst I1 lies on an open side of a rate-clamped construction
         r.i1_rate = i1_rate_worst;
-        if (!r.split_sum_exact) { r.measured[1] = true; r.margin[1] = std::min(r.margin[1], -0.001); }
+        if (!r.split_sum_exact && (!r.measured[1] || r.margin[1] > -0.001)) { r.measured[1] = true; r.margin[1] = -0.001; r.worst_tag[1] = 4; }
         if (r.shear_measured && r.shear_margin < 0) { r.reason = ProfileFallback::Shear; return r; }
         for (int k = 0; k < 5; ++k) {
             if (!r.measured[k] || r.margin[k] >= 0) continue;
