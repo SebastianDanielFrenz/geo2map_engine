@@ -41,6 +41,8 @@
     "continuity_tol_mm": { "value": 10,    "source": "[assumed] ROADS R3 ruling Q5: I2 tolerance across a link, one centimetre" },
     "max_knots":         { "value": 128,   "source": "[assumed] ROADS R3 ruling Q4: a knot function with more knots takes the fallback (reason knots); 400 m at 5 m steps is 81" },
     "shared_min_cos":    { "value": 0.5,   "source": "[assumed] ROADS R3 ruling A, 2026-11-22: below cos(theta) 0.5 (60 deg) between the secondary and the primary at an overlapping sample the node has no shared surface (fallback reason angle); to be set from the census theta distribution" },
-    "max_shared_shift_per_m": { "value": 1.0, "source": "[assumed] ROADS R3 ruling A, 2026-11-22: the shear bound, |dc/ds| of the secondary's own sections inside a shared-overlap stretch (fallback reason shear)" }
+    "max_shared_shift_per_m": { "value": 1.0, "source": "[assumed] ROADS R3 ruling A, 2026-11-22: the shear bound, |dc/ds| of the secondary's own sections inside a shared-overlap stretch (fallback reason shear)" },
+    "shared_knot_min_step_m": { "value": 1.0, "source": "[assumed] ROADS R3 ruling Q-a, 2026-11-22: rule-3 targets are sampled at this step and a refined knot segment is never shorter" },
+    "shared_fit_tol_mm": { "value": 20, "source": "[assumed] ROADS R3 ruling Q-a, 2026-11-22: a rule-3 Hermite segment is split at its worst sample while it misses the target by more than this" }
   }
 }

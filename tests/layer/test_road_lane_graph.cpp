@@ -20,6 +20,8 @@
 //   S14 row_place: every block left-aligned (the rightmost arm's block not right-aligned)         -> L4, L11 fail
 // R3 (2026-11-22, ROADS ruling B):
 //   S15 no pass-through pre-match (Flow lanes keep pt = -1)                                      -> L12 fails (Continue + End as at the census node)
+// R3 (2026-11-22, ROADS ruling A1):
+//   S16 role rule 0 off (a pair arm that continues no lane may be primary)                            -> L13 fails in both sections
 // A flipped reference normal is not a sabotage the matcher can see: it mirrors every lane of every arm about the node (an
 // isometry), so no link cost changes.
 #include "road_fixture.h"
@@ -369,6 +371,31 @@ TEST_CASE("L10 lane graph roles (R1b): class, ref, direction beyond the margin, 
             CHECK(role(r, dy == -10 ? 10 : 12) == CarriagewayRole::Primary);
             CHECK(role(r, dy == -10 ? 12 : 10) == CarriagewayRole::Secondary);
         }
+    }
+}
+
+TEST_CASE("L13 lane graph roles (R3 rule 0): a pair arm no lane continues into cannot be primary", "[layer][lane_graph][roads]") {
+    // The incoming two lanes both continue into one out arm; the other out arm's only lane begins. Rule 0 of 2.2 makes the arm that
+    // continues the lanes primary, whatever ref or heading say.
+    SECTION("ref on the branch (the census fork.drop shape: the branch shares the incoming ref, the continuing way has none)") {
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {400, 0}}, {4, {400, -40}}},
+            {way(10, {1, 2}, with(oneway(2), {{"ref", "A 9"}})), way(11, {2, 3}, oneway(2)), way(12, {2, 4}, with(oneway(1), {{"ref", "A 9"}}))});
+        const auto r = match(g, 2);
+        CHECK(has(r, 10, 0, 11, 0, LaneLinkKind::Continue));
+        CHECK(has(r, 10, 1, 11, 1, LaneLinkKind::Continue));
+        CHECK(has(r, 0, 0, 12, 0, LaneLinkKind::Begin));
+        CHECK(role(r, 11) == CarriagewayRole::Primary);
+        CHECK(role(r, 12) == CarriagewayRole::Secondary);
+    }
+    SECTION("deflection beyond the margin (about 3.3 vs 8.6 deg: the straighter arm's lane begins)") {
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {400, 60}}, {4, {400, -23}}},
+            {way(10, {1, 2}, oneway(2)), way(11, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1))});
+        const auto r = match(g, 2);
+        CAPTURE(r.links.size());
+        CHECK(count(r, LaneLinkKind::Continue) == 2);
+        CHECK(has(r, 0, 0, 12, 0, LaneLinkKind::Begin));
+        CHECK(role(r, 11) == CarriagewayRole::Primary);
+        CHECK(role(r, 12) == CarriagewayRole::Secondary);
     }
 }
 

@@ -668,10 +668,13 @@ NodeLaneGraph match_node_lanes(const RoadReferenceBuilder& builder, std::int64_t
         const std::string_view hw = way_tag(*p.way, "highway");
         sc[static_cast<std::size_t>(k)].cls = (!hw.empty() && hw == single_hw) ? 2 : (single_link || !is_link(p)) ? 1 : 0;
     }
-    // Design 2.2 (R1b): class continuity, ref continuity, direction when the deflections differ by role_deflection_margin_deg, more
-    // linked lanes, smaller deflection, lower way id.
+    // Design 2.2: rule 0 (R3, ROADS ruling A1) - a pair arm that continues no lane (every link it has at the node is Begin / End)
+    // cannot be primary while the other pair arm continues at least one: the primary is the surface the single arm's lanes run on
+    // into. Then (R1b) class continuity, ref continuity, direction when the deflections differ by role_deflection_margin_deg, more
+    // linked lanes, smaller deflection, lower way id. The roles are read from the links only; the matcher never reads a role.
     const double margin = static_cast<double>(rules.role_deflection_margin_deg);
     const auto first_wins = [margin](const Score& a, const Score& b) {
+        if ((a.linked == 0) != (b.linked == 0)) return a.linked > 0;
         if (a.cls != b.cls) return a.cls > b.cls;
         if (a.ref != b.ref) return a.ref;
         if (std::abs(a.defl - b.defl) >= margin) return a.defl < b.defl;

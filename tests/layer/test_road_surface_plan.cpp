@@ -610,11 +610,15 @@ TEST_CASE("Q2 surface plan: a secondary whose partner is another end of its own 
     const SharedInterval* i = nullptr;
     for (const auto& x : p.intervals) if (x.node_id == 119) i = &x;
     REQUIRE(i);
-    CHECK(i->same_way);
-    CHECK(i->no_partner);
+    // R3 (ROADS rulings B and A1): the ring passes through the node and continues its own lane (pre-match), the one-way road's lane
+    // ends; rule 0 of 2.2 makes the arm that continues a lane primary, so the secondary is now the one-way road and the ring is its
+    // partner. Before, the ring's own arm was the secondary paired with the ring itself (same_way, no_partner).
+    CHECK(i->secondary.way_id == 31);
+    CHECK_FALSE(i->same_way);
+    CHECK_FALSE(i->no_partner);
     CHECK(i->primary.way_id == 30);
-    CHECK_FALSE(i->reached);
-    CHECK(p.fallback_nodes.empty());   // no interval, no claim, no fallback
+    CHECK(i->reached);
+    CHECK(p.fallback_nodes.empty());   // no fallback
     CHECK(p.cycles.empty());           // and no self-dependency
     CHECK(way_of(p, 30)->start.nose_m == 0);
     CHECK(way_of(p, 30)->end.nose_m == 0);

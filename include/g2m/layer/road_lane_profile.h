@@ -31,6 +31,8 @@ struct LaneProfileRules {
     std::int32_t max_knots = 0;          // a way's offset with more knots takes the fallback `knots` (ruling Q4)
     double shared_min_cos = 0;           // rule 3: cos(theta) below this at an overlapping sample = no shared surface (ruling A)
     double max_shared_shift_per_m = 0;   // I4 (ii): the shear bound inside a shared-overlap stretch (ruling A)
+    double shared_knot_min_step_m = 0;   // rule 3 knot refinement: the target sample step and the smallest knot spacing (ruling Q-a)
+    std::int32_t shared_fit_tol_mm = 0;  // rule 3 knot refinement: max |Hermite - target| a segment may keep (ruling Q-a)
     ContentHash content_sha256{};
     friend bool operator==(const LaneProfileRules&, const LaneProfileRules&) = default;
 };
