@@ -22,6 +22,8 @@
 // ROADS ruling P1, 2026-11-23 (a junction interval is no angle fallback):
 //   SA28 the angle flag kept on a junction interval (set before the junction return, OR-ed without a junction check)
 //        -> P1 fails (the 65 deg arm takes the angle fallback)
+// ROADS ruling P4a, 2026-11-23 (I2 joint bound max(ctol, free step)):
+//   SA29 the bound back to ctol only   -> P4a fails (a free 0.5 m step with a neutral solve falls back)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -851,4 +853,14 @@ TEST_CASE("P1 lane profile: a junction interval with a steep overlapping sample 
     CHECK_FALSE(n->angle);
     CHECK(s->cp.fallback != ProfileFallback::Angle);
     CHECK(s->cp.intervals == 0);
+}
+
+TEST_CASE("P4a lane profile: an I2 joint is bounded by max(ctol, its free step) (ROADS ruling P4a)", "[layer][lane_profile][roads]") {
+    const double ctol = 0.01;
+    CHECK(i2_joint_margin(ctol, 0.0, 0.0) == ctol);                          // no step anywhere
+    CHECK(i2_joint_margin(ctol, 0.0, 0.02) < 0.0);                           // the solve makes a step where free has none
+    CHECK(std::abs(i2_joint_margin(ctol, 0.5, 0.5)) < 1e-12);                // a free 0.5 m step, neutral solve: passes
+    CHECK(i2_joint_margin(ctol, 0.5, 0.5) >= 0.0);
+    CHECK(i2_joint_margin(ctol, 0.5, 0.3) > 0.0);                            // the solve reduces the free step
+    CHECK(std::abs(i2_joint_margin(ctol, 0.5, 0.8) - (-0.3)) < 1e-12);       // the solve adds 0.3 m: fails
 }

@@ -308,6 +308,9 @@ private:
 // I4 (ii) for one sample pair (ROADS ruling L2, 2026-11-23): the margin of the solved gap's rate |dg_solved| / da against
 // max(max_shift_per_m, the free gap's own rate |dg_free| / da over the same pair). da = |a_sol1 - a_sol0| > 0.
 double i4_pair_margin(double max_shift_per_m, double g_free0, double g_solved0, double g_free1, double g_solved1, double da) noexcept;
+// I2 at one continuation joint (ROADS ruling P4a, 2026-11-23, the L2 principle): the margin of the solved cross-section step against
+// max(ctol, the free step at the same joint) - the fallback serves the free step, the solve may not add to it.
+double i2_joint_margin(double ctol, double free_step, double solved_step) noexcept;
 // I5 at one station dd of a live landing (ROADS ruling M2, 2026-11-23): the margin of the solved facing gap g against
 // [-tol, upper]. upper = nose_gap_m + nose_gap_excess_max_m at a reached nose's located station `open` and at the stations within one
 // nose_step_m before it (open - nose_step_m <= dd <= open); further back, or with no reached nose, upper = nose_gap_m + tol.

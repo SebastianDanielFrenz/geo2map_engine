@@ -243,6 +243,7 @@ double i4_pair_margin(double max_shift_per_m, double g_free0, double g_solved0, 
     const double free_rate = std::abs(g_free1 - g_free0) / da;
     return std::max(max_shift_per_m, free_rate) - rate;
 }
+double i2_joint_margin(double ctol, double free_step, double solved_step) noexcept { return std::max(ctol, free_step) - solved_step; }
 double i5_station_margin(const SurfacePlanRules& rules, double tol, double g, double dd, double open, bool reached) noexcept {
     const bool near_nose = reached && dd >= open - static_cast<double>(rules.nose_step_m) - 1e-9;
     const double upper = rules.nose_gap_m + (near_nose ? rules.nose_gap_excess_max_m : tol);
@@ -1931,8 +1932,8 @@ struct LaneProfileSolver::Impl {
         }
         // I2 at the component nodes. ROADS ruling Q-b: a lane of a secondary end with a shared interval (not a junction) carries its
         // node target in the primary frame, so its edges are projected by cos(theta(0)) before the comparison.
-        const auto i2_edges = [&](std::int64_t n, const LaneAt& la) {
-            Edges e = edges_of(la, &pr);
+        const auto i2_edges = [&](std::int64_t n, const LaneAt& la, const Profiles* prof) {
+            Edges e = edges_of(la, prof);
             if (!la.end.end || la.end.end->role != CarriagewayRole::Secondary) return e;
             for (const auto& nt : cp.notes)
                 if (nt.node_id == n && nt.secondary_way == la.lane.way_id && !nt.junction && nt.cos_node_valid) {
@@ -1946,9 +1947,13 @@ struct LaneProfileSolver::Impl {
             const NodeLaneGraph& g = graph(n);
             const NodeLinks nl = node_links(g);
             for (const auto& [a, cc] : nl.cont) {
-                const Edges ea = i2_edges(n, a), ec = i2_edges(n, cc);
+                const Edges ea = i2_edges(n, a, &pr), ec = i2_edges(n, cc, &pr);
                 const double dv = std::max(std::abs(ea.left - ec.left), std::abs(ea.right - ec.right));
-                wr.note(1, ctol - dv, a.lane.way_id, station_of(a), 1);
+                // ROADS ruling P4a (2026-11-23, the L2 principle): the fallback serves the free cross sections, so a joint is bounded by
+                // max(ctol, its free step); the solve may not add to a free step
+                const Edges fa = i2_edges(n, a, nullptr), fc = i2_edges(n, cc, nullptr);
+                const double dv_free = std::max(std::abs(fa.left - fc.left), std::abs(fa.right - fc.right));
+                wr.note(1, i2_joint_margin(ctol, dv_free, dv), a.lane.way_id, station_of(a), 1);
             }
             // a Begin / End at a pass-through end is the same band of the same way on its other arm: continuous by construction.
             // Width 0 at the node only where the taper exists (ROADS ruling Q1, begin_end_tapers; shared: a placed interval)
@@ -1959,10 +1964,10 @@ struct LaneProfileSolver::Impl {
                 if (begin_end_tapers(nl, la, shared)) wr.note(1, ctol - std::abs(edges_of(la, &pr).width()), la.lane.way_id, station_of(la), 2);
             }
             for (const auto& gr : nl.groups) {
-                const Edges es = i2_edges(n, gr.single);
+                const Edges es = i2_edges(n, gr.single, &pr);
                 std::vector<Edges> pe;
                 std::int64_t sum = 0;
-                for (const auto& p : gr.pair) { pe.push_back(i2_edges(n, p)); sum += std::llround(edges_of(p, &pr).width() * 1000.0); }
+                for (const auto& p : gr.pair) { pe.push_back(i2_edges(n, p, &pr)); sum += std::llround(edges_of(p, &pr).width() * 1000.0); }
                 const Edges eo = outer(pe);
                 wr.note(1, ctol - std::max(std::abs(es.left - eo.left), std::abs(es.right - eo.right)), gr.single.lane.way_id, station_of(gr.single), 3);
                 if (sum != std::llround(edges_of(gr.single, &pr).width() * 1000.0)) r.split_sum_exact = false;
