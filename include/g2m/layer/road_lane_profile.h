@@ -25,7 +25,22 @@
 namespace g2m {
 
 struct LaneProfileRules {
-    double max_shift_per_m = 0;          // I4 bound on |dc/ds| (ruling Q2)
+    double max_shift_per_m = 0;          // I4 (ii) bound on |dc/ds| (ruling Q2); the design rate the parts are built at
+    // ROADS ruling K1 (2026-11-23): the hard limit of I4 (i) (offset-part slope outside shared-overlap stretches), separate from the
+    // design rate: rule 4 may compress a ramp past the rate it is built at; I4 (i) fails only above this. Per class group: the first
+    // group listing the way's highway value, else the default.
+    struct ShiftLimitGroup {
+        std::vector<std::string> highways;   // exact highway values, ascending
+        double value = 0;
+        friend bool operator==(const ShiftLimitGroup&, const ShiftLimitGroup&) = default;
+    };
+    std::vector<ShiftLimitGroup> shift_max_groups;
+    double shift_max_default_m_per_m = 0;
+    double shift_max_m_per_m(const std::string& highway) const noexcept {
+        for (const auto& g : shift_max_groups)
+            for (const auto& x : g.highways) if (x == highway) return g.value;
+        return shift_max_default_m_per_m;
+    }
     std::int32_t min_lane_mm = 0, max_lane_mm = 0;   // I3 band (ruling Q3)
     std::int32_t overlap_tol_mm = 0;     // I1 / I5 (ruling Q5)
     std::int32_t continuity_tol_mm = 0;  // I2 (ruling Q5)

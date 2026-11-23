@@ -34,7 +34,7 @@
     "component_max_extent_m": { "value": 1500, "source": "[assumed] go criterion: a component's claimed geometry fits a 1500 m bbox diagonal, about one L2 tile (1024 m) plus half a tile of context" }
   },
   "profile": {
-    "max_shift_per_m":   { "value": 0.167, "source": "[assumed] ROADS R3 ruling Q2, 2026-11-22: the I4 bound on |dc/ds|, 2 / relax_m_per_m (the peak slope of the relax smooth step); outside shared-overlap stretches; inside them it bounds the facing edge's lateral rate in the primary's frame (ruling A, 2026-11-22)" },
+    "max_shift_per_m":   { "value": 0.167, "source": "[assumed] ROADS R3 ruling Q2, 2026-11-22: the I4 (ii) bound on |dc/ds| (I4 (i) uses shift_max_m_per_m, ruling K1), 2 / relax_m_per_m (the peak slope of the relax smooth step); outside shared-overlap stretches; inside them it bounds the facing edge's lateral rate in the primary's frame (ruling A, 2026-11-22)" },
     "min_lane_mm":       { "value": 2500,  "source": "[assumed] ROADS R3 ruling Q3: the narrowest lane the construction may give (de.json's min_lane_mm); widened to the lane's own tagged width" },
     "max_lane_mm":       { "value": 6000,  "source": "[assumed] ROADS R3 ruling Q3: the widest lane the construction may give outside a taper; widened to the lane's own tagged width" },
     "overlap_tol_mm":    { "value": 250,   "source": "[assumed] ROADS R3 ruling Q5: I1/I5 tolerance, half a lane-marking width plus fit noise" },
@@ -45,6 +45,7 @@
     "shared_knot_min_step_m": { "value": 1.0, "source": "[assumed] ROADS R3 ruling Q-a, 2026-11-22: rule-3 targets are sampled at this step and a refined knot segment is never shorter" },
     "shared_fit_tol_mm": { "value": 20, "source": "[assumed] ROADS R3 ruling Q-a, 2026-11-22: a rule-3 Hermite segment is split at its worst sample while it misses the target by more than this" },
     "junction_open_rate": { "value": 0.5, "source": "[assumed] ROADS R3 ruling (c), 2026-11-23: an end is a junction when its free facing overlap at the node closes faster than this, |g_free(0)| / L_ov (about 30 deg between the ways); slower ends are shared intervals" },
-    "max_merge_rounds": { "value": 4, "source": "[assumed] ROADS ruling J2b, 2026-11-23: rounds of merging components whose live parts share stations of one way and re-solving them; still conflicting after this many rounds -> fallback plan" }
+    "max_merge_rounds": { "value": 4, "source": "[assumed] ROADS ruling J2b, 2026-11-23: rounds of merging components whose live parts share stations of one way and re-solving them; still conflicting after this many rounds -> fallback plan" },
+    "shift_max_m_per_m": { "groups": [ { "highway": ["motorway", "trunk"], "value": 0.25 } ], "default": 0.333, "source": "[assumed] ROADS ruling K1, 2026-11-23: the I4 (i) hard limit on the offset-part slope outside shared-overlap stretches, 1:4 (motorway, trunk) / 1:3 (every other class incl. all *_link), a compressed-ramp tolerance pending a cited value; parts are still built at the class shift_m_per_m and rule 4 still compresses them" }
   }
 }

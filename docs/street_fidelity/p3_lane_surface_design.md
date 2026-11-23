@@ -351,7 +351,17 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   the lane's own free (tagged) width, except inside a taper. Lanes outside the band by their own tags are counted
   separately by the census, never as violations.
 - I4 shift rate (Q2, split by ruling A): (i) outside shared-overlap stretches |dc/ds| <= `profile.max_shift_per_m`
-  (one value, 2 / `relax_m_per_m`, the peak slope of the relax smooth step). (ii) Inside them (ROADS, binding, R3): the
+  (one value, 2 / `relax_m_per_m`, the peak slope of the relax smooth step); since ROADS ruling K1 (2026-11-23) the
+  bound of (i) is the hard limit `profile.shift_max_m_per_m` of the way's class group (motorway, trunk 0.25; every
+  other class 0.333, [assumed]), separate from the design rate the parts are built at (`shift_m_per_m`, unchanged):
+  rule 4 may compress a ramp up to that limit (a design-rate ramp passes down to f = 0.5 on the 0.333 group). The
+  loader rejects a value below `max_shift_per_m` and a class in two groups; (ii) and every other check keep
+  `max_shift_per_m`. Region (home-2026-09r1) against J2b: I4 109 -> 39, I5 17 -> 23, I2 70 -> 73; fm fallback
+  19.02 % -> 16.57 %, all 1.90 % -> 1.47 %; of the 52 fm I4, 22 pass (one through a merge), 24 stay I4, 6 now
+  fail I5 (hidden behind I4 before). Side effect through J2b: cured components serve their parts, so 32 components
+  merge into 16 (was 16 into 8); one passing fm component merges into an I4 component, three I4 into I2. The fm I4
+  left: 14 design-rate ramps compressed below f 0.5 (too short), 10 with steep uncompressed data (Fp tail), 4 I4 (ii).
+  (ii) Inside them (ROADS, binding, R3): the
   rate along the primary's station of (secondary facing edge - primary outer driving-lane edge), i.e. of the solved
   gap, evaluated only between samples whose free gap g < 0 at both, is within `profile.max_shift_per_m` (0 by
   construction up to interpolation error; once g >= 0 the facing edge leaves at the link's divergence angle, which is

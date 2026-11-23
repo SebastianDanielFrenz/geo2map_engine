@@ -751,3 +751,38 @@ TEST_CASE("K3 lane profile: the merge step merges components whose live part int
         CHECK(resolves == 0);
     }
 }
+
+// ROADS ruling K1 (2026-11-23): I4 (i) reads a hard limit per class group, separate from the design rate the parts are built at. A
+// single Relax ramp (trunk 3 -> 2 lanes, then 2 lanes on) on an L m way: rule 4 scales it into the way (f = L / 30, slope / f). Rules
+// built in code (the shipped ones cannot separate the two cases here: this half-lane ramp is built at 0.058 m/m): design rate 0.06,
+// trunk hard limit 0.09. Sabotage (I4 (i) against max_shift_per_m, the design rate): the f 0.8 case falls back I4.
+TEST_CASE("K1 lane profile: a compressed ramp fails I4 only above the class group's hard limit (ROADS ruling K1)", "[layer][lane_profile][roads]") {
+    auto lr = builtin_lane_profile_rules_de();
+    lr.max_shift_per_m = 0.06;
+    lr.shift_max_groups = {{{"motorway", "trunk"}, 0.09}};
+    lr.shift_max_default_m_per_m = 0.5;
+    CHECK(lr.shift_max_m_per_m("trunk") == 0.09);
+    CHECK(lr.shift_max_m_per_m("trunk_link") == 0.5);
+    struct Case { int L; double f; bool pass; };
+    for (const Case c : {Case{24, 0.8, true}, Case{12, 0.4, false}}) {
+        DYNAMIC_SECTION("f " << c.f) {
+            const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {5, {c.L, 0}}, {3, {c.L + 400, 0}}},
+                {way(11, {1, 2}, oneway(3)), way(10, {2, 5}, oneway(2)), way(15, {5, 3}, oneway(2))});
+            const auto b = RoadReferenceBuilder::make(g);
+            REQUIRE(b);
+            const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+            const LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), lr, plan);
+            REQUIRE(plan.components.size() == 1);
+            const auto cp = solver.solve(0);
+            const WayProfile* w = nullptr;
+            for (const auto& x : cp.ways) if (x.way_id == 10) w = &x;
+            REQUIRE(w);
+            const double slope = 0.09 - cp.report.margin[3];
+            INFO("fallback " << profile_fallback_name(cp.fallback) << " scale " << w->scale_start << " slope " << slope);
+            CHECK(std::abs(w->scale_start - c.f) < 1e-9);
+            CHECK(cp.report.worst_way[3] == 10);
+            CHECK(slope > lr.max_shift_per_m);   // compressed past the design rate in both cases
+            CHECK(cp.fallback == (c.pass ? ProfileFallback::None : ProfileFallback::I4));
+        }
+    }
+}

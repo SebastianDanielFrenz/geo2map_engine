@@ -41,6 +41,44 @@ bool real_entry(Reader& rd, const json& block, const char* key, double lo, doubl
     if (!(out >= lo && out <= hi)) return rd.fail(path + ".value out of range");
     return source_ok(rd, *e, path);
 }
+// ROADS ruling K1: "shift_max_m_per_m": {"groups": [{"highway": [...], "value": x}, ...], "default": y, "source": ...}; every value
+// at least max_shift_per_m (a hard limit below the design rate would fail every ramp as built), a highway in at most one group.
+bool shift_max_entry(Reader& rd, const json& block, LaneProfileRules& r) {
+    const std::string path = "profile.shift_max_m_per_m";
+    const auto* e = rd.field(block, "profile", "shift_max_m_per_m"); if (!e) return false;
+    if (!rd.keys(*e, path, {"groups", "default", "source"}) || !source_ok(rd, *e, path)) return false;
+    const auto number = [&](const json& o, const std::string& at, const char* k, double& out) {
+        const auto* v = rd.field(o, at, k); if (!v) return false;
+        if (!v->is_number()) return rd.fail(at + "." + k + " must be a number");
+        out = v->get<double>();
+        if (!(out >= r.max_shift_per_m && out <= 10.0)) return rd.fail(at + "." + k + " must lie in [max_shift_per_m, 10]");
+        return true;
+    };
+    if (!number(*e, path, "default", r.shift_max_default_m_per_m)) return false;
+    const auto* gs = rd.field(*e, path, "groups"); if (!gs) return false;
+    if (!gs->is_array()) return rd.fail(path + ".groups must be an array");
+    std::vector<std::string> seen;
+    for (std::size_t i = 0; i < gs->size(); ++i) {
+        const std::string at = path + ".groups[" + std::to_string(i) + "]";
+        const json& g = (*gs)[i];
+        if (!g.is_object() || !rd.keys(g, at, {"highway", "value"})) return g.is_object() ? false : rd.fail(at + " must be an object");
+        LaneProfileRules::ShiftLimitGroup out;
+        if (!number(g, at, "value", out.value)) return false;
+        const auto* hw = rd.field(g, at, "highway"); if (!hw) return false;
+        if (!hw->is_array() || hw->empty()) return rd.fail(at + ".highway must be a non-empty array");
+        for (const auto& x : *hw) {
+            if (!x.is_string() || x.get<std::string>().empty()) return rd.fail(at + ".highway entries must be non-empty strings");
+            out.highways.push_back(x.get<std::string>());
+        }
+        std::sort(out.highways.begin(), out.highways.end());
+        for (const auto& x : out.highways) {
+            if (std::find(seen.begin(), seen.end(), x) != seen.end()) return rd.fail(path + ": highway '" + x + "' in two groups");
+            seen.push_back(x);
+        }
+        r.shift_max_groups.push_back(std::move(out));
+    }
+    return true;
+}
 } // namespace
 
 Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> bytes) {
@@ -56,7 +94,7 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
     const auto* p = rd.field(j, "root", "profile"); if (!p) return fail();
     if (!rd.keys(*p, "profile", {"max_shift_per_m", "min_lane_mm", "max_lane_mm", "overlap_tol_mm", "continuity_tol_mm", "max_knots",
                                     "shared_min_cos", "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm",
-                                    "junction_open_rate", "max_merge_rounds"})) return fail();
+                                    "junction_open_rate", "max_merge_rounds", "shift_max_m_per_m"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
@@ -70,6 +108,7 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
         !int_entry(rd, *p, "max_merge_rounds", 0, 100, r.max_merge_rounds))
         return fail();
     if (r.min_lane_mm > r.max_lane_mm) { rd.fail("profile: min_lane_mm <= max_lane_mm required"); return fail(); }
+    if (!shift_max_entry(rd, *p, r)) return fail();
     r.content_sha256 = Sha256::of(bytes);
     return r;
 }
@@ -1694,7 +1733,8 @@ struct LaneProfileSolver::Impl {
                 const auto& kn = part.f.knots;
                 tag4 = part.rule == ProfileRule::Secondary ? (kn.size() >= 2 && m4s >= std::min(kn[kn.size() - 2].s_m, kn.back().s_m) && m4s <= std::max(kn[kn.size() - 2].s_m, kn.back().s_m) ? 4 : 3) : 2;
             }
-            wr.note(3, rules.max_shift_per_m - m4, p.way_id, m4s, tag4);
+            // ROADS ruling K1: I4 (i) against the hard limit of the way's class group, not the design rate
+            wr.note(3, rules.shift_max_m_per_m(d.cls ? d.cls->highway : std::string()) - m4, p.way_id, m4s, tag4);
         }
         for (const auto& ss : cp.stretches) {
             const double m = rules.max_shared_shift_per_m - ss.max_shear;
