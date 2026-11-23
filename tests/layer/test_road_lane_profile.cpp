@@ -19,6 +19,9 @@
 // ROADS ruling M2, 2026-11-23 (I5's upper bound at the nose: nose_gap_m + nose_gap_excess_max_m, one nose_step_m before it too):
 //   SA27 nose_gap_excess_max_m taken as a symmetric tolerance on every station (both sides)   -> M2 fails (overlap -0.3 m at the nose
 //        and +1.0 m 10 m before it pass)
+// ROADS ruling P1, 2026-11-23 (a junction interval is no angle fallback):
+//   SA28 the angle flag kept on a junction interval (set before the junction return, OR-ed without a junction check)
+//        -> P1 fails (the 65 deg arm takes the angle fallback)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -831,4 +834,21 @@ TEST_CASE("M2 lane profile: I5's upper bound widens by nose_gap_excess_max_m at 
     CHECK(margin(sr.nose_gap_m + 1.0, open, false) < 0.0);
     // an ordinary station: the lower side is the overlap tolerance
     CHECK(std::abs(margin(0.0, 10.0) - tol) < 1e-12);
+}
+
+TEST_CASE("P1 lane profile: a junction interval with a steep overlapping sample after the node takes no angle fallback (ROADS ruling P1)", "[layer][lane_profile][roads]") {
+    // A 65 deg arm: its free overlap opens fast (a junction), and a sample after the node still overlaps the trunk at
+    // cos < shared_min_cos
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {169, -362}}},
+        {way(11, {1, 2}, oneway(4)), way(10, {2, 3}, oneway(3)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+    const auto s = solve_with(g, 12);
+    REQUIRE(s);
+    const auto* n = note_of(s->cp, 2, 12);
+    REQUIRE(n);
+    INFO("open_m " << n->open_m << " min_cos " << n->min_cos << " g_free0 " << n->g_free0);
+    CHECK(n->junction);
+    CHECK(n->min_cos < builtin_lane_profile_rules_de().shared_min_cos);   // the steep overlapping sample exists
+    CHECK_FALSE(n->angle);
+    CHECK(s->cp.fallback != ProfileFallback::Angle);
+    CHECK(s->cp.intervals == 0);
 }

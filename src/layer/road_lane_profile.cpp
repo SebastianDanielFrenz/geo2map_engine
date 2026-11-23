@@ -1225,7 +1225,9 @@ struct LaneProfileSolver::Impl {
         }
         const bool open_fast = ga0.valid && ga0.g_free < 0 ? (out.open_m == 0.0 || out.open_rate > rules.junction_open_rate)
                                                            : d_last <= 0.0;
-        if (open_fast) { out.junction = true; unscale(); return out; }
+        // ROADS ruling P1 (2026-11-23, design (b): a junction is no fallback): a junction interval carries no angle flag, not even
+        // one a steep sample after the node set above
+        if (open_fast) { out.junction = true; out.angle = false; unscale(); return out; }
         if (node_angle) out.angle = true;
         // ROADS ruling 3: monotone cubic Hermite (Fritsch-Carlson) through the samples. Node slope: the overlap part 0, the d_p part the
         // primary facing edge's own profile slope (so the total follows the linked lane; 0 when free). The last sample and the ramp-out
@@ -1573,7 +1575,7 @@ struct LaneProfileSolver::Impl {
             nt.g_free0 = o.g_free0; nt.open_m = o.open_m; nt.open_rate = o.open_rate; nt.g_free_mean = o.g_free_mean;
             nt.d_last_coarse = o.d_last_coarse; nt.d_last_loc = o.d_last_loc; nt.push_coarse = o.push_coarse; nt.push_loc = o.push_loc;
             nt.g_max = o.g_max; nt.fo_end = o.fo_end; nt.fp_end = o.fp_end; nt.fp_v = o.fp_v;
-            if (o.angle) angle = true;
+            if (o.angle && !o.junction) angle = true;   // ROADS ruling P1: never for a junction interval
             cp.notes.push_back(nt);
             for (auto& x : o.stretches) cp.stretches.push_back(x);
         }
