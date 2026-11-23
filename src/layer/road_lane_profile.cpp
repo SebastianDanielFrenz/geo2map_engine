@@ -54,7 +54,8 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
     if (format != "g2m.lane_graph_rules/1") return make_error(ErrorCode::Unsupported, "lane profile rules: format '" + format + "'");
     const auto* p = rd.field(j, "root", "profile"); if (!p) return fail();
     if (!rd.keys(*p, "profile", {"max_shift_per_m", "min_lane_mm", "max_lane_mm", "overlap_tol_mm", "continuity_tol_mm", "max_knots",
-                                    "shared_min_cos", "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm"})) return fail();
+                                    "shared_min_cos", "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm",
+                                    "junction_open_rate"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
@@ -63,7 +64,8 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
         !real_entry(rd, *p, "shared_min_cos", 0.0, 1.0, r.shared_min_cos) ||
         !real_entry(rd, *p, "max_shared_shift_per_m", 0.001, 100.0, r.max_shared_shift_per_m) ||
         !real_entry(rd, *p, "shared_knot_min_step_m", 0.05, 100.0, r.shared_knot_min_step_m) ||
-        !int_entry(rd, *p, "shared_fit_tol_mm", 1, 5000, r.shared_fit_tol_mm))
+        !int_entry(rd, *p, "shared_fit_tol_mm", 1, 5000, r.shared_fit_tol_mm) ||
+        !real_entry(rd, *p, "junction_open_rate", 0.001, 100.0, r.junction_open_rate))
         return fail();
     if (r.min_lane_mm > r.max_lane_mm) { rd.fail("profile: min_lane_mm <= max_lane_mm required"); return fail(); }
     r.content_sha256 = Sha256::of(bytes);
@@ -95,6 +97,7 @@ const char* profile_fallback_name(ProfileFallback f) {
     case ProfileFallback::Knots: return "knots";
     case ProfileFallback::Angle: return "angle";
     case ProfileFallback::Shear: return "shear";
+    case ProfileFallback::Length: return "length";
     }
     return "?";
 }
@@ -710,33 +713,59 @@ struct LaneProfileSolver::Impl {
         }
     }
 
-    // Rule 4 (R3, ROADS ruling Q3): when the end-anchored parts of a way's two ends need more length than the way has, every one of
-    // them - widths and offsets, tapers included - is scaled toward its own end by one factor f = length / (span0 + span1), so each
-    // is finished at the other end's node; the node values (the targets) stay exact. Before rule 3 over the rule-2 parts; after rule 3
-    // (all_rules) once more over every end-anchored part, rule-3 legs included. Inner-station parts (end < 0) are never scaled.
-    static void rule4(WayProfile& p, bool all_rules) {
-        const auto takes = [&](const ProfilePart& q) { return (all_rules || q.rule == ProfileRule::Relax) && q.end >= 0 && !q.f.knots.empty(); };
-        double span[2] = {0, 0};
+    // Rule 4 (R3, ROADS rulings Q3 and Q3b): a way's length budget. The rule-3 data stretches (the knots that follow -g / cos + d_p)
+    // are geometry: placed first at their true stations, never scaled, never moved. The authored ramps - rule-2 width / offset parts,
+    // relax parts, the rule-3 ramp-out after the last data knot and the rule-3 width tapers - share what is left, one factor f per
+    // way: a knot at distance x from its end beyond that end's data stretch D moves to D + (x - D) f. Node values stay exact. Returns
+    // false (fallback `length`) when the two ends' data stretches overlap, or nothing is left for a ramp with a nonzero amount.
+    // Called once after rule 2 (no data stretch yet) and once after rule 3. Inner-station parts (end < 0) are never scaled.
+    static bool rule4(WayProfile& p) {
+        const double L = p.length_m;
+        if (!(L > 0.0)) return true;
+        const auto anchored = [](const ProfilePart& q) { return q.end >= 0 && !q.f.knots.empty(); };
+        const auto dist = [&](const ProfilePart& q, double s) { return q.end == 0 ? s : L - s; };
+        double data[2] = {0, 0}, need[2] = {0, 0};
         const auto scan = [&](const ProfilePart& q) {
-            if (!takes(q)) return;
-            if (q.end == 0) span[0] = std::max(span[0], q.f.knots.back().s_m);
-            else span[1] = std::max(span[1], p.length_m - q.f.knots.front().s_m);
+            if (!anchored(q)) return;
+            if (q.data_m >= 0) data[q.end] = std::max(data[q.end], dist(q, q.data_m));
         };
         for (const auto& q : p.offset) scan(q);
         for (const auto& w : p.width) for (const auto& q : w) scan(q);
-        const double tot = span[0] + span[1];
-        if (!(tot > p.length_m) || !(tot > 0.0)) return;
-        const double f = p.length_m / tot;
+        bool ramp_amount = false;
+        const auto scan_ramp = [&](const ProfilePart& q) {
+            if (!anchored(q)) return;
+            const double far = q.end == 0 ? q.f.knots.back().s_m : L - q.f.knots.front().s_m;
+            if (far <= data[q.end] + 1e-9) return;
+            double lo = q.f.knots.front().v_m, hi = lo;
+            for (const auto& k : q.f.knots) { lo = std::min(lo, k.v_m); hi = std::max(hi, k.v_m); }
+            if (hi - lo <= 1e-9) return;   // takes nothing out
+            need[q.end] = std::max(need[q.end], far);
+            ramp_amount = true;
+        };
+        for (const auto& q : p.offset) scan_ramp(q);
+        for (const auto& w : p.width) for (const auto& q : w) scan_ramp(q);
+        const double avail = L - data[0] - data[1];
+        if (avail < -1e-9) return false;
+        const double r0 = std::max(0.0, need[0] - data[0]), r1 = std::max(0.0, need[1] - data[1]);
+        if (r0 + r1 <= avail) return true;
+        if (!ramp_amount) return true;
+        if (!(avail > 1e-9)) return false;
+        const double f = avail / (r0 + r1);
         const auto scale = [&](ProfilePart& q) {
-            if (!takes(q)) return;
+            if (!anchored(q)) return;
+            const double D = data[q.end];
             for (auto& k : q.f.knots) {
-                k.s_m = q.end == 0 ? k.s_m * f : p.length_m - (p.length_m - k.s_m) * f;
+                const double x = dist(q, k.s_m);
+                if (x <= D + 1e-12) continue;
+                const double xn = D + (x - D) * f;
+                k.s_m = q.end == 0 ? xn : L - xn;
                 k.d_m /= f;   // the same shape over the shorter span (a Hermite knot keeps its curve)
             }
         };
         for (auto& q : p.offset) scale(q);
         for (auto& w : p.width) for (auto& q : w) scale(q);
         p.scale_start *= f; p.scale_end *= f;
+        return true;
     }
 
     // ---- rule 3 ----
@@ -896,6 +925,7 @@ struct LaneProfileSolver::Impl {
         double cos_node = 1, cos_last = 1, min_cos = 1;
         bool angle = false;
         bool junction = false;             // ROADS ruling 4b: nothing was placed
+        double g_free0 = 0, open_m = -1, open_rate = 0;   // ROADS ruling (c), see IntervalNote
         std::vector<ComponentProfile::SharedStretch> stretches;
     };
     // Rule 3 for one live interval (design 2.4, ruling A). At every sample d (nose_step_m apart, node to open end) with the free facing
@@ -972,8 +1002,19 @@ struct LaneProfileSolver::Impl {
         std::vector<double> ds, vo, vp;   // station, overlap part, d_p part
         double last_o = 0, last_p = 0, d_first = -1, d_last = -1, p_slope0 = 0;
         bool node_angle = false;   // the node sample (dd = 0) with a free c(0), g < 0 and theta(0) below shared_min_cos
+        // ROADS ruling (c): the free opening. The first g_free >= 0 crossing after an overlapping node sample, linear between the valid
+        // samples around it; free geometry only (no part of any rule), so the classification does not depend on placement
+        out.g_free0 = ga0.valid ? ga0.g_free : 0.0;
+        bool crossed = !(ga0.valid && ga0.g_free < 0);
+        double prev_d = 0, prev_g = out.g_free0;
         for (double dd = 0.0; dd <= si.secondary_open_m + 1e-9; dd += step) {
             const GapAt ga = gap_at(si, pc, dd, pr);
+            if (!crossed && ga.valid && dd > 0.0) {
+                if (ga.g_free >= 0) {
+                    crossed = true;
+                    out.open_m = prev_d + (dd - prev_d) * (-prev_g) / (ga.g_free - prev_g);
+                } else { prev_d = dd; prev_g = ga.g_free; }
+            }
             double o = 0, p = last_p;
             if (ga.valid) {
                 p = ga.d_shift / std::max(ga.cos_theta, min_cos);   // the primary-frame shift carried in the secondary frame (as -g / cos)
@@ -981,14 +1022,14 @@ struct LaneProfileSolver::Impl {
                 // ROADS ruling 4a: with c(0) from linked lanes the node sample is out of -g / cos; ruling Q-b: not out of the angle test
                 if (dd == 0.0 && out.node_target) {
                     node_angle = ga.cos_theta < min_cos;
-                } else if (ga.g_cur < 0) {
+                } else if (ga.g_free < 0) {   // classification: the free geometry only (design 2.4, "classify, then place")
                     if (dd == 0.0) node_angle = ga.cos_theta < min_cos;
                     if (d_first < 0) d_first = dd;
                     d_last = dd;
                     out.cos_last = ga.cos_theta;
                     out.cos_last_valid = true;
                     out.min_cos = std::min(out.min_cos, ga.cos_theta);
-                    if (ga.cos_theta >= min_cos) o = -ga.g_cur / ga.cos_theta;
+                    if (ga.cos_theta >= min_cos) o = ga.g_cur < 0 ? -ga.g_cur / ga.cos_theta : 0.0;   // placement: the gap with every part so far
                     else if (dd > 0.0) out.angle = true;
                 }
             } else o = last_o;
@@ -1001,7 +1042,17 @@ struct LaneProfileSolver::Impl {
         // ROADS ruling Q1 (replaces 4b): no overlap beyond the node sample (g >= 0 at every sample after d = 0) - a junction whatever
         // theta(0) and whatever the source of c(0); nothing placed, the plain end keeps its lane-linked c(0) (rule3_decay). 4c: overlap
         // beyond the node with the node sample failing shared_min_cos - the angle fallback
-        if (d_last <= 0.0) { out.junction = true; unscale(); return out; }
+        // ROADS ruling (c) replaces the Q1 sample criterion "no g < 0 sample after the node" (two straight ways leaving a node always
+        // overlap for d < (hw_p + hw_s) / sin(theta); the 5 m sampling hid it): an end whose free overlap at the node closes faster than
+        // junction_open_rate (|g_free(0)| / L_ov) is a junction - nothing placed, the plain end keeps its lane-linked c(0). An end with
+        // g_free(0) >= 0 and no overlap after the node stays a junction (L_ov = 0), as under Q1
+        if (ga0.valid && ga0.g_free < 0) {
+            if (out.open_m > 0.0) out.open_rate = -ga0.g_free / out.open_m;
+            else if (out.open_m < 0.0) out.open_rate = -1.0;
+        }
+        const bool open_fast = ga0.valid && ga0.g_free < 0 ? (out.open_m == 0.0 || out.open_rate > rules.junction_open_rate)
+                                                           : d_last <= 0.0;
+        if (open_fast) { out.junction = true; unscale(); return out; }
         if (node_angle) out.angle = true;
         // ROADS ruling 3: monotone cubic Hermite (Fritsch-Carlson) through the samples. Node slope: the overlap part 0, the d_p part the
         // primary facing edge's own profile slope (so the total follows the linked lane; 0 when free). The last sample and the ramp-out
@@ -1022,7 +1073,7 @@ struct LaneProfileSolver::Impl {
                 double o = 0, p = lp;
                 if (ga.valid) {
                     p = ga.d_shift / std::max(ga.cos_theta, min_cos);
-                    if (!(dd == 0.0 && out.node_target) && ga.g_cur < 0 && ga.cos_theta >= min_cos) o = -ga.g_cur / ga.cos_theta;
+                    if (!(dd == 0.0 && out.node_target) && ga.g_free < 0 && ga.g_cur < 0 && ga.cos_theta >= min_cos) o = -ga.g_cur / ga.cos_theta;
                 } else o = lo;
                 if (dd == 0.0 && out.node_target) o = sigma * w0 * c0 - p;
                 fx.push_back(dd); fo.push_back(o); fp.push_back(p);
@@ -1060,12 +1111,22 @@ struct LaneProfileSolver::Impl {
         // distribute onto the legs
         const auto distribute = [&](const KnotFunction& F) {
             const double dend = F.knots.back().s_m;
+            const double ddata = F.knots.size() >= 2 ? F.knots[F.knots.size() - 2].s_m : 0.0;   // the last data knot; the ramp-out follows
+            // ROADS ruling Q3b: the leg the chain ends on carries the whole ramp-out, its knots at their unclamped stations beyond the
+            // way end; rule 4 then compresses it into what is left of the way (never cut off at the way end)
+            const ChainLeg* last_leg = nullptr;
+            for (const auto& leg : si.secondary_legs) {
+                if (leg.from_m >= dend) break;
+                if (!std::binary_search(comp_ways.begin(), comp_ways.end(), leg.way_id) || !way(leg.way_id).ok) continue;
+                last_leg = &leg;
+            }
             for (const auto& leg : si.secondary_legs) {
                 if (leg.from_m >= dend) break;
                 if (!std::binary_search(comp_ways.begin(), comp_ways.end(), leg.way_id)) continue;
                 const auto& d = way(leg.way_id);
                 if (!d.ok) continue;
-                const double a = leg.from_m, bb = std::min(leg.to_m, dend);
+                const bool overrun = &leg == last_leg && leg.to_m < dend && ddata < leg.to_m;
+                const double a = leg.from_m, bb = overrun ? dend : std::min(leg.to_m, dend);
                 std::vector<double> xs{a};
                 for (const auto& k : F.knots) if (k.s_m > a && k.s_m < bb) xs.push_back(k.s_m);
                 xs.push_back(bb);
@@ -1076,8 +1137,11 @@ struct LaneProfileSolver::Impl {
                 part.f.kind = F.kind;
                 const double s0 = node_station(d, leg.ref);
                 part.end = static_cast<std::int8_t>(leg.ref == 0 ? 0 : (d.way && leg.ref + 1 == d.way->node_ids.size() ? 1 : -1));
+                if (part.end >= 0 && ddata > a) part.data_m = std::clamp(leg.leaves ? s0 + (std::min(ddata, bb) - a) : s0 - (std::min(ddata, bb) - a), 0.0, d.length);
+                const bool unclamped = overrun && part.end >= 0;
                 for (const auto x : xs) {
-                    const double st = std::clamp(leg.leaves ? s0 + (x - a) : s0 - (x - a), 0.0, d.length);
+                    const double raw = leg.leaves ? s0 + (x - a) : s0 - (x - a);
+                    const double st = unclamped && x > leg.to_m ? raw : std::clamp(raw, 0.0, d.length);
                     // value sigma wl F(x) at station s0 + wl (x - a): d/ds = sigma F'(x), so the cubic is carried exactly onto the leg
                     part.f.knots.push_back({st, sigma * wl * F.at(x), sigma * F.slope_at_or_knot(x)});
                 }
@@ -1201,7 +1265,8 @@ struct LaneProfileSolver::Impl {
         // rule 2 at every component node, then rule 4
         for (const auto n : c.nodes) rule2(n, c.ways, pr);
         for (const auto n : c.nodes) cp.tangled += node_links(graph(n)).tangled;
-        for (auto& [w, p] : pr) rule4(p, false);
+        bool length_fail = false;
+        for (auto& [w, p] : pr) length_fail = !rule4(p) || length_fail;
         // rule 3: live intervals in dependency order, then secondary ends without one
         const auto iv = order(intervals_of(c));
         bool angle = false;
@@ -1226,6 +1291,7 @@ struct LaneProfileSolver::Impl {
             nt.min_cos = o.min_cos;
             nt.angle = o.angle;
             nt.junction = o.junction;
+            nt.g_free0 = o.g_free0; nt.open_m = o.open_m; nt.open_rate = o.open_rate;
             if (o.angle) angle = true;
             cp.notes.push_back(nt);
             for (auto& x : o.stretches) cp.stretches.push_back(x);
@@ -1246,8 +1312,8 @@ struct LaneProfileSolver::Impl {
                 for (const auto* si : placed) if (si->node_id == n && si->secondary.way_id == e.way_id && si->secondary.ref == e.ref) has = true;
                 if (!has) rule3_decay(n, e, pr);
             }
-        // ROADS ruling Q3: the rule-3 parts join the scaling when the two ends' parts no longer fit the way
-        for (auto& [w, p] : pr) rule4(p, true);
+        // ROADS rulings Q3 / Q3b: the length budget again, now with the rule-3 data stretches placed
+        for (auto& [w, p] : pr) length_fail = !rule4(p) || length_fail;
         cp.intervals = placed.size();
         cp.junctions = junction.size();
         if (!junction.empty()) {
@@ -1262,6 +1328,7 @@ struct LaneProfileSolver::Impl {
             cp.ways.push_back(std::move(p));
         }
         if (angle) cp.fallback = ProfileFallback::Angle;
+        else if (length_fail) cp.fallback = ProfileFallback::Length;
         else if (cp.max_offset_knots > static_cast<std::size_t>(rules.max_knots)) cp.fallback = ProfileFallback::Knots;
         return cp;
     }

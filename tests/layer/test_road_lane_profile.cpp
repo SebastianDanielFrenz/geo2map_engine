@@ -9,6 +9,11 @@
 //   SA5 rule 3: build() uses a step function instead of monotone_hermite                                    -> J2 fails
 // ROADS Q1 (no overlap beyond the node = junction, replaces 4b):
 //   SA8 the old 4b condition (free c(0), overlap at the node only, theta(0) failing)  -> J1 right angle fails
+// ROADS ruling (c), 2026-11-23 (the free opening rate replaces Q1's sample criterion):
+//   SA10 the Q1 criterion back (junction only without a g_free < 0 sample after the node)   -> J3 40 and 47 deg cases fail (shared stubs)
+// ROADS ruling Q3b, 2026-11-23 (rule 4 scales only authored ramps):
+//   SA11 rule 4 scales the data knots too (no D)                                         -> Q3b fails (the data stretch moves)
+//   SA12 the ramp-out clamped at the end of the chain's last way (pre-Q3b distribute)     -> Q3b fails (f stays 1, the ramp is cut off)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -22,6 +27,7 @@
 #include <cmath>
 #include <optional>
 #include <string>
+#include <tuple>
 using namespace g2m;
 namespace {
 constexpr std::int64_t m = 1000;
@@ -149,6 +155,89 @@ TEST_CASE("J1 lane profile: a lane-linked branch is a fork when it overlaps beyo
         for (const auto& w : s->cp.ways)   // a plain end: no rule-3 Hermite part on the branch
             if (w.way_id == 12)
                 for (const auto& p : w.offset) CHECK(p.f.kind != KnotKind::Hermite);
+    }
+}
+
+// ROADS ruling (c), 2026-11-23: two straight ways leaving one node always overlap for d < (hw_p + hw_s) / sin(theta), so the free
+// opening rate |g_free(0)| / L_ov is about sin(theta). Above junction_open_rate (0.5, about 30 deg) the end is a junction, whether
+// the branch lane is lane-linked (c(0) from the link) or a Begin lane (A2's held edge); below it a shared interval. Free geometry
+// only: the result does not depend on any placed part.
+TEST_CASE("J3 lane profile: an end is a junction when its free overlap opens faster than junction_open_rate (ROADS ruling c)", "[layer][lane_profile][roads]") {
+    const double rate = builtin_lane_profile_rules_de().junction_open_rate;
+    struct Case { const char* name; std::pair<int, int> end; int trunk_in, trunk_out; bool junction; };
+    const Case cases[] = {
+        {"40 deg, lane-linked branch", {306, -257}, 3, 2, true},
+        {"40 deg, Begin lane (A2 holds the facing edge)", {306, -257}, 2, 2, true},
+        {"47 deg, Begin lane (the 471484 shape)", {273, -293}, 2, 2, true},
+        {"20 deg, lane-linked branch", {376, -137}, 3, 2, false},
+        {"20 deg, Begin lane", {376, -137}, 2, 2, false},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, c.end}},
+                {way(11, {1, 2}, oneway(c.trunk_in)), way(10, {2, 3}, oneway(c.trunk_out)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+            const auto s = solve_with(g, 12);
+            REQUIRE(s);
+            const auto* n = note_of(s->cp, 2, 12);
+            REQUIRE(n);
+            CHECK(n->g_free0 < 0);
+            REQUIRE(n->open_m > 0);
+            CHECK(n->open_rate == -n->g_free0 / n->open_m);
+            CHECK(n->junction == c.junction);
+            CHECK((n->open_rate > rate) == c.junction);
+            if (c.junction) {
+                // still overlapping at the first nose_step_m sample: the old Q1 sample criterion made this a shared stub
+                CHECK(n->open_m > static_cast<double>(builtin_surface_plan_rules_de().nose_step_m));
+                CHECK_FALSE(s->cp.fork_merge);
+                CHECK(s->cp.intervals == 0);
+            } else {
+                CHECK(s->cp.intervals == 1);
+                CHECK(s->cp.fork_merge);
+            }
+        }
+    }
+}
+
+// ROADS ruling Q3b, 2026-11-23: rule 4 scales only authored ramps. The rule-3 data knots (the shared stretch, -g / cos per sample)
+// are geometry: a branch way too short for its ramps keeps them at the same stations and values as the same branch on a long way.
+TEST_CASE("Q3b lane profile: a short way scales its ramps, never the rule-3 data stretch", "[layer][lane_profile][roads]") {
+    const auto data_knots = [](const Solved& s) {
+        std::vector<ProfileKnot> out;
+        double data_m = -1;
+        double scale = 1;
+        for (const auto& w : s.cp.ways) {
+            if (w.way_id != 12) continue;
+            scale = std::min(w.scale_start, w.scale_end);
+            for (const auto& p : w.offset) {
+                if (p.rule != ProfileRule::Secondary || p.data_m < 0) continue;
+                data_m = p.data_m;
+                for (const auto& k : p.f.knots) if (k.s_m <= p.data_m + 1e-9) out.push_back(k);
+            }
+        }
+        return std::make_tuple(out, data_m, scale);
+    };
+    // an 11.3 deg branch; short: the same branch ends 56 m out
+    const auto long_g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -80}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+    const auto short_g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {55, -11}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link"))});
+    const auto sl = solve_with(long_g, 12);
+    const auto ss = solve_with(short_g, 12);
+    REQUIRE(sl);
+    REQUIRE(ss);
+    const auto [kl, dl, fl] = data_knots(*sl);
+    const auto [ks, ds, fs] = data_knots(*ss);
+    INFO("data stretch ends " << dl << " m; short factor " << fs);
+    CHECK(fl == 1.0);
+    CHECK(fs < 1.0);           // the ramps did not fit and were scaled
+    REQUIRE(dl > 0);
+    CHECK(ds == dl);           // the data stretch ends at the same station
+    REQUIRE(ks.size() == kl.size());
+    for (std::size_t i = 0; i < ks.size(); ++i) {
+        // the two references are fitted through different end nodes on the same line: equal up to rounding
+        CHECK(std::abs(ks[i].s_m - kl[i].s_m) < 1e-9);
+        CHECK(std::abs(ks[i].v_m - kl[i].v_m) < 1e-9);
+        CHECK(std::abs(ks[i].d_m - kl[i].d_m) < 1e-9);   // same slope: dc/ds of the data stretch unchanged by the factor
     }
 }
 

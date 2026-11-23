@@ -33,6 +33,7 @@ struct LaneProfileRules {
     double max_shared_shift_per_m = 0;   // I4 (ii): the shear bound inside a shared-overlap stretch (ruling A)
     double shared_knot_min_step_m = 0;   // rule 3 knot refinement: the target sample step and the smallest knot spacing (ruling Q-a)
     std::int32_t shared_fit_tol_mm = 0;  // rule 3 knot refinement: max |Hermite - target| a segment may keep (ruling Q-a)
+    double junction_open_rate = 0;       // rule 3: an end whose free overlap opens faster than this (|g(0)| / L_ov) is a junction (ruling c)
     ContentHash content_sha256{};
     friend bool operator==(const LaneProfileRules&, const LaneProfileRules&) = default;
 };
@@ -78,6 +79,7 @@ struct ProfilePart {
     std::int64_t node_id = 0;          // the node the part was built for
     bool taper = false;                // a width ramp of a lane that begins / ends / splits (I3 is not checked over it)
     std::int8_t end = -1;              // 0: anchored at station 0, 1: at the way's end, -1: at an inner station (never scaled)
+    double data_m = -1;                // rule 3: the station where its data stretch (geometry, never scaled) ends; -1: no data stretch
     friend bool operator==(const ProfilePart&, const ProfilePart&) = default;
 };
 struct WayProfile {
@@ -102,7 +104,7 @@ struct WayProfile {
     friend bool operator==(const WayProfile&, const WayProfile&) = default;
 };
 
-enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11 };
+enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11, Length = 12 };
 const char* profile_fallback_name(ProfileFallback f);
 
 // The one invariant checker's result. margin[k] (I1..I5 at k = 0..4): the bound minus the worst measured value (I1 / I2 / I5 metres,
@@ -163,6 +165,9 @@ struct ComponentProfile {
         // ROADS ruling 4b: g < 0 only at the node, c(0) not from linked lanes, theta(0) below shared_min_cos - a junction, not a
         // gore: no shared interval, no open sides, a plain end (rule3_decay); not a fallback, not a fork/merge for this layer
         bool junction = false;
+        // ROADS ruling (c): the free opening of the end. g_free(0) < 0: L_ov = the first g_free >= 0 crossing (linear between the
+        // nose_step_m samples), open_rate = |g_free(0)| / L_ov (-1: no crossing up to the open end); g_free(0) >= 0: open_rate 0
+        double g_free0 = 0, open_m = -1, open_rate = 0;
     };
     std::vector<IntervalNote> notes;
     // One per secondary way a shared-overlap stretch lies on (ascending node, interval way, way, s_lo). Shear figures filled by check.

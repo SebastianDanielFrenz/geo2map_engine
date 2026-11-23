@@ -142,6 +142,19 @@ the out arms left to right when their number equals k; otherwise the angle rule 
 
 ### 2.4 Lateral placement (layer 3)
 
+**Ordering principle (ROADS, 2026-11-23): classify on free geometry, then place.** Every decision about what an end
+or interval *is* - the junction test (rule 3 (b)), the extent of a shared interval (its first and last overlapping
+sample), the nose search and the angle test (rule 3 (c)) - reads the free geometry only: the fitted reference lines
+and the tag-derived free widths, no knot of any rule. The placement rules (the rule-2 node targets incl. the
+`Begin`/`End` width-0 tapers, A2's held facing edge, Q-b's node targets, rule 3's -g/cos, rule 4's length budget)
+run only inside intervals already declared shared; they never create, extend or remove an interval and never turn a
+junction into a shared interval or back. Checked places where a solved value could feed classification: rule 3's
+junction / extent / angle test and the Q-a fine-sample gate (both moved to the free gap g_free); not classification
+(read after or apart from placement): I5's nose check (the solved gap, an invariant), I4 (ii)'s gate (g_free), the
+check's live-interval list (the junction notes), A1 roles (lane-graph links only), Q-b's k0 (cos theta(0), geometry).
+(Rejected: classifying on the held edge - placement fed classification, A2 turned 228 junctions into steep 5 m
+shared stubs.)
+
 Each way keeps its fitted reference line (`road_reference.h`, unchanged). Its lanes are placed by a lateral offset
 function c(s) added to the tag-derived free placement, and by per-band width functions w_b(s). Both are sums of
 parts; a part is a C1 function over a knot list, either a **smooth step** between knots (rules 2 and 4) or a
@@ -176,24 +189,36 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    primary carriageway's solved boundary. The facing edge is the outer edge of the primary's outermost DRIVING lane on
    the facing side (on an open side the lanes abut, no shoulder, verge or edge line between them). At the node each
    linked lane of the secondary lies on the lane it is linked to (that gives c(0); without a linked lane, c(0) is the
-   rule below at the node). From the node to the open end, sampled every `nose_step_m`, with g(s) the free facing gap
-   (the secondary edge with every part placed so far against the free primary edge) and theta(s) the angle between the
+   rule below at the node). From the node to the open end, sampled every `nose_step_m`, with g_free(s) the free facing
+   gap (free secondary edge against free primary edge; it decides which samples overlap, see the ordering principle),
+   g(s) the placement gap (the secondary edge with every part placed so far against the free primary edge; it gives
+   the amount at an overlapping sample) and theta(s) the angle between the
    two directions at the sample (cos from the dot product of the two unit tangents, no trig call), all lanes of the
    secondary shift rigidly (widths unchanged by rule 3, no squeezing) by
-   - c_s(s) = -g(s) / cos(theta(s)) + d_p(s') while g(s) < 0, with **no rate limit**: inside the overlap the
+   - c_s(s) = -g(s) / cos(theta(s)) + d_p(s') while g_free(s) < 0 (0 for the first term once g(s) >= 0), with **no rate limit**: inside the overlap the
      secondary's own centreline is a mapper's connector, so a rate in its frame has no physical meaning; the rate the
      driver sees is the facing edge's in the primary's frame (I4 ii);
-   - c_s(s) = d_p(s') while g(s) >= 0,
+   - c_s(s) = d_p(s') while g_free(s) >= 0,
    d_p the primary facing edge's shift from its free position at the projected station s'.
    **Angle limit (ROADS ruling 4, 2026-11-22):**
    - (a) when c(0) comes from linked lanes, the node sample is left out of the angle test and of -g/cos (the link
      fixes c(0));
-   - (b) (ROADS Q1 of stop 4, replaces the first form) an end with **no overlap beyond the node sample** (g >= 0 at
-     every sample after s = 0) is a **junction**, whatever theta(0) and whatever the source of c(0): no shared
-     interval, no open sides, a plain end that keeps its lane-linked c(0) at the node (I2 holds there) and decays it
-     as any unshared secondary end. It is not a fallback and not a fork/merge for this layer (out of the fallback
-     numerator and denominator). The first form (free c(0), g < 0 only at the node, theta(0) failing
-     `shared_min_cos`) left lane-linked right-angle branches placed with open sides;
+   - (b) (ROADS ruling (c), 2026-11-23, replaces Q1 of stop 4) an end is a **junction** when its free geometry opens
+     faster than `profile.junction_open_rate` (0.5 [assumed], about 30 deg between the ways): with g_free(0) < 0 the
+     opening rate is r = |g_free(0)| / L_ov, L_ov the station of the first g_free >= 0, linearly interpolated between
+     the `nose_step_m` samples (a crossing inside the first step is fine); an end with g_free(0) >= 0 and no free
+     overlap after the node (L_ov = 0) is a junction as before; an end whose free overlap never closes up to the open
+     end has no rate and stays shared. Two straight ways leaving one node always overlap for
+     d < (hw_p + hw_s) / sin(theta), so r is about sin(theta). A junction has no shared interval and no open sides: a
+     plain end that keeps its lane-linked c(0) at the node (I2 holds there) and decays it as any unshared secondary
+     end; not a fallback and not a fork/merge for this layer (out of the fallback numerator and denominator). An end
+     with r <= the value is a shared interval; every placement rule applies and shear / angle judge it.
+     Superseded: Q1's sample criterion (no g < 0 sample after s = 0) worked only through the 5 m sampling - it called
+     everything steeper than about 45 deg a junction by accident and made 30-45 deg ends shared stubs. Rejected:
+     (a) keep Q1 on free geometry and let shear judge the steep stubs (a 47 deg stub is a junction; a shear fallback
+     is the wrong outcome); (b) count R1's `Begin`/`End` width-0 taper as free geometry (a width target is placement).
+     The first form (free c(0), g < 0 only at the node, theta(0) failing `shared_min_cos`) left lane-linked
+     right-angle branches placed with open sides;
    - (c) a sample after the node with g < 0 and cos(theta) < `profile.shared_min_cos`, or the node sample failing it
      with overlap beyond the node: the component takes the fallback with reason `angle`. `shared_min_cos` is used
      only here.
@@ -211,10 +236,17 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    takes the fallback (reason `knots`).
    (Superseded: a forward pass rate-limited by the class rate. Measured on MTZ it lagged the OSM gap shape by 5-15x and
    sent 93 % of the fork/merge components to the fallback; see vault G2M-037, R3 ruling A.)
-4. **Two knots on one way** (a short way constrained at both ends): c(s) = c_start * S_start(s) + c_end * S_end(s)
-   with each S built on the **served** lengths: if the two relax lengths exceed the way, both are scaled by the same
-   factor, and every probe that reads a neighbour's boundary uses those served lengths. (Stage 16's bug was the
-   absence of this rule.)
+4. **Length budget (R3 rulings Q3 and Q3b, 2026-11-23)**: a way constrained at both ends. The rule-3 data stretches
+   (the knots that follow -g/cos and d_p, up to the last data knot) are **geometry**: placed first at their true
+   stations, never scaled, never moved. The authored ramps - the rule-2 width/offset parts, the relax parts, the rule-3
+   ramp-out after the last data knot and the rule-3 width tapers - share what is left of the way with one factor f per
+   way: a knot at distance x from its end beyond that end's data stretch D moves to D + (x - D) f (slopes / f, so a
+   Hermite keeps its curve); node values stay exact. Where the secondary chain ends, its last way carries the whole
+   ramp-out (never cut off at the way end) and rule 4 compresses it. The data stretches of the two ends overlapping, or
+   nothing left for a ramp with a nonzero amount, is the fallback `length` (counted separately); I4 (i) judges the
+   scaled ramps. Called after rule 2 and again after rule 3. Every probe that reads a neighbour's boundary uses the
+   served lengths. (Stage 16's bug was the absence of this rule. Rejected: scaling every part by f - it steepens the
+   data stretch by 1/f, measured dc/ds 0.478 -> 1.030 at f 0.32.)
 
 Invariants, checked by the census on every surface and asserted in tests:
 
@@ -237,7 +269,7 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   `profile.max_shared_shift_per_m`; beyond it the fallback reason is `shear`.
 - I5 one edge (Q5): at every `nose_step_m` station of an open side the partner way is abreast (a valid projection) with
   a facing gap in [-`overlap_tol_mm`, `nose_gap_m` + `overlap_tol_mm`]; a closed side is I1's.
-A component failing any invariant takes the fallback with the invariant id (`I1`..`I5`, or `angle`, `shear`, `knots`) as reason.
+A component failing any invariant takes the fallback with the invariant id (`I1`..`I5`, or `angle`, `shear`, `knots`, `length`) as reason.
 
 **Fallback (the only one)**: a component (2.5) in which the construction cannot meet I1-I5, or that exceeds the
 component bounds, is built as plain separate ribbons from the free placements (what encoding 10 does at a refused

@@ -40,7 +40,7 @@
 //   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
 //   PL component node secondary primary fork|merge live node_valid gap_node centre gap_valid min_gap open
 //   PN component node secondary clamped need_rate class_rate node_target overlap_m cos_node_valid cos_node cos_last_valid cos_last
-//      min_cos angle junction r1_class secondary_highway   (one per live interval rule 3 saw; junction: ROADS ruling 4b)
+//      min_cos angle junction r1_class secondary_highway g_free0 open_m open_rate   (one per live interval rule 3 saw; junction: ruling c)
 //   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate over_one_m   (one per shared-overlap stretch per way)
 //   PT way highway band kind width_mm   (a counted non-parking band outside [min_lane_mm, max_lane_mm] by its own tags)
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
@@ -328,10 +328,10 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         for (const auto& nt : cp.notes) {
             const auto* sw = way_at(nt.secondary_way);
             const std::string r1 = lane_graph_class_name(match_node_lanes(*builder, nt.node_id, rr, lg));
-            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
+            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
                         static_cast<long long>(nt.secondary_way), nt.clamped ? 1 : 0, nt.need_rate, nt.class_rate, nt.node_target ? 1 : 0,
                         nt.overlap_m, nt.cos_node_valid ? 1 : 0, nt.cos_node, nt.cos_last_valid ? 1 : 0, nt.cos_last, nt.min_cos, nt.angle ? 1 : 0,
-                        nt.junction ? 1 : 0, r1.c_str(), sw ? tag_of(*sw, "highway").c_str() : "?");
+                        nt.junction ? 1 : 0, r1.c_str(), sw ? tag_of(*sw, "highway").c_str() : "?", nt.g_free0, nt.open_m, nt.open_rate);
         }
         for (const auto& ss : cp.stretches) {
             const auto* sw = way_at(ss.way_id);
