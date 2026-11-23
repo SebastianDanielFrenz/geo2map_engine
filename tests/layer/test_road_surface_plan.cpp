@@ -38,6 +38,9 @@
 //        overshoots 3.48 m and 1.62 m), P1 and P2 fail at 0.5 m
 // R3 (ROADS ruling M1, 2026-11-23, the nose on driving-lane edges):
 //   SA26 the plan's facing edge back to carriageway_edges                                 -> M1 fails (nose 129.72 m vs 106.52 m)
+// R3 (ROADS ruling P2', 2026-11-23, the node angle in the plan, flag only):
+//   SA30 no angle term (angle_junction never set)                                         -> P2' node angle fails (collinear-opposite
+//        and 100 deg arms not flagged)
 #include "road_fixture.h"
 #include "g2m/layer/road_surface_plan.h"
 #include <catch2/catch_test_macros.hpp>
@@ -754,5 +757,66 @@ TEST_CASE("P8 surface plan: deterministic", "[layer][surface_plan][roads][determ
     for (std::size_t k = 0; k < a.components.size(); ++k) {
         CHECK(a.components[k].ways == b.components[k].ways);
         CHECK(a.components[k].extent_m == b.components[k].extent_m);
+    }
+}
+
+// ROADS ruling P2' (2026-11-23): a pair whose free tangents at the node meet below shared_min_cos - collinear-opposite (a
+// continuation meeting a side arm) or a right-angle / obtuse arm - is FLAGGED a junction (angle_junction); everything else the plan
+// gives the end (walk, interval, nose, open side, claim, dependency) stays as without the flag. Measured by node_tangent_cos on the
+// node sample, as the lane profile's rule 3 measures cos(theta).
+TEST_CASE("P2' surface plan: the node angle - an end meeting its primary below shared_min_cos is flagged, nothing else changes", "[layer][surface_plan][roads]") {
+    const double min_cos = builtin_surface_plan_rules_de().shared_min_cos;
+    REQUIRE(min_cos == 0.5);
+    const auto secondary = [&](std::pair<int, int> far) {
+        return graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, far}},
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+    };
+    // the same plan with no angle term (shared_min_cos -1: nothing flagged) - the flagged interval must equal it but for the flag
+    const auto plan_unflagged = [](const RoadGraph& g) {
+        const auto b = RoadReferenceBuilder::make(g);
+        REQUIRE(b);
+        SurfacePlanRules r = builtin_surface_plan_rules_de();
+        r.shared_min_cos = -1.0;
+        return plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), r);
+    };
+    SECTION("a 25 deg fork: not flagged, a shared interval to its nose") {
+        const auto p = plan(secondary({400, -187}));
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        CHECK(i->cos_node_valid);
+        CHECK(i->cos_node >= min_cos);
+        CHECK(std::abs(i->cos_node - std::cos(25.0 * 3.14159265358979323846 / 180.0)) < 0.05);
+        CHECK_FALSE(i->angle_junction);
+        CHECK_FALSE(i->no_partner);
+        CHECK(i->reached);
+        CHECK(p.fork_merge_nodes == 1);
+        CHECK(way_of(p, 12)->start.nose_m == i->nose_m);
+    }
+    for (const auto far : {std::pair<int, int>{-70, -400}, std::pair<int, int>{-400, -40}}) {
+        DYNAMIC_SECTION("an arm towards (" << far.first << ", " << far.second << "): flagged, the interval kept") {
+            const auto p = plan(secondary(far));
+            const auto* i = interval_of(p, 2, 12);
+            REQUIRE(i);
+            CAPTURE(i->cos_node);
+            CHECK(i->cos_node_valid);
+            CHECK(i->cos_node < 0.0);
+            if (far.second == -40) CHECK(i->cos_node <= -0.88);
+            CHECK(i->angle_junction);
+            CHECK(p.fork_merge_nodes == 1);   // the flag is no class change
+            const auto q = plan_unflagged(secondary(far));
+            const auto* u = interval_of(q, 2, 12);
+            REQUIRE(u);
+            CHECK_FALSE(u->angle_junction);
+            CHECK(i->reached == u->reached);
+            CHECK(i->no_partner == u->no_partner);
+            CHECK(i->to_junction == u->to_junction);
+            CHECK(i->nose_m == u->nose_m);
+            CHECK(i->primary_legs.size() == u->primary_legs.size());
+            CHECK(i->secondary_legs.size() == u->secondary_legs.size());
+            CHECK(p.fork_merge_nodes == q.fork_merge_nodes);
+            CHECK(p.fallback_nodes.size() == q.fallback_nodes.size());
+            for (const auto& w : p.ways)
+                if (w.way_id == 12) for (const auto& v : q.ways) if (v.way_id == 12) CHECK(w.open.size() == v.open.size());
+        }
     }
 }

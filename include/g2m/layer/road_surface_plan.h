@@ -28,6 +28,9 @@ struct SurfacePlanRules {
     std::int32_t component_max_ways = 0;     // go criterion bounds (census)
     std::int32_t component_max_extent_m = 0;
     double projection_invalid_max_fraction = 0;   // N1 rule 4: more invalid nose-search samples than this share -> bad_projection
+    // ROADS ruling P2' (2026-11-23): an end whose free tangents at the node meet below this cosine is flagged a junction (kept as is);
+    // the same value bounds the lane profile's rule-3 angle check (moved here from the profile block, one number)
+    double shared_min_cos = 0;
     ContentHash content_sha256{};
     friend bool operator==(const SurfacePlanRules&, const SurfacePlanRules&) = default;
 };
@@ -35,6 +38,10 @@ struct SurfacePlanRules {
 // value in range (nose_gap_m and relax_zero_offset_mm numbers, the rest integers) and a source beginning with "[assumed]" or "[measured]".
 Result<SurfacePlanRules> load_surface_plan_rules(std::span<const std::byte> json);
 const SurfacePlanRules& builtin_surface_plan_rules_de();
+// ROADS ruling P2: the one node-tangent cosine of a secondary against its primary - the dot product of the two unit tangents
+// (s_dx, s_dy) and (p_dx, p_dy), both walking away from the node. Used by the plan (pass 1, the node sample) and by the lane
+// profile's rule 3 (gap_at, every sample).
+double node_tangent_cos(double s_dx, double s_dy, double p_dx, double p_dy) noexcept;
 
 // Why a chain walk stopped (N1, design 2.3): its length limit, no outgoing link for any of its lanes (or no way to continue on),
 // an at-grade node, the partner chain, or a missing stretch / sample.
@@ -61,6 +68,11 @@ struct SharedInterval {
     bool fit_failed = false;           // a chain way had no served fit: its polyline was used
     bool no_partner = false;           // no primary end on the secondary's side, or (same_way) the partner is the same way
     bool same_way = false;             // Q2: the partner primary is another end of the secondary's own (closed) way
+    // ROADS ruling P2': the node sample's tangent cosine (free geometry, node_tangent_cos); below shared_min_cos the end is flagged
+    // a junction (angle_junction) and nothing else changes - rule 3 places nothing there and raises no angle fallback
+    bool cos_node_valid = false;
+    double cos_node = 1;
+    bool angle_junction = false;
     // Q3, a not-reached interval: the secondary chain ends on the primary chain (rejoin: the whole secondary is a lane group of the
     // primary's surface, no nose) or it does not (the node falls back).
     bool rejoin = false;

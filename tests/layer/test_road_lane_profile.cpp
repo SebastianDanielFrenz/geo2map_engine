@@ -24,6 +24,8 @@
 //        -> P1 fails (the 65 deg arm takes the angle fallback)
 // ROADS ruling P4a, 2026-11-23 (I2 joint bound max(ctol, free step)):
 //   SA29 the bound back to ctol only   -> P4a fails (a free 0.5 m step with a neutral solve falls back)
+//   SA31 rule 3 ignores the plan's angle_junction flag (open rate only)   -> P2' lane profile fails (the collinear-opposite end
+//        is placed, an angle fallback)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -158,6 +160,7 @@ TEST_CASE("J1 lane profile: a lane-linked branch is a fork when it overlaps beyo
         REQUIRE(n);
         CHECK(n->junction);
         CHECK(n->node_target);
+        CHECK(n->angle_junction);   // ROADS ruling P2': the plan flags it as well
         CHECK(s->cp.junctions == 1);
         CHECK(s->cp.intervals == 0);
         CHECK_FALSE(s->cp.fork_merge);
@@ -514,7 +517,7 @@ TEST_CASE("O1 lane profile: a secondary's d_p part follows its primary's final s
     for (const auto& l : cp->landings) if (l.node_id == 2 && l.secondary_way == 12) ld = &l;
     REQUIRE(ld);
     const double tol = builtin_lane_profile_rules_de().shared_fit_tol_mm / 1000.0;
-    const double min_cos = builtin_lane_profile_rules_de().shared_min_cos;
+    const double min_cos = builtin_surface_plan_rules_de().shared_min_cos;
     double worst = 0, sign = 0;
     int n = 0;
     for (const auto& t : ld->trace) {
@@ -839,17 +842,21 @@ TEST_CASE("M2 lane profile: I5's upper bound widens by nose_gap_excess_max_m at 
 }
 
 TEST_CASE("P1 lane profile: a junction interval with a steep overlapping sample after the node takes no angle fallback (ROADS ruling P1)", "[layer][lane_profile][roads]") {
-    // A 65 deg arm: its free overlap opens fast (a junction), and a sample after the node still overlaps the trunk at
+    // An arm leaving at 45 deg (cos_node above shared_min_cos, so the plan does not flag it - ROADS ruling P2') that bends steep
+    // 5.7 m from the node: its free overlap opens fast (a junction), and a sample after the node still overlaps the wide trunk at
     // cos < shared_min_cos
-    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {169, -362}}},
-        {way(11, {1, 2}, oneway(4)), way(10, {2, 3}, oneway(3)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {4, -4}}, {4, {44, -400}}},
+        {way(11, {1, 2}, oneway(6)), way(10, {2, 3}, oneway(5)), way(12, {2, 5, 4}, oneway(1, "trunk_link"))});
     const auto s = solve_with(g, 12);
     REQUIRE(s);
     const auto* n = note_of(s->cp, 2, 12);
     REQUIRE(n);
     INFO("open_m " << n->open_m << " min_cos " << n->min_cos << " g_free0 " << n->g_free0);
     CHECK(n->junction);
-    CHECK(n->min_cos < builtin_lane_profile_rules_de().shared_min_cos);   // the steep overlapping sample exists
+    CHECK(n->cos_node >= builtin_surface_plan_rules_de().shared_min_cos);  // the node sample passes: not flagged by the plan
+    CHECK(n->open_junction);
+    CHECK_FALSE(n->angle_junction);
+    CHECK(n->min_cos < builtin_surface_plan_rules_de().shared_min_cos);   // the steep overlapping sample exists
     CHECK_FALSE(n->angle);
     CHECK(s->cp.fallback != ProfileFallback::Angle);
     CHECK(s->cp.intervals == 0);
@@ -863,4 +870,23 @@ TEST_CASE("P4a lane profile: an I2 joint is bounded by max(ctol, its free step) 
     CHECK(i2_joint_margin(ctol, 0.5, 0.5) >= 0.0);
     CHECK(i2_joint_margin(ctol, 0.5, 0.3) > 0.0);                            // the solve reduces the free step
     CHECK(std::abs(i2_joint_margin(ctol, 0.5, 0.8) - (-0.3)) < 1e-12);       // the solve adds 0.3 m: fails
+}
+
+TEST_CASE("P2' lane profile: an interval the plan flagged by its node angle is a junction - nothing placed, no angle fallback", "[layer][lane_profile][roads]") {
+    // A side arm leaving almost against the incoming trunk (collinear-opposite, cos_node near -1): it overlaps the trunk for a long
+    // stretch, so the open rate alone does not make it a junction; the plan's angle flag does (ROADS ruling P2', design (b))
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {-400, -40}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+    const auto s = solve_with(g, 12);
+    REQUIRE(s);
+    const auto* n = note_of(s->cp, 2, 12);
+    REQUIRE(n);
+    INFO("open_m " << n->open_m << " open_rate " << n->open_rate << " cos_node " << n->cos_node);
+    CHECK(n->angle_junction);
+    CHECK_FALSE(n->open_junction);   // the flag alone decides here
+    CHECK(n->junction);
+    CHECK_FALSE(n->angle);
+    CHECK(s->cp.fallback != ProfileFallback::Angle);
+    CHECK(s->cp.intervals == 0);
+    CHECK(s->cp.junctions == 1);
 }

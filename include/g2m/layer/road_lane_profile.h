@@ -45,7 +45,6 @@ struct LaneProfileRules {
     std::int32_t overlap_tol_mm = 0;     // I1 / I5 (ruling Q5)
     std::int32_t continuity_tol_mm = 0;  // I2 (ruling Q5)
     std::int32_t max_knots = 0;          // a way's offset with more knots takes the fallback `knots` (ruling Q4)
-    double shared_min_cos = 0;           // rule 3: cos(theta) below this at an overlapping sample = no shared surface (ruling A)
     double max_shared_shift_per_m = 0;   // I4 (ii): the shear bound inside a shared-overlap stretch (ruling A)
     double shared_knot_min_step_m = 0;   // rule 3 knot refinement: the target sample step and the smallest knot spacing (ruling Q-a)
     std::int32_t shared_fit_tol_mm = 0;  // rule 3 knot refinement: max |Hermite - target| a segment may keep (ruling Q-a)
@@ -240,6 +239,8 @@ struct ComponentProfile {
         // ROADS ruling 4b: g < 0 only at the node, c(0) not from linked lanes, theta(0) below shared_min_cos - a junction, not a
         // gore: no shared interval, no open sides, a plain end (rule3_decay); not a fallback, not a fork/merge for this layer
         bool junction = false;
+        // census (ROADS ruling P2'): the cause - the open rate (c) and / or the plan's node-angle flag
+        bool open_junction = false, angle_junction = false;
         // ROADS ruling (c): the free opening of the end. g_free(0) < 0: L_ov = the first g_free >= 0 crossing (linear between the
         // nose_step_m samples), open_rate = |g_free(0)| / L_ov (-1: no crossing up to the open end); g_free(0) >= 0: open_rate 0
         double g_free0 = 0, open_m = -1, open_rate = 0;

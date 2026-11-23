@@ -54,7 +54,8 @@ Result<SurfacePlanRules> load_surface_plan_rules(std::span<const std::byte> byte
     if (format != "g2m.lane_graph_rules/1") return make_error(ErrorCode::Unsupported, "surface plan rules: format '" + format + "'");
     const auto* s = rd.field(j, "root", "surface"); if (!s) return fail();
     if (!rd.keys(*s, "surface", {"nose_gap_m", "nose_step_m", "nose_gap_excess_max_m", "shared_max_m", "relax_m_per_m", "relax_min_m", "relax_max_m",
-            "relax_zero_offset_mm", "component_max_ways", "component_max_extent_m", "projection_invalid_max_fraction"})) return fail();
+            "relax_zero_offset_mm", "component_max_ways", "component_max_extent_m", "projection_invalid_max_fraction",
+            "shared_min_cos"})) return fail();
     SurfacePlanRules r;
     if (!real_entry(rd, *s, "nose_gap_m", 0.1, 50.0, r.nose_gap_m) || !int_entry(rd, *s, "nose_step_m", 1, 100, r.nose_step_m) ||
         !real_entry(rd, *s, "nose_gap_excess_max_m", 0.0, 50.0, r.nose_gap_excess_max_m) ||
@@ -63,7 +64,8 @@ Result<SurfacePlanRules> load_surface_plan_rules(std::span<const std::byte> byte
         !real_entry(rd, *s, "relax_zero_offset_mm", 0.0, 100.0, r.relax_zero_offset_mm) ||
         !int_entry(rd, *s, "component_max_ways", 1, 100000, r.component_max_ways) ||
         !int_entry(rd, *s, "component_max_extent_m", 1, 1000000, r.component_max_extent_m) ||
-        !real_entry(rd, *s, "projection_invalid_max_fraction", 0.0, 1.0, r.projection_invalid_max_fraction))
+        !real_entry(rd, *s, "projection_invalid_max_fraction", 0.0, 1.0, r.projection_invalid_max_fraction) ||
+        !real_entry(rd, *s, "shared_min_cos", 0.0, 1.0, r.shared_min_cos))
         return fail();
     if (r.relax_min_m > r.relax_max_m) { rd.fail("surface: relax_min_m <= relax_max_m required"); return fail(); }
     r.content_sha256 = Sha256::of(bytes);
@@ -102,6 +104,7 @@ const SurfacePlanRules& builtin_surface_plan_rules_de() {
     }();
     return rules;
 }
+double node_tangent_cos(double s_dx, double s_dy, double p_dx, double p_dy) noexcept { return s_dx * p_dx + s_dy * p_dy; }
 
 namespace {
 const RoadGraphWay* find_way(const RoadGraph& g, std::int64_t id) {
@@ -366,6 +369,21 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
         f.invalid_below = -(p.paved + a.paved);
         return f;
     };
+    // ROADS ruling P2' (2026-11-23): the node sample's free tangents. A pair meeting below shared_min_cos (collinear-opposite: a
+    // continuation meeting a side arm; right-angle or obtuse) is only FLAGGED a junction (angle_junction): the end keeps its walk,
+    // interval, nose, open side, claim and dependency, and rule 3 treats the flagged interval like an open-rate junction (nothing
+    // placed, no angle fallback). Measured as the profile's rule 3 measures cos(theta) (node_tangent_cos on the secondary's walk
+    // tangent and the primary sample its free facing edge projects onto); an invalid projection is not judged.
+    {
+        const FreeGap f0 = free_gap(0);
+        if (f0.gap >= f0.invalid_below) {
+            const Sample& a = cs.s[0];
+            const Sample& p = cp.s[f0.best];
+            r.cos_node = node_tangent_cos(a.dx, a.dy, p.dx, p.dy);
+            r.cos_node_valid = true;
+            r.angle_junction = r.cos_node < rules.shared_min_cos;
+        }
+    }
     double at_p = 0;
     bool first = true;
     std::int32_t prev_d = -1;

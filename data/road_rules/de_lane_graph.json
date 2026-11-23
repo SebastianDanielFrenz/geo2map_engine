@@ -31,6 +31,7 @@
     "relax_zero_offset_mm":   { "value": 0.5,  "source": "[assumed] ROADS Q1 2026-11-22: a join claims no relax when every linked lane boundary on both sides and every linked lane width match within this; a plain split of one carriageway (bridge, tag change) then anchors its ways" },
     "relax_max_m":            { "value": 80,   "source": "[assumed] the longest relax: a 6.7 m offset at 12 m/m; larger offsets are tag errors, not designs" },
     "projection_invalid_max_fraction": { "value": 0.2, "source": "[assumed] ROADS N1 rule 4, 2026-11-22: a nose-search sample whose gap is below minus the primary and secondary paved widths (R2d ruling P1) projects onto the wrong part of the primary chain; a node with more than this share of such samples falls back (bad_projection)" },
+    "shared_min_cos":         { "value": 0.5,  "source": "[assumed] ROADS R3 ruling A, 2026-11-22: below cos(theta) 0.5 (60 deg) between the secondary and the primary at an overlapping sample the node has no shared surface (fallback reason angle); to be set from the census theta distribution. ROADS ruling P2, 2026-11-23: moved from the profile block; the plan reads it at the node (an end below it is a junction, no shared interval) and the lane profile's rule 3 reads the same value" },
     "component_max_ways":     { "value": 64,   "source": "[assumed] go criterion: a surface component solved as one unit holds at most this many ways" },
     "component_max_extent_m": { "value": 1500, "source": "[assumed] go criterion: a component's claimed geometry fits a 1500 m bbox diagonal, about one L2 tile (1024 m) plus half a tile of context" }
   },
@@ -41,7 +42,6 @@
     "overlap_tol_mm":    { "value": 250,   "source": "[assumed] ROADS R3 ruling Q5: I1/I5 tolerance, half a lane-marking width plus fit noise" },
     "continuity_tol_mm": { "value": 10,    "source": "[assumed] ROADS R3 ruling Q5: I2 tolerance across a link, one centimetre" },
     "max_knots":         { "value": 128,   "source": "[assumed] ROADS R3 ruling Q4: a knot function with more knots takes the fallback (reason knots); 400 m at 5 m steps is 81" },
-    "shared_min_cos":    { "value": 0.5,   "source": "[assumed] ROADS R3 ruling A, 2026-11-22: below cos(theta) 0.5 (60 deg) between the secondary and the primary at an overlapping sample the node has no shared surface (fallback reason angle); to be set from the census theta distribution" },
     "max_shared_shift_per_m": { "value": 1.0, "source": "[assumed] ROADS R3 ruling A, 2026-11-22: the shear bound, |dc/ds| of the secondary's own sections inside a shared-overlap stretch (fallback reason shear)" },
     "shared_knot_min_step_m": { "value": 1.0, "source": "[assumed] ROADS R3 ruling Q-a, 2026-11-22: rule-3 targets are sampled at this step and a refined knot segment is never shorter" },
     "shared_fit_tol_mm": { "value": 20, "source": "[assumed] ROADS R3 ruling Q-a, 2026-11-22: a rule-3 Hermite segment is split at its worst sample while it misses the target by more than this" },

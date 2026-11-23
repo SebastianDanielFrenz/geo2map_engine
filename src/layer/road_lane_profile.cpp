@@ -93,14 +93,13 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
     if (format != "g2m.lane_graph_rules/1") return make_error(ErrorCode::Unsupported, "lane profile rules: format '" + format + "'");
     const auto* p = rd.field(j, "root", "profile"); if (!p) return fail();
     if (!rd.keys(*p, "profile", {"max_shift_per_m", "min_lane_mm", "max_lane_mm", "overlap_tol_mm", "continuity_tol_mm", "max_knots",
-                                    "shared_min_cos", "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm",
+                                    "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm",
                                     "junction_open_rate", "max_merge_rounds", "shift_max_m_per_m"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
         !int_entry(rd, *p, "overlap_tol_mm", 0, 5000, r.overlap_tol_mm) ||
         !int_entry(rd, *p, "continuity_tol_mm", 0, 5000, r.continuity_tol_mm) || !int_entry(rd, *p, "max_knots", 2, 100000, r.max_knots) ||
-        !real_entry(rd, *p, "shared_min_cos", 0.0, 1.0, r.shared_min_cos) ||
         !real_entry(rd, *p, "max_shared_shift_per_m", 0.001, 100.0, r.max_shared_shift_per_m) ||
         !real_entry(rd, *p, "shared_knot_min_step_m", 0.05, 100.0, r.shared_knot_min_step_m) ||
         !int_entry(rd, *p, "shared_fit_tol_mm", 1, 5000, r.shared_fit_tol_mm) ||
@@ -1025,7 +1024,7 @@ struct LaneProfileSolver::Impl {
         r.g_solved = sigma * (ts - tps);
         r.g_cur = sigma * (ts - tpf);   // the secondary edge with every part placed so far, against the free primary edge
         const double wl = lp.leg->leaves ? 1.0 : -1.0;
-        r.cos_theta = wl * (cs * p.dx + sn * p.dy);
+        r.cos_theta = node_tangent_cos(wl * cs, wl * sn, p.dx, p.dy);   // ROADS ruling P2: the plan's function
         r.t_sol = ts;
         r.a_sol = static_cast<double>(pj.k) + (sx - p.x) * p.dx + (sy - p.y) * p.dy;
         r.sx = sx; r.sy = sy; r.px = p.x - tps * p.dy; r.py = p.y + tps * p.dx;
@@ -1054,6 +1053,8 @@ struct LaneProfileSolver::Impl {
         double cos_node = 1, cos_last = 1, min_cos = 1;
         bool angle = false;
         bool junction = false;             // ROADS ruling 4b: nothing was placed
+        bool open_junction = false;        // census (P2'): junction by the open rate (c)
+        bool angle_junction = false;       // census (P2'): the plan's node-angle flag
         double g_free0 = 0, open_m = -1, open_rate = 0;   // ROADS ruling (c), see IntervalNote
         double g_free_mean = 0;            // census: the mean free gap over the valid samples up to the open end
         double d_last_coarse = -1, d_last_loc = -1;   // census: the last g_free < 0 nose_step_m sample and the located d_last'
@@ -1078,7 +1079,7 @@ struct LaneProfileSolver::Impl {
         const auto pc0 = chain_samples(si.primary_legs);
         const GapAt ga0 = gap_at(si, pc0, 0.0, pr);
         // ROADS ruling Q-b: the linked targets in the primary frame (edge / cos(theta(0))); undone below if the end is a junction
-        const double k0 = ga0.valid ? 1.0 / std::max(ga0.cos_theta, rules.shared_min_cos) : 1.0;
+        const double k0 = ga0.valid ? 1.0 / std::max(ga0.cos_theta, sr.shared_min_cos) : 1.0;
         std::vector<std::size_t> wsize;
         const std::size_t osize = sp.offset.size();
         // ROADS ruling A2: with no lane-linked c(0) the facing driving edge is held while the secondary's Begin / End lanes grow from
@@ -1130,7 +1131,7 @@ struct LaneProfileSolver::Impl {
         const double w0 = si.secondary.leaves_node ? 1.0 : -1.0;
         const double shift = static_cast<double>(sd.cls->taper.shift_m_per_m);
         const double step = static_cast<double>(sr.nose_step_m);
-        const double min_cos = rules.shared_min_cos;
+        const double min_cos = sr.shared_min_cos;
         const auto& pc = pc0;
         std::vector<double> ds, vo, vp;   // station, overlap part, d_p part
         double last_o = 0, last_p = 0, d_first = -1, d_last = -1, p_slope0 = 0;
@@ -1226,9 +1227,13 @@ struct LaneProfileSolver::Impl {
         }
         const bool open_fast = ga0.valid && ga0.g_free < 0 ? (out.open_m == 0.0 || out.open_rate > rules.junction_open_rate)
                                                            : d_last <= 0.0;
+        // ROADS ruling P2' (2026-11-23): an interval the plan flagged a junction by its node angle is treated exactly like an
+        // open-rate junction (design (b))
+        out.open_junction = open_fast;
+        out.angle_junction = si.angle_junction;
         // ROADS ruling P1 (2026-11-23, design (b): a junction is no fallback): a junction interval carries no angle flag, not even
         // one a steep sample after the node set above
-        if (open_fast) { out.junction = true; out.angle = false; unscale(); return out; }
+        if (open_fast || si.angle_junction) { out.junction = true; out.angle = false; unscale(); return out; }
         if (node_angle) out.angle = true;
         // ROADS ruling 3: monotone cubic Hermite (Fritsch-Carlson) through the samples. Node slope: the overlap part 0, the d_p part the
         // primary facing edge's own profile slope (so the total follows the linked lane; 0 when free). The last sample and the ramp-out
@@ -1573,6 +1578,8 @@ struct LaneProfileSolver::Impl {
             nt.min_cos = o.min_cos;
             nt.angle = o.angle;
             nt.junction = o.junction;
+            nt.open_junction = o.open_junction;
+            nt.angle_junction = o.angle_junction;
             nt.g_free0 = o.g_free0; nt.open_m = o.open_m; nt.open_rate = o.open_rate; nt.g_free_mean = o.g_free_mean;
             nt.d_last_coarse = o.d_last_coarse; nt.d_last_loc = o.d_last_loc; nt.push_coarse = o.push_coarse; nt.push_loc = o.push_loc;
             nt.g_max = o.g_max; nt.fo_end = o.fo_end; nt.fp_end = o.fp_end; nt.fp_v = o.fp_v;
@@ -1937,7 +1944,7 @@ struct LaneProfileSolver::Impl {
             if (!la.end.end || la.end.end->role != CarriagewayRole::Secondary) return e;
             for (const auto& nt : cp.notes)
                 if (nt.node_id == n && nt.secondary_way == la.lane.way_id && !nt.junction && nt.cos_node_valid) {
-                    const double k = std::max(nt.cos_node, rules.shared_min_cos);
+                    const double k = std::max(nt.cos_node, sr.shared_min_cos);
                     e = {e.left * k, e.right * k};
                     break;
                 }

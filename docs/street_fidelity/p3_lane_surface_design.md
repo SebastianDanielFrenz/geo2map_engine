@@ -152,6 +152,19 @@ the out arms left to right when their number equals k; otherwise the angle rule 
   are open from the fork/merge node to that station, there is no nose, the interval is recorded `to_junction` and unioned
   into one component as for a rejoin. The at-grade node itself is not this layer's work. Only `dead_end` and `limit`
   stops remain case (b) (`no_rejoin`).
+- **Node angle (ROADS ruling P2', 2026-11-23).** Pass 1 measures the node sample's free tangents with
+  `node_tangent_cos` (the dot product of the secondary's walk tangent and the tangent of the primary sample its free
+  facing edge projects onto; the one function rule 3 uses for cos(theta)). An end below `surface.shared_min_cos`
+  (0.5, moved here from the profile block; one value) is **flagged** `angle_junction` and nothing else changes: walk,
+  interval, nose, open sides, claim and dependency stay as without the flag. The flag is no plan class change (the
+  plan's fork/merge node count is unchanged); layer 3 treats the flagged interval as a junction (2.4 (b)). Region
+  (home-2026-09r1): 716 of 2289 ends flagged; 673 reach rule 3, 655 of them already junctions by the open rate, 18 only
+  by the flag (exactly the 18 former `angle` components; their 19 dropped stretches were collinear-opposite ends
+  carrying about 0 offset). Rejected (vault G2M-037): (i) the flagged end gets no shared interval (no walk, nose, open
+  side or claim) - it changed the served surface at 716 ends (670 of them had reached a nose) to cure 18 components,
+  and one passing component merged into an I1 one; (ii) R1 reads the angle from the lane graph's arm chords - not the
+  function rule 3 uses, and R1 has no geometry by design; (iii) R1 demotes the pair to at_grade - changes links and
+  roles, too wide.
 - Rejected P3: count the fallback share only over grade-separated fork/merge nodes. A slip lane at a junction is the same
   pavement defect as a gore; hiding it from the metric hides A1-type defects.
 - Rejected alternatives (vault G2M-037): N2 (end the interval at the secondary's stop node: re-creates defect A1 one
@@ -267,9 +280,15 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
      fork/merge-linked end is one-way and the rule separates nothing); every fork/merge-linked end shared whatever r
      (fallback 32.1 -> 63.3 %, 712 of the 778 non-link ends with r >= 0.8 become angle fallbacks); lowering the rate
      to cut fallback (tuning to the metric). The criterion stays r against `junction_open_rate` 0.5 [assumed];
-   - (c) a sample after the node with g < 0 and cos(theta) < `profile.shared_min_cos`, or the node sample failing it
-     with overlap beyond the node: the component takes the fallback with reason `angle`. `shared_min_cos` is used
-     only here.
+     (ROADS ruling P2', 2026-11-23) an interval the plan flagged `angle_junction` (2.3, node angle) is a junction
+     exactly as one by the open rate: nothing placed, no angle fallback. Since ruling 4b's "not a fork/merge for this
+     layer" applies to it as well, 15 components whose only secondary ends are flagged left the census denominator
+     (region fm components 693 -> 678); the plan's fork/merge count is unchanged. (ROADS ruling P1, 2026-11-23, design
+     (b)): a junction interval carries no angle flag, not even one a steep sample after the node set;
+   - (c) a sample after the node with g < 0 and cos(theta) < `surface.shared_min_cos`, or the node sample failing it
+     with overlap beyond the node: the component takes the fallback with reason `angle`. Since ruling P2' the node
+     sample is judged by the plan already (a flagged end is a junction), so (c) fires only for a later sample; region
+     after P2': 0 components.
    **Shape (ROADS ruling 3):** the two offset parts (the overlap part -g/cos and the d_p part) are monotone cubic
    Hermite functions through the samples, Fritsch-Carlson slopes: an interior knot takes the mean of its two secants
    when they have the same sign, else 0; per segment both slopes are limited to [0, 3] x the secant (the box inside
@@ -364,7 +383,11 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   components) and is no fallback. A cap on the landing walk was rejected (vault G2M-037).
 - I2 continuity: across every non-`Turn` link the two lane boundaries agree within `continuity_tol_mm` (a group's
   pair's outer boundaries - its hull - against the single lane's band edges; their widths sum to the single lane's
-  exactly, in integer mm).
+  exactly, in integer mm). (ROADS ruling P4a, 2026-11-23) At a way continuation the bound is max(`continuity_tol_mm`,
+  the free step at that joint) - the step the lane edges already have without a profile; the solve may not add to it
+  (the L2 principle). Correction of the ruling's premise: the three joints it was aimed at (components 27240578,
+  218483074, 544551) have a free step of 0; their step comes from profile parts that end at a non-zero value at the
+  way end (P4b), so they still fail.
 - I3 width (Q3): a lane the construction gives a width is inside [`min_lane_mm`, `max_lane_mm`], widened to include
   the lane's own free (tagged) width, except inside a taper. Lanes outside the band by their own tags are counted
   separately by the census, never as violations.

@@ -24,7 +24,8 @@
 //   SI node E N secondary primary fork|merge L|R reached nose min_gap fit_failed no_partner sec_ways prim_ways same_way rejoin
 //      rejoin_node rejoin_m sec_chain_m prim_chain_m sec_stop_node prim_stop_node sec_stop prim_stop proj_samples proj_invalid
 //      bad_projection to_junction junction_node junction_m   (R2c: stop = limit / dead_end / at_grade / partner / missing;
-//      R2d: to_junction = a chain stopped at an at-grade node before the nose)
+//      R2d: to_junction = a chain stopped at an at-grade node before the nose) cos_node_valid cos_node angle_junction (ROADS P2:
+//      the node sample's tangent cosine; angle_junction = below shared_min_cos, flagged a junction, interval kept)
 //   OI way L|R from to nodes=a,b,..   (R2c, N1 rule 3: one merged open interval of a way, stations along its refs)
 //   SW way highway length claim_start claim_end anchored lane_group truncated component; a claim is
 //      relax/offset/nose/taper/claim/boundary_diff/width_diff/relax_zero
@@ -55,7 +56,8 @@
 //   PN component node secondary clamped need_rate class_rate node_target overlap_m cos_node_valid cos_node cos_last_valid cos_last
 //      min_cos angle junction r1_class secondary_highway g_free0 open_m open_rate g_free_mean d_last d_last_loc push_coarse push_loc sec_dir n_arms single_ref
 //      (sec_dir: +1 the secondary leaves the node, -1 enters, 0 two-way; single_ref: the single arm of three directional arms carries
-//      a secondary ref 1 / not 0 / no single arm -1)   (one per live interval rule 3 saw; junction: ruling c)
+//      a secondary ref 1 / not 0 / no single arm -1) ... g_max fo_end fp_end fp_v open_junction angle_junction (ROADS P2': the
+//      junction cause, open rate (c) / the plan's node-angle flag)   (one per live interval rule 3 saw; junction: ruling c)
 //   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate over_one_m   (one per shared-overlap stretch per way)
 //   PT way highway band kind width_mm   (a counted non-parking band outside [min_lane_mm, max_lane_mm] by its own tags)
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
@@ -266,7 +268,7 @@ int run_surfaces(TileStore& store, const char* scope, const TileKey& k0, const T
     };
     for (const auto& i : plan.intervals) {
         const auto* n = node_at(i.node_id);
-        std::printf("SI %lld %.2f %.2f %lld %lld %s %c %d %.2f %.3f %d %d %s %s %d %d %lld %.0f %.0f %.0f %lld %lld %s %s %d %d %d %d %lld %.0f\n", static_cast<long long>(i.node_id),
+        std::printf("SI %lld %.2f %.2f %lld %lld %s %c %d %.2f %.3f %d %d %s %s %d %d %lld %.0f %.0f %.0f %lld %lld %s %s %d %d %d %d %lld %.0f %d %.4f %d\n", static_cast<long long>(i.node_id),
                     n ? n->position.x / 1000.0 : 0.0, n ? n->position.y / 1000.0 : 0.0, static_cast<long long>(i.secondary.way_id),
                     static_cast<long long>(i.primary.way_id), i.fork ? "fork" : "merge", i.secondary_left ? 'L' : 'R', i.reached ? 1 : 0, i.nose_m,
                     i.min_gap_m, i.fit_failed ? 1 : 0, i.no_partner ? 1 : 0, ids_text(i.secondary_ways).c_str(), ids_text(i.primary_ways).c_str(),
@@ -274,7 +276,7 @@ int run_surfaces(TileStore& store, const char* scope, const TileKey& k0, const T
                     i.secondary_chain_m, i.primary_chain_m, static_cast<long long>(i.secondary_stop_node),
                     static_cast<long long>(i.primary_stop_node), chain_stop_name(i.secondary_stop), chain_stop_name(i.primary_stop),
                     i.projection_samples, i.projection_invalid, i.bad_projection ? 1 : 0, i.to_junction ? 1 : 0,
-                    static_cast<long long>(i.junction_node), i.junction_m);
+                    static_cast<long long>(i.junction_node), i.junction_m, i.cos_node_valid ? 1 : 0, i.cos_node, i.angle_junction ? 1 : 0);
     }
     for (const auto& w : plan.ways) {
         const auto* rw = way_at(w.way_id);
@@ -715,11 +717,12 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             const std::string r1 = lane_graph_class_name(match_node_lanes(*builder, nt.node_id, rr, lg));
             int sec_dir = 9, n_arms = 0, single = -1;
             arm_info(nt.node_id, nt.secondary_way, sec_dir, n_arms, single);
-            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f %.4f %.1f %.1f %.4f %.4f %d %d %d %.4f %.2f %.2f %.4f\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
+            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f %.4f %.1f %.1f %.4f %.4f %d %d %d %.4f %.2f %.2f %.4f %d %d\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
                         static_cast<long long>(nt.secondary_way), nt.clamped ? 1 : 0, nt.need_rate, nt.class_rate, nt.node_target ? 1 : 0,
                         nt.overlap_m, nt.cos_node_valid ? 1 : 0, nt.cos_node, nt.cos_last_valid ? 1 : 0, nt.cos_last, nt.min_cos, nt.angle ? 1 : 0,
                         nt.junction ? 1 : 0, r1.c_str(), sw ? tag_of(*sw, "highway").c_str() : "?", nt.g_free0, nt.open_m, nt.open_rate, nt.g_free_mean,
-                        nt.d_last_coarse, nt.d_last_loc, nt.push_coarse, nt.push_loc, sec_dir, n_arms, single, nt.g_max, nt.fo_end, nt.fp_end, nt.fp_v);
+                        nt.d_last_coarse, nt.d_last_loc, nt.push_coarse, nt.push_loc, sec_dir, n_arms, single, nt.g_max, nt.fo_end, nt.fp_end, nt.fp_v,
+                        nt.open_junction ? 1 : 0, nt.angle_junction ? 1 : 0);
         }
         for (const auto& ss : cp.stretches) {
             const auto* sw = way_at(ss.way_id);
