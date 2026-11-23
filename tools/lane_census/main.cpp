@@ -44,7 +44,9 @@
 //      solved facing gap at its located open end minus nose_gap_m, the free gap and the primary edge shift there; the same two at
 //      the station of max_gap)
 //   PN component node secondary clamped need_rate class_rate node_target overlap_m cos_node_valid cos_node cos_last_valid cos_last
-//      min_cos angle junction r1_class secondary_highway g_free0 open_m open_rate g_free_mean d_last d_last_loc push_coarse push_loc   (one per live interval rule 3 saw; junction: ruling c)
+//      min_cos angle junction r1_class secondary_highway g_free0 open_m open_rate g_free_mean d_last d_last_loc push_coarse push_loc sec_dir n_arms single_ref
+//      (sec_dir: +1 the secondary leaves the node, -1 enters, 0 two-way; single_ref: the single arm of three directional arms carries
+//      a secondary ref 1 / not 0 / no single arm -1)   (one per live interval rule 3 saw; junction: ruling c)
 //   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate over_one_m   (one per shared-overlap stretch per way)
 //   PT way highway band kind width_mm   (a counted non-parking band outside [min_lane_mm, max_lane_mm] by its own tags)
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
@@ -69,6 +71,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <string_view>
 #include <vector>
 
@@ -312,6 +315,64 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const RoadGraphWay& a, std::int64_t v) { return a.osm_id < v; });
         return it != merged->ways.end() && it->osm_id == id ? &*it : nullptr;
     };
+    // census (ROADS, the one-way branch question): the arms at a node - each way occurrence gives an arm before and after the
+    // node; direction +1 travel leaves the node, -1 enters, 0 both ways
+    std::unordered_map<std::int64_t, std::vector<std::pair<const RoadGraphWay*, int>>> arms;
+    for (const auto& w : merged->ways) {
+        const auto b = resolve_cross_section_base(w, rr);
+        int ow = 0;
+        if (b && b->xs) ow = (b->xs->flags & kXsReversedOneway) ? -1 : (b->xs->flags & kXsOneway) ? 1 : 0;
+        for (std::size_t j = 0; j < w.node_ids.size(); ++j) {
+            if (j > 0) arms[w.node_ids[j]].push_back({&w, -ow});
+            if (j + 1 < w.node_ids.size()) arms[w.node_ids[j]].push_back({&w, ow});
+        }
+    }
+    const auto has_ref = [](const std::string& refs, const std::string& r) {
+        if (r.empty()) return false;
+        std::size_t p = 0;
+        while (p <= refs.size()) {
+            const std::size_t q = refs.find(';', p);
+            std::string t = refs.substr(p, q == std::string::npos ? std::string::npos : q - p);
+            while (!t.empty() && t.front() == ' ') t.erase(t.begin());
+            while (!t.empty() && t.back() == ' ') t.pop_back();
+            if (t == r) return true;
+            if (q == std::string::npos) break;
+            p = q + 1;
+        }
+        return false;
+    };
+    // sec_dir: the secondary's arm direction (+1/-1/0, 9 none); n_arms; single: the single arm (the one arm whose direction differs
+    // from the other two of three directional arms) carries one of the secondary's refs 1, does not 0, no single arm -1
+    const auto arm_info = [&](std::int64_t node, std::int64_t sec, int& sec_dir, int& n_arms, int& single) {
+        sec_dir = 9; n_arms = 0; single = -1;
+        const auto it = arms.find(node);
+        if (it == arms.end()) return;
+        const auto& a = it->second;
+        n_arms = static_cast<int>(a.size());
+        for (const auto& [w, d] : a) if (w->osm_id == sec) sec_dir = d;
+        if (a.size() != 3) return;
+        for (const auto& [w, d] : a) if (d == 0) return;
+        for (std::size_t k = 0; k < 3; ++k) {
+            const int d = a[k].second;
+            if (a[(k + 1) % 3].second == -d && a[(k + 2) % 3].second == -d) {
+                if (a[k].first->osm_id == sec) return;
+                const auto* sw = way_at(sec);
+                const std::string sref = sw ? tag_of(*sw, "ref") : std::string();
+                single = 0;
+                std::size_t p = 0;
+                while (p <= sref.size() && !sref.empty()) {
+                    const std::size_t q = sref.find(';', p);
+                    std::string t = sref.substr(p, q == std::string::npos ? std::string::npos : q - p);
+                    while (!t.empty() && t.front() == ' ') t.erase(t.begin());
+                    while (!t.empty() && t.back() == ' ') t.pop_back();
+                    if (has_ref(tag_of(*a[k].first, "ref"), t)) { single = 1; break; }
+                    if (q == std::string::npos) break;
+                    p = q + 1;
+                }
+                return;
+            }
+        }
+    };
     const LaneProfileSolver solver(*builder, rr, lg, sr, pr, plan);
     for (std::size_t i = 0; i < plan.components.size(); ++i) {
         const auto& c = plan.components[i];
@@ -338,11 +399,13 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         for (const auto& nt : cp.notes) {
             const auto* sw = way_at(nt.secondary_way);
             const std::string r1 = lane_graph_class_name(match_node_lanes(*builder, nt.node_id, rr, lg));
-            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f %.4f %.1f %.1f %.4f %.4f\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
+            int sec_dir = 9, n_arms = 0, single = -1;
+            arm_info(nt.node_id, nt.secondary_way, sec_dir, n_arms, single);
+            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f %.4f %.1f %.1f %.4f %.4f %d %d %d\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
                         static_cast<long long>(nt.secondary_way), nt.clamped ? 1 : 0, nt.need_rate, nt.class_rate, nt.node_target ? 1 : 0,
                         nt.overlap_m, nt.cos_node_valid ? 1 : 0, nt.cos_node, nt.cos_last_valid ? 1 : 0, nt.cos_last, nt.min_cos, nt.angle ? 1 : 0,
                         nt.junction ? 1 : 0, r1.c_str(), sw ? tag_of(*sw, "highway").c_str() : "?", nt.g_free0, nt.open_m, nt.open_rate, nt.g_free_mean,
-                        nt.d_last_coarse, nt.d_last_loc, nt.push_coarse, nt.push_loc);
+                        nt.d_last_coarse, nt.d_last_loc, nt.push_coarse, nt.push_loc, sec_dir, n_arms, single);
         }
         for (const auto& ss : cp.stretches) {
             const auto* sw = way_at(ss.way_id);
