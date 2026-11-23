@@ -350,7 +350,7 @@ bool apply_length_budget(WayProfile& p) {
     for (const auto& w : p.width) for (const auto& q : w) scan(q);
     bool ramp_amount = false;
     const auto scan_ramp = [&](const ProfilePart& q) {
-        if (!anchored(q)) return;
+        if (!anchored(q) || q.transition) return false;
         // the part's reach: up to the zero knot that closes its last nonzero one (a tail of zero knots takes nothing out;
         // Fritsch-Carlson gives it slope 0, so it stays exactly 0 wherever rule 4 moves it)
         double far = 0;
@@ -361,15 +361,18 @@ bool apply_length_budget(WayProfile& p) {
             else if (far < 0) far = dist(q, k.s_m);
         }
         if (far < 0) far = dist(q, q.end == 0 ? q.f.knots.back().s_m : q.f.knots.front().s_m);
-        if (far <= data[q.end] + 1e-9) return;
-        if (q.read) return;
+        if (far <= data[q.end] + 1e-9) return false;
+        if (q.read) return false;
         double lo = q.f.knots.front().v_m, hi = lo;
         for (const auto& k : q.f.knots) { lo = std::min(lo, k.v_m); hi = std::max(hi, k.v_m); }
-        if (hi - lo <= 1e-9) return;   // takes nothing out
+        if (hi - lo <= 1e-9) return false;   // takes nothing out
         need[q.end] = std::max(need[q.end], far);
         ramp_amount = true;
+        return true;
     };
-    for (const auto& q : p.offset) scan_ramp(q);
+    std::vector<std::size_t> facing[2];   // ROADS ruling U1: the rule-3 offset parts with a ramp beyond their end's D
+    for (std::size_t i = 0; i < p.offset.size(); ++i)
+        if (scan_ramp(p.offset[i]) && p.offset[i].rule == ProfileRule::Secondary) facing[p.offset[i].end].push_back(i);
     for (const auto& w : p.width) for (const auto& q : w) scan_ramp(q);
     const double avail = L - data[0] - data[1];
     if (avail < -1e-9) return false;
@@ -407,8 +410,67 @@ bool apply_length_budget(WayProfile& p) {
         replaced = true;
     }
     if (replaced) return apply_length_budget(p);
+    // ROADS ruling U1 (2026-11-23): facing ramps on one way join into one transition. When both ends carry a rule-3 offset ramp
+    // beyond their data stretch, each end keeps its data up to its D and the two ramps (each to 0) become one Hermite from
+    // (D0, v0, d0) to (L - D1, v1, d1) across the room between them: every facing part keeps its knots before its D, takes a knot
+    // at D (its value there, its slope scaled so the summed end slope is the data stretch's, bounded 0..3 x the transition secant,
+    // 0 on a sign mismatch) and a zero knot at the other D. The parts' Hermites over the same interval add to the one transition.
+    // It is not compressed (I4 (i) against the K1 limit judges it); the remaining ramps take the budget again without it.
+    if (!facing[0].empty() && !facing[1].empty()) {
+        // a smooth-step part (a rule-3 end ramp without data) becomes the Hermite of the same curve first: road_smooth_step is
+        // quadratic on each half of a segment, so knots at its ends (slope 0) and its midpoint (half the rise, slope 2 x the
+        // secant) reproduce it exactly
+        for (int e = 0; e < 2; ++e)
+            for (const auto i : facing[e]) {
+                auto& f = p.offset[i].f;
+                if (f.kind == KnotKind::Hermite) continue;
+                std::vector<ProfileKnot> kn;
+                for (std::size_t k = 0; k < f.knots.size(); ++k) {
+                    kn.push_back({f.knots[k].s_m, f.knots[k].v_m, 0.0});
+                    if (k + 1 < f.knots.size() && f.knots[k + 1].s_m > f.knots[k].s_m) {
+                        const auto& a = f.knots[k]; const auto& b = f.knots[k + 1];
+                        kn.push_back({0.5 * (a.s_m + b.s_m), 0.5 * (a.v_m + b.v_m), 2.0 * (b.v_m - a.v_m) / (b.s_m - a.s_m)});
+                    }
+                }
+                f.knots = std::move(kn);
+                f.kind = KnotKind::Hermite;
+            }
+        const double s0 = data[0], s1 = L - data[1];   // avail > 0: the data stretches do not meet
+        double v[2] = {0, 0}, dsum[2] = {0, 0};
+        for (int e = 0; e < 2; ++e)
+            for (const auto i : facing[e]) {
+                const auto& q = p.offset[i];
+                const double sD = e == 0 ? s0 : s1;
+                v[e] += q.f.at(sD);
+                dsum[e] += q.f.slope_at_or_knot(sD);
+            }
+        const double sec = (v[1] - v[0]) / (s1 - s0);
+        double kf[2];
+        for (int e = 0; e < 2; ++e) {
+            double bnd = dsum[e];
+            if (!((bnd > 0.0 && sec > 0.0) || (bnd < 0.0 && sec < 0.0))) bnd = 0.0;
+            else bnd = sec > 0.0 ? std::min(bnd, 3.0 * sec) : std::max(bnd, 3.0 * sec);
+            kf[e] = dsum[e] != 0.0 ? bnd / dsum[e] : 0.0;
+        }
+        for (int e = 0; e < 2; ++e)
+            for (const auto i : facing[e]) {
+                auto& q = p.offset[i];
+                const double sD = e == 0 ? s0 : s1;
+                const double vv = q.f.at(sD);
+                const double dd = std::trunc(q.f.slope_at_or_knot(sD) * kf[e] * 1e9) / 1e9;
+                std::vector<ProfileKnot> kn;
+                for (const auto& k : q.f.knots) if (dist(q, k.s_m) < data[e] - 1e-12) kn.push_back(k);
+                kn.push_back({sD, vv, dd});
+                kn.push_back({e == 0 ? s1 : s0, 0.0, 0.0});
+                std::sort(kn.begin(), kn.end(), [](const ProfileKnot& a, const ProfileKnot& b) { return a.s_m < b.s_m; });
+                q.f.knots = std::move(kn);
+                q.ramp_shift = 0;
+                q.transition = true;
+            }
+        return apply_length_budget(p);
+    }
     const auto scale = [&](ProfilePart& q) {
-        if (!anchored(q) || q.read) return;
+        if (!anchored(q) || q.read || q.transition) return;
         const double D = data[q.end];
         for (auto& k : q.f.knots) {
             const double x = dist(q, k.s_m);

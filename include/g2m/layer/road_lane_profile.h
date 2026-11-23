@@ -101,6 +101,9 @@ struct ProfilePart {
     // rule 3 offset parts: the ramp-out's class shift (taper.shift_m_per_m) and nose_step_m; rule 4 replaces a data tail it would
     // compress by that ramp-out (ROADS ruling T3) and then clears ramp_shift (0: nothing to replace)
     double ramp_shift = 0, ramp_step = 0;
+    // rule 4 (ROADS ruling U1): a rule-3 offset part whose ramp-out became its share of the one transition between the two ends'
+    // data stretches; rule 4 neither counts nor scales it again
+    bool transition = false;
     bool read = false;                 // a width part rule 3 has read on a secondary leg: rule 4 never moves it again (ROADS item 3)
     friend bool operator==(const ProfilePart&, const ProfilePart&) = default;
 };

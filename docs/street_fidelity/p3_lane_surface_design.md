@@ -345,7 +345,24 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    failing 61 -> 55 of 679 (8.98 % -> 8.11 %); I4 -> none for 2630538876, 30433025, 41819026, 507713, 557971,
    392776649, 60296132, 612414630 (24639450 stays I4, -3.29 -> -0.006). Known cost: 36687472 none -> I4 (-0.036) and
    61153424 none -> I1 (-0.024) - the uncompressed ramp-out reaches farther than the compressed tail did and leaves
-   the other end's ramp less room. (Rejected, ROADS ruling T2: ending the d_p data before the primary chain crosses a
+   the other end's ramp less room. **Facing ramps on one way join into one transition (ROADS ruling U1, 2026-11-23).**
+   On a way where rule 4 gives f < 1 (after T3) and both ends carry a rule-3 offset ramp beyond their data stretch, each
+   end keeps its data up to its D, and the ramps (each to 0) become one Hermite from (D0, v0, d0) to (L - D1, v1, d1)
+   across the room between them: every facing part keeps its knots before its D, takes a knot at D (its value there; its
+   slope scaled so the summed end slope is the data stretch's, bounded 0..3 x the transition secant, 0 on a sign mismatch,
+   rounded to 1e-9) and a zero knot at the other D; the parts' Hermites over that interval add to the one transition. It
+   is not compressed - I4 (i) against the K1 limit judges it - and the remaining ramps take the budget again without it.
+   A rule-3 end ramp without data (smooth-step kind) joins as the Hermite of the same curve: road_smooth_step is quadratic
+   on each half of a segment, so knots at its ends (slope 0) and its midpoint (half the rise, slope 2 x the secant)
+   reproduce it exactly. D0 >= L - D1 cannot occur here (rule 4 fails `length` first); one-ended ways and width parts are
+   unchanged. Dependency: the two ends of a way are solved together only when they are in one component. J2b merges two
+   components whose live part supports overlap on a way and solves them again, so facing ramps whose reaches overlap are
+   always in one solve; ramps of two components that stay separate do not overlap and U1 does not apply to them.
+   Region home-r1: 29 ways joined; failing 55 -> 47 of 678 (8.11 % -> 6.93 %), I4 22 -> 14: I4 -> none for
+   2143265242, 2143265244, 2182503165, 287166695, 534709906, 558124, 629119545 and T3's 36687472 (plus the non-fm
+   1645509674, 469937065); no class worse. Smallest passing margins left: 298171944 I4 0.084 (was 0.105), 53192712 I4
+   0.115 (0.160). Restricted to Hermite parts the rule joined 16 ways and cured none: on 9 of the 10 named ways one end's
+   ramp is a data-less smooth-step part. (Rejected, ROADS ruling T2: ending the d_p data before the primary chain crosses a
    node of degree >= 3. Region: 10 intervals capped, failing 61 -> 60, one component net; 557971 I4 -> shear (I1/I5
    -5.62): the overlap part carries a step mirroring the d_p step at the same station (-6.04 against +5.90), which
    cancel in the sum - capping only d_p leaves the overlap step standing, so it would have to cap both; 471124

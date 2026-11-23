@@ -38,6 +38,8 @@
 //   SA35 one part per leg                                                              -> T1 fails (the held end values double-count)
 // ROADS ruling T3, 2026-11-23 (pointwise data is never compressed):
 //   SA36 rule 4 compresses the data tail beyond D (no ramp-out replacement)           -> T3 fails (data knots beyond D, scaled)
+// ROADS ruling U1, 2026-11-23 (facing ramps on one way join into one transition):
+//   SA37 the two ramp-outs each to 0, scaled by rule 4 (no transition)                -> U1 fails (c(s) dips toward 0 between the stretches)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -1097,4 +1099,84 @@ TEST_CASE("T3 lane profile: rule 4 replaces a data tail beyond D by the class ra
         CHECK(v >= -1e-12);
         prev = v;
     }
+}
+
+// ROADS ruling U1 (2026-11-23): a 20 m way with a rule-3 data stretch at each end (fork at station 0: -1.5 m over 4 m; merge at
+// 20: -0.9 m over the last 4 m). The two class ramp-outs (60 m and 36 m) do not fit; rule 4 joins them into one transition from
+// (4, v0) to (16, v1): c(s) runs monotone between the two values, uncompressed. Opposite signs: one transition through 0. One end
+// only: unchanged (the ramp-out is scaled by f as before, no transition).
+namespace {
+WayProfile u1_way(double v0, double v1, bool both) {
+    WayProfile w;
+    w.way_id = 1;
+    w.length_m = 20.0;
+    ProfilePart a;
+    a.rule = ProfileRule::Secondary; a.end = 0; a.data_m = 4.0; a.block_m = 4.0; a.ramp_shift = 20.0; a.ramp_step = 5.0;
+    const double ra = std::max(2.0 * std::abs(v0) * 20.0, 5.0);
+    a.f = monotone_hermite({{0.0, v0, 0.0}, {2.0, v0, 0.0}, {4.0, v0, 0.0}, {4.0 + ra, 0.0, 0.0}}, 0.0, 0.0);
+    w.offset.push_back(a);
+    if (both) {
+        ProfilePart b;
+        b.rule = ProfileRule::Secondary; b.end = 1; b.data_m = 16.0; b.block_m = 16.0; b.ramp_shift = 20.0; b.ramp_step = 5.0;
+        const double rb = std::max(2.0 * std::abs(v1) * 20.0, 5.0);
+        b.f = monotone_hermite({{16.0 - rb, 0.0, 0.0}, {16.0, v1, 0.0}, {18.0, v1, 0.0}, {20.0, v1, 0.0}}, 0.0, 0.0);
+        w.offset.push_back(b);
+    } else {
+        ProfilePart r;   // a Relax ramp at end 1 so that rule 4 has to compress
+        r.rule = ProfileRule::Relax; r.end = 1;
+        r.f = monotone_hermite({{0.0, 0.0, 0.0}, {20.0, 0.6, 0.0}}, 0.0, 0.0);
+        w.offset.push_back(r);
+    }
+    return w;
+}
+}
+
+TEST_CASE("U1 lane profile: facing ramps on one way join into one transition", "[layer][lane_profile][roads]") {
+    for (const auto& [v0, v1] : {std::pair{-1.5, -0.9}, std::pair{-1.5, 0.9}}) {
+        auto w = u1_way(v0, v1, true);
+        REQUIRE(apply_length_budget(w));
+        CAPTURE(v0, v1, w.scale_start, w.scale_end);
+        for (const auto& q : w.offset) CHECK(q.transition);
+        CHECK(std::abs(w.offset_m(4.0) - v0) < 1e-12);
+        CHECK(std::abs(w.offset_m(16.0) - v1) < 1e-12);
+        CHECK(std::abs(w.offset_m(1.0) - v0) < 1e-12);      // the data stretches keep their values
+        CHECK(std::abs(w.offset_m(19.0) - v1) < 1e-12);
+        double prev = w.offset_m(4.0), peak = 0;
+        for (double s = 4.05; s <= 16.0 + 1e-9; s += 0.05) {   // one transition: monotone from v0 to v1
+            const double c = w.offset_m(s);
+            CHECK(c >= prev - 1e-12);
+            peak = std::max(peak, std::abs(w.offset_slope(s)));
+            prev = c;
+        }
+        CHECK(std::abs(peak - 1.5 * std::abs(v1 - v0) / 12.0) < 1e-6);   // a zero-slope cubic over the 12 m of room
+    }
+    {   // a rule-3 end ramp without data (smooth-step kind) at end 0 joins too: it becomes the Hermite of the same curve, so its
+        // values inside end 0's data stretch are unchanged, and it is part of the one transition
+        auto w = u1_way(-1.5, -0.9, true);
+        ProfilePart s;
+        s.rule = ProfileRule::Secondary; s.end = 0;
+        s.f.kind = KnotKind::Step;
+        s.f.knots = {{0.0, -0.8, 0.0}, {30.0, 0.0, 0.0}};
+        const KnotFunction before = s.f;
+        w.offset.push_back(s);
+        REQUIRE(apply_length_budget(w));
+        const auto& q = w.offset.back();
+        CHECK(q.transition);
+        CHECK(q.f.kind == KnotKind::Hermite);
+        for (double x = 0.0; x <= 4.0 + 1e-9; x += 0.25) CHECK(std::abs(q.f.at(x) - before.at(x)) < 1e-9);   // the knot slope at D is rounded to 1e-9
+        const double c0 = w.offset_m(4.0), c1 = w.offset_m(16.0);
+        CHECK(std::abs(c1 - (-0.9)) < 1e-12);
+        double prev = c0;
+        for (double x = 4.05; x <= 16.0 + 1e-9; x += 0.05) {   // one transition, monotone
+            const double c = w.offset_m(x);
+            CHECK(c >= prev - 1e-12);
+            prev = c;
+        }
+    }
+    auto one = u1_way(-1.5, 0.0, false);
+    REQUIRE(apply_length_budget(one));
+    CAPTURE(one.scale_start, one.scale_end);
+    CHECK_FALSE(one.offset[0].transition);
+    CHECK(one.scale_start < 1.0);
+    CHECK(std::abs(one.offset[0].f.knots.back().s_m - (4.0 + 60.0 * one.scale_start)) < 1e-9);   // scaled as before
 }
