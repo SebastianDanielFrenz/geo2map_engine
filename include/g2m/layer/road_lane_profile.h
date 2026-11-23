@@ -340,6 +340,10 @@ double i2_joint_margin(double ctol, double free_step, double solved_step) noexce
 // max(overlap_tol, the free overlap of the same sample pair) for a pair off every shared interval - the fallback serves the free
 // overlap, the solve may not add to it. A pair on the chains of a live shared interval keeps the strict overlap_tol.
 double i1_pair_margin(double overlap_tol, double free_overlap, double solved_overlap, bool shared_pair) noexcept;
+// The station rule of a shared pair (ROADS ruling X2, 2026-11-23): a sample is on a live shared interval only if its chain
+// distance from the interval's node is within the interval's reach (the node to the end of its last part on the secondary
+// chain, ramp-out included); a V2 shared pair has both stations in reach. Chain membership alone is not enough.
+bool i1_station_in_reach(double chain_distance_m, double reach_m) noexcept;
 // I5 at one station dd of a live landing (ROADS ruling M2, 2026-11-23): the margin of the solved facing gap g against
 // [-tol, upper]. upper = nose_gap_m + nose_gap_excess_max_m at a reached nose's located station `open` and at the stations within one
 // nose_step_m before it (open - nose_step_m <= dd <= open); further back, or with no reached nose, upper = nose_gap_m + tol.

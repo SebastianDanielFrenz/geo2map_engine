@@ -26,6 +26,9 @@
 //   SA29 the bound back to ctol only   -> P4a fails (a free 0.5 m step with a neutral solve falls back)
 // ROADS ruling V2, 2026-11-23 (I1 off shared intervals bounded by max(overlap_tol, free overlap)):
 //   SA38 the bound back to overlap_tol for every pair   -> V2 fails (a free 0.95 m overlap with a neutral solve falls back)
+// ROADS ruling X2, 2026-11-23 (a shared pair = both stations inside the interval's reach):
+//   SA41 i1_station_in_reach always true (shared = chain membership, the V2 rule)   -> X2 fails (the free 0.6 m overlap at 40 m
+//        beyond the 30 m reach falls back)
 // ROADS ruling W1, 2026-11-23 (rule 2 measures c0 without the other end's compressible parts):
 //   SA39 the old c0 (every part of the current profile)   -> W1 fails (I2 -0.536 at the group joint, the far ramp's value)
 //   SA40 rule 2's width deltas against every part of the current profile   -> W1 width fails (I2 -0.302 at the group joint)
@@ -913,6 +916,22 @@ TEST_CASE("V2 lane profile: an I1 pair off every shared interval is bounded by m
     // a pair on the chains of a live shared interval stays strict (ROADS: the strict path stays strict)
     CHECK(std::abs(i1_pair_margin(otol, 2.3, 2.3, true) - (otol - 2.3)) < 1e-12);
     CHECK(i1_pair_margin(otol, 2.3, 2.3, true) < 0.0);
+}
+
+TEST_CASE("X2 lane profile: a chain pair is on a shared interval only at stations inside the interval's reach (ROADS ruling X2)", "[layer][lane_profile][roads]") {
+    // A chain pair of a live interval whose last part (ramp-out included) ends 30 m from the node. The same free = solved
+    // overlap of 0.6 m at 40 m (beyond the reach: the V2 bound max(otol, free) applies) passes, at 20 m (inside: strict) fails.
+    const double otol = 0.05, reach = 30.0, ov = 0.6;
+    const auto margin_at = [&](double dist) {
+        const bool shared = i1_station_in_reach(dist, reach) && i1_station_in_reach(dist, reach);
+        return i1_pair_margin(otol, ov, ov, shared);
+    };
+    CHECK(margin_at(40.0) >= 0.0);
+    CHECK(margin_at(20.0) < 0.0);
+    CHECK(std::abs(margin_at(20.0) - (otol - ov)) < 1e-12);
+    CHECK(i1_station_in_reach(30.0, reach));                // the end of the ramp-out is still in reach
+    CHECK(!i1_station_in_reach(30.001, reach));
+    CHECK(!(i1_station_in_reach(40.0, reach) && i1_station_in_reach(5.0, reach)));   // one station out: not a shared pair
 }
 
 TEST_CASE("P2' lane profile: an interval the plan flagged by its node angle is a junction - nothing placed, no angle fallback", "[layer][lane_profile][roads]") {

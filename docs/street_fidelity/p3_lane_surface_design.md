@@ -227,8 +227,8 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    compress (rule-2 ramps, rule-3 class ramp-outs, end ramps: an anchored part that is no transition and no read part,
    beyond its own data stretch). On a way shorter than such a ramp the ramp still carries a value at this end before
    rule 4; measured against it, the node's parts compensated a value rule 4 then removes, and the joint moved by exactly
-   that value (all five split groups of V3). Pointwise data parts and transitions stay in. The ruling named c0; the width
-   deltas follow the same principle (with c0 alone two continuations got worse, I2 -0.21 -> -0.43 and -0.18 -> -0.36,
+   that value (all five split groups of V3). Pointwise data parts and transitions stay in. The width deltas are part of
+   ruling W1 (ROADS accepted them on the same principle; with c0 alone two continuations got worse, I2 -0.21 -> -0.43 and -0.18 -> -0.36,
    because the width deltas still compensated the far width ramps). Region box (home-2026-09r1), against V2: fm I2
    8 -> 1 (295710017, -0.001 mm rounding), non-fm I2 cured in 13 components (60469452 and fm 507110 now report their old I4 failure), nothing fails anew; falling margins that
    still pass: 27422154 I4 0.0928 -> 0.0923, 544620 I4 0.1118 -> 0.1048, 1949135149 I5 0.2545 -> 0.2500; 560732 I4
@@ -456,6 +456,12 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   overlaps beyond `overlap_tol_mm` (the map gap R2 leaves): region 12 pairs in 11 components. Region: fm I1 9 -> 8
   (586611 cured; the other fm I1 are chain pairs, strict by the ruling, or overlaps the solve creates), 9 non-fm
   components cured, nothing worse. Rejected: the same bound for chain pairs (fm I1 9 -> 6) - the strict path stays strict.
+  (X2, ROADS ruling 2026-11-23) "On a shared interval" is a property of the STATION, not of chain membership: a sample
+  pair is a shared pair only if both stations lie inside the interval's reach on their ways - the chain distance from the
+  node to the end of the interval's last part on the secondary chain, ramp-out included, the same distance on both chains
+  (`i1_station_in_reach`). Outside the reach the V2 bound applies. Region: fm I1 8 -> 6 (277649146: the failing sample
+  lies 3.2 m beyond the ramp-out end; 69360770: 147 m from the interval, at two dead forks), plus non-fm 586617;
+  free = solved at all three, nothing worse; `free_overlap_pairs` 12 in 11 -> 16 in 14 components.
   (d) The outer bands of a landing (ROADS ruling Q2, 2026-11-23) are counted, not checked: a landed stretch whose outer
   non-counted band overlaps the through way's is reported (census `outer_overlap_landings`, region 54 landings in 50
   components) and is no fallback. A cap on the landing walk was rejected (vault G2M-037).

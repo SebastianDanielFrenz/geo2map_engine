@@ -250,6 +250,7 @@ double i2_joint_margin(double ctol, double free_step, double solved_step) noexce
 double i1_pair_margin(double overlap_tol, double free_overlap, double solved_overlap, bool shared_pair) noexcept {
     return (shared_pair ? overlap_tol : std::max(overlap_tol, free_overlap)) - solved_overlap;
 }
+bool i1_station_in_reach(double chain_distance_m, double reach_m) noexcept { return chain_distance_m <= reach_m + 1e-9; }
 double i5_station_margin(const SurfacePlanRules& rules, double tol, double g, double dd, double open, bool reached) noexcept {
     const bool near_nose = reached && dd >= open - static_cast<double>(rules.nose_step_m) - 1e-9;
     const double upper = rules.nose_gap_m + (near_nose ? rules.nose_gap_excess_max_m : tol);
@@ -2253,6 +2254,8 @@ struct LaneProfileSolver::Impl {
             }
         };
         std::map<std::pair<std::int64_t, std::int64_t>, std::vector<std::pair<double, double>>> chain_skip;
+        struct ReachLeg { double s0, from_m, reach; bool leaves; };
+        std::map<std::pair<std::int64_t, std::int64_t>, std::vector<ReachLeg>> chain_reach;   // ruling X2
         for (const SharedInterval* si : intervals_of(c)) {
             const auto& S = si->secondary_legs;
             const auto& P = si->primary_legs;
@@ -2275,7 +2278,47 @@ struct LaneProfileSolver::Impl {
                     }
                 }
             }
+            // ROADS ruling X2: the interval's reach = the chain distance from the node to the end of its last part (ramp-out
+            // included) on the secondary chain; the same distance on both chains. A V2 shared pair has both stations inside it.
+            double reach = 0;
+            for (const auto& lx : S) {
+                const WayData& d = way(lx.way_id);
+                if (!d.ok) continue;
+                const WayProfile* wp = nullptr;
+                for (const auto& x : cp.ways) if (x.way_id == lx.way_id) { wp = &x; break; }
+                if (!wp) continue;
+                const double s0 = node_station(d, lx.ref);
+                const auto take = [&](const std::vector<ProfilePart>& v) {
+                    for (const auto& q : v) {
+                        if (q.rule != ProfileRule::Secondary || q.node_id != si->node_id) continue;
+                        for (const auto& k : q.f.knots) reach = std::max(reach, lx.from_m + (lx.leaves ? k.s_m - s0 : s0 - k.s_m));
+                    }
+                };
+                take(wp->offset);
+                for (const auto& w : wp->width) take(w);
+            }
+            for (int side = 0; side < 2; ++side) {
+                const auto& X = side == 0 ? S : P;
+                const auto& Y = side == 0 ? P : S;
+                for (const auto& lx : X) {
+                    if (!(reach > lx.from_m)) continue;
+                    const WayData& d = way(lx.way_id);
+                    if (!d.ok) continue;
+                    const double s0 = node_station(d, lx.ref);
+                    for (const auto& ly : Y)
+                        if (lx.way_id != ly.way_id) chain_reach[{lx.way_id, ly.way_id}].push_back({s0, lx.from_m, reach, lx.leaves});
+                }
+            }
         }
+        const auto in_reach = [&](std::int64_t x, std::int64_t y, double st) {
+            const auto it = chain_reach.find({x, y});
+            if (it == chain_reach.end()) return false;
+            for (const auto& r : it->second) {
+                if (r.leaves ? st < r.s0 - 1e-9 : st > r.s0 + 1e-9) continue;   // behind the node on this way
+                if (i1_station_in_reach(r.from_m + std::abs(st - r.s0), r.reach)) return true;
+            }
+            return false;
+        };
         std::vector<std::vector<std::pair<double, double>>> skips(cp.ways.size());
         std::vector<char> have_skip(cp.ways.size());
         std::vector<std::pair<std::int64_t, std::int64_t>> free_pairs;
@@ -2324,7 +2367,7 @@ struct LaneProfileSolver::Impl {
                     const double f1 = (a.x - fal * a.sn - q.x) * -q.sn + (a.y + fal * a.cs - q.y) * q.cs;
                     const double f2 = (a.x - far * a.sn - q.x) * -q.sn + (a.y + far * a.cs - q.y) * q.cs;
                     const double ov_free = std::min(std::max(f1, f2), fbl) - std::max(std::min(f1, f2), fbr);
-                    const bool shared_pair = chain_skip.count({pa.way_id, pb.way_id}) > 0 || chain_skip.count({pb.way_id, pa.way_id}) > 0;
+                    const bool shared_pair = in_reach(pa.way_id, pb.way_id, s) && in_reach(pb.way_id, pa.way_id, q.s);
                     if (!shared_pair && ov_free > otol)
                         free_pairs.emplace_back(std::min(pa.way_id, pb.way_id), std::max(pa.way_id, pb.way_id));
                     const double i1m = i1_pair_margin(otol, ov_free, ov, shared_pair);
