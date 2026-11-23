@@ -36,14 +36,14 @@
 //   --profiles (R3, design 2.4): the --surfaces graph and plan, then LaneProfileSolver::solve per component:
 //   PC id ways nodes fallback fork_merge intervals rate_clamped max_knots split_exact i1_rate m1..m5 (margin, "-" unmeasured)
 //      w1..w5 (worst way per invariant) shear (shear margin, "-" no shared-overlap stretch) junctions (intervals with outcome junction)
-//      tangled (lanes in no group, rule 2) t1..t5 (where the worst value came from, InvariantReport::worst_tag)
+//      tangled (lanes in no group, rule 2) t1..t5 (where the worst value came from, InvariantReport::worst_tag) s1..s5 (station of it on the worst way)
 //   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
 //   PL component node secondary primary fork|merge live node_valid gap_node centre gap_valid min_gap open max_gap invalid rate_clamped
 //      nose_valid nose_residual nose_free nose_dshift max_gap_at max_gap_free max_gap_dshift   (ruling I5 (ii): a reached nose's
 //      solved facing gap at its located open end minus nose_gap_m, the free gap and the primary edge shift there; the same two at
 //      the station of max_gap)
 //   PN component node secondary clamped need_rate class_rate node_target overlap_m cos_node_valid cos_node cos_last_valid cos_last
-//      min_cos angle junction r1_class secondary_highway g_free0 open_m open_rate   (one per live interval rule 3 saw; junction: ruling c)
+//      min_cos angle junction r1_class secondary_highway g_free0 open_m open_rate g_free_mean   (one per live interval rule 3 saw; junction: ruling c)
 //   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate over_one_m   (one per shared-overlap stretch per way)
 //   PT way highway band kind width_mm   (a counted non-parking band outside [min_lane_mm, max_lane_mm] by its own tags)
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
@@ -61,6 +61,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -72,6 +74,9 @@
 using namespace g2m;
 
 namespace {
+// census only: --profile-rules FILE replaces the builtin lane profile rules (a sensitivity run reads its own copy of the rules file)
+LaneProfileRules g_profile_rules;
+bool g_profile_rules_set = false;
 Result<RoadGraph> derive_graph(TileStore& store, const char* scope, const TileKey& key) {
     RoadGraphDeriver deriver;
     std::vector<InputTile> inputs;
@@ -299,7 +304,7 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
     const RoadRules& rr = builtin_road_rules_de();
     const LaneGraphRules& lg = builtin_lane_graph_rules_de();
     const SurfacePlanRules& sr = builtin_surface_plan_rules_de();
-    const LaneProfileRules& pr = builtin_lane_profile_rules_de();
+    const LaneProfileRules& pr = g_profile_rules_set ? g_profile_rules : builtin_lane_profile_rules_de();
     const auto plan = plan_road_surfaces(*builder, rr, lg, sr);
     std::fprintf(stderr, "graph: %zu nodes, %zu ways, %zu components\n", merged->nodes.size(), merged->ways.size(), plan.components.size());
     const auto way_at = [&](std::int64_t id) -> const RoadGraphWay* {
@@ -320,9 +325,10 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         }
         char shear[32] = "-";
         if (r.shear_measured) std::snprintf(shear, sizeof shear, "%.4f", r.shear_margin);
-        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
+        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d %.1f %.1f %.1f %.1f %.1f\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
                     profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
-                    r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions, cp.tangled, r.worst_tag[0], r.worst_tag[1], r.worst_tag[2], r.worst_tag[3], r.worst_tag[4]);
+                    r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions, cp.tangled, r.worst_tag[0], r.worst_tag[1], r.worst_tag[2], r.worst_tag[3], r.worst_tag[4],
+                    r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4]);
         for (const auto& p : cp.ways) {
             const auto* rw = way_at(p.way_id);
             std::printf("PW %lld %s %lld %.5f %zu %.4f %.4f\n", static_cast<long long>(p.way_id), rw ? tag_of(*rw, "highway").c_str() : "?",
@@ -331,10 +337,10 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         for (const auto& nt : cp.notes) {
             const auto* sw = way_at(nt.secondary_way);
             const std::string r1 = lane_graph_class_name(match_node_lanes(*builder, nt.node_id, rr, lg));
-            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
+            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f %.4f\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
                         static_cast<long long>(nt.secondary_way), nt.clamped ? 1 : 0, nt.need_rate, nt.class_rate, nt.node_target ? 1 : 0,
                         nt.overlap_m, nt.cos_node_valid ? 1 : 0, nt.cos_node, nt.cos_last_valid ? 1 : 0, nt.cos_last, nt.min_cos, nt.angle ? 1 : 0,
-                        nt.junction ? 1 : 0, r1.c_str(), sw ? tag_of(*sw, "highway").c_str() : "?", nt.g_free0, nt.open_m, nt.open_rate);
+                        nt.junction ? 1 : 0, r1.c_str(), sw ? tag_of(*sw, "highway").c_str() : "?", nt.g_free0, nt.open_m, nt.open_rate, nt.g_free_mean);
         }
         for (const auto& ss : cp.stretches) {
             const auto* sw = way_at(ss.way_id);
@@ -382,6 +388,14 @@ int main(int argc, char** argv) {
         else if (a == "--wide-lanes") wide = true;
         else if (a == "--surfaces") surfaces = true;
         else if (a == "--profiles") profiles = true;
+        else if (a == "--profile-rules" && i + 1 < argc) {
+            std::ifstream in(argv[++i], std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (text.empty()) { std::cerr << "cannot read " << argv[i] << "\n"; return 1; }
+            const auto loaded = load_lane_profile_rules(std::as_bytes(std::span(text.data(), text.size())));
+            if (!loaded) { std::cerr << "profile rules: " << loaded.error().message << "\n"; return 1; }
+            g_profile_rules = *loaded; g_profile_rules_set = true;
+        }
         else if (a == "--geom-box" && i + 4 < argc) { for (int k = 0; k < 4; ++k) gbox[k] = std::atof(argv[i + 1 + k]); i += 4; geom = true; }
         else { std::cerr << "usage: g2m_lane_census --store DIR --scope SCOPE [--box E0 N0 E1 N1] [--node ID]... [--quiet]\n"; return 1; }
     }

@@ -926,6 +926,7 @@ struct LaneProfileSolver::Impl {
         bool angle = false;
         bool junction = false;             // ROADS ruling 4b: nothing was placed
         double g_free0 = 0, open_m = -1, open_rate = 0;   // ROADS ruling (c), see IntervalNote
+        double g_free_mean = 0;            // census: the mean free gap over the valid samples up to the open end
         std::vector<ComponentProfile::SharedStretch> stretches;
     };
     // Rule 3 for one live interval (design 2.4, ruling A). At every sample d (nose_step_m apart, node to open end) with the free facing
@@ -1007,6 +1008,7 @@ struct LaneProfileSolver::Impl {
         out.g_free0 = ga0.valid ? ga0.g_free : 0.0;
         bool crossed = !(ga0.valid && ga0.g_free < 0);
         double prev_d = 0, prev_g = out.g_free0;
+        int n_free = 0;
         // ROADS ruling I5 (ii): the open end is located, not quantised; when it lies between two nose_step_m samples it is a sample
         // (and a knot) of its own
         std::vector<double> stations;
@@ -1014,6 +1016,7 @@ struct LaneProfileSolver::Impl {
         if (stations.empty() || si.secondary_open_m - stations.back() > 1e-9) stations.push_back(si.secondary_open_m);
         for (const double dd : stations) {
             const GapAt ga = gap_at(si, pc, dd, pr);
+            if (ga.valid) { out.g_free_mean += ga.g_free; ++n_free; }
             if (!crossed && ga.valid && dd > 0.0) {
                 if (ga.g_free >= 0) {
                     crossed = true;
@@ -1043,6 +1046,7 @@ struct LaneProfileSolver::Impl {
             ds.push_back(dd); vo.push_back(o); vp.push_back(p);
             last_o = o; last_p = p;
         }
+        if (n_free > 0) out.g_free_mean /= n_free;
         if (ds.empty()) return out;
         // ROADS ruling Q1 (replaces 4b): no overlap beyond the node sample (g >= 0 at every sample after d = 0) - a junction whatever
         // theta(0) and whatever the source of c(0); nothing placed, the plain end keeps its lane-linked c(0) (rule3_decay). 4c: overlap
@@ -1307,7 +1311,7 @@ struct LaneProfileSolver::Impl {
             nt.min_cos = o.min_cos;
             nt.angle = o.angle;
             nt.junction = o.junction;
-            nt.g_free0 = o.g_free0; nt.open_m = o.open_m; nt.open_rate = o.open_rate;
+            nt.g_free0 = o.g_free0; nt.open_m = o.open_m; nt.open_rate = o.open_rate; nt.g_free_mean = o.g_free_mean;
             if (o.angle) angle = true;
             cp.notes.push_back(nt);
             for (auto& x : o.stretches) cp.stretches.push_back(x);
@@ -1402,7 +1406,7 @@ struct LaneProfileSolver::Impl {
                 const double lo = std::min(static_cast<double>(rules.min_lane_mm) / 1000.0, fw), hi = std::max(static_cast<double>(rules.max_lane_mm) / 1000.0, fw);
                 for (double s = 0.0; s <= d.length; s += 1.0) {
                     const double w = p.band_width_m(band, s);
-                    wr.note(0, otol + w, p.way_id, s);
+                    wr.note(0, otol + w, p.way_id, s, 1);
                     if (!p.in_taper(band, s)) wr.note(2, std::min(w - lo, hi - w), p.way_id, s);
                 }
             }
@@ -1471,7 +1475,7 @@ struct LaneProfileSolver::Impl {
                     const double bl = bb[db.first_band], br = bb[db.last_band + 1];
                     const double t1 = (alx - q.x) * -q.sn + (aly - q.y) * q.cs, t2 = (arx - q.x) * -q.sn + (ary - q.y) * q.cs;
                     const double ov = std::min(std::max(t1, t2), bl) - std::max(std::min(t1, t2), br);
-                    wr.note(0, otol - ov, pa.way_id, s);
+                    wr.note(0, otol - ov, pa.way_id, s, 2);
                 }
             }
         }
@@ -1596,7 +1600,7 @@ struct LaneProfileSolver::Impl {
                         ld.gap_valid = true;
                         const double m1 = otol + ga.g_solved;
                         if (!r.measured[0] || m1 < r.margin[0]) i1_rate_worst = m1 < 0 && ld.rate_clamped;
-                        wr.note(0, m1, e.way_id, dd);
+                        wr.note(0, m1, e.way_id, dd, dd == 0.0 ? 3 : 4);
                         wr.note(4, std::min(ga.g_solved + otol, sr.nose_gap_m + otol - ga.g_solved), e.way_id, dd);
                     }
                 }

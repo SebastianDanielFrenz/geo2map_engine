@@ -118,7 +118,8 @@ struct InvariantReport {
     double worst_s[5] = {0, 0, 0, 0, 0};
     // where the worst value of an invariant came from (census breakdown). I4: 1 the facing edge's rate in the primary's frame
     // (inside the shared overlap), 2 a way's slope outside the shared overlap from a rule-2 part, 3 from a rule-3 part, 4 from a
-    // rule-3 ramp-out. I2: 1 a continue, 2 a Begin / End, 3 a group's edges, 4 a group's split sum.
+    // rule-3 ramp-out. I1: 1 a band width, 2 a closed-side abreast overlap, 3 a live interval's node sample, 4 a live interval
+    // beyond the node. I2: 1 a continue, 2 a Begin / End, 3 a group's edges, 4 a group's split sum.
     int worst_tag[5] = {0, 0, 0, 0, 0};
     bool split_sum_exact = true;       // I2: every Split / Join pair sums to the single lane's width in integer mm
     bool i1_rate = false;              // the worst I1 violation lies on an open side whose construction was rate-limited
@@ -173,6 +174,7 @@ struct ComponentProfile {
         // ROADS ruling (c): the free opening of the end. g_free(0) < 0: L_ov = the first g_free >= 0 crossing (linear between the
         // nose_step_m samples), open_rate = |g_free(0)| / L_ov (-1: no crossing up to the open end); g_free(0) >= 0: open_rate 0
         double g_free0 = 0, open_m = -1, open_rate = 0;
+        double g_free_mean = 0;   // census only: the mean free gap over the valid rule-3 samples up to the open end
     };
     std::vector<IntervalNote> notes;
     // One per secondary way a shared-overlap stretch lies on (ascending node, interval way, way, s_lo). Shear figures filled by check.
