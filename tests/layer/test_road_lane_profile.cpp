@@ -231,7 +231,7 @@ TEST_CASE("Q3b lane profile: a short way scales its ramps, never the rule-3 data
     CHECK(fl == 1.0);
     CHECK(fs < 1.0);           // the ramps did not fit and were scaled
     REQUIRE(dl > 0);
-    CHECK(ds == dl);           // the data stretch ends at the same station
+    CHECK(std::abs(ds - dl) < 1e-9);   // the data stretch ends at the same (located) station
     REQUIRE(ks.size() == kl.size());
     for (std::size_t i = 0; i < ks.size(); ++i) {
         // the two references are fitted through different end nodes on the same line: equal up to rounding

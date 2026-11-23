@@ -138,6 +138,11 @@ struct ProfileLanding {
     double max_gap_m = 0;              // the largest
     std::size_t invalid = 0;           // I5 stations without a valid projection
     double open_m = 0;
+    // ruling I5 (ii), census: a reached nose's solved facing gap at its located open end minus nose_gap_m (nose_valid false: none)
+    bool nose_valid = false;
+    double nose_residual_m = 0;
+    double nose_free_m = 0, nose_dshift_m = 0;   // census: the free gap and the primary facing edge shift there
+    double max_gap_at_m = 0, max_gap_free_m = 0, max_gap_dshift_m = 0;   // census: where max_gap_m is, its free gap and primary shift
     bool rate_clamped = false;
 };
 struct ComponentProfile {

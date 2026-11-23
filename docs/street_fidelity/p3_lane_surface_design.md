@@ -90,8 +90,14 @@ the out arms left to right when their number equals k; otherwise the angle rule 
 ### 2.3 Shared surfaces (layer 2b)
 
 - At a secondary end, the secondary way and the primary carriageway beside it are **one paved surface** from the node
-  to the **nose**: the first station (step `nose_step_m`) where the gap between their facing lane edges reaches
-  `nose_gap_m` (the room two shoulders and a verge need; data). The search is capped at `shared_max_m`.
+  to the **nose**: the station where the free gap between their facing lane edges reaches `nose_gap_m` (the room
+  two shoulders and a verge need; data). The search steps `nose_step_m` and is capped at `shared_max_m`; the station
+  is **located, not quantised** (ROADS ruling I5 (ii), 2026-11-23, same principle as L_ov in rule 3 (b)): inside the
+  bracketing `nose_step_m` segment the free gap is evaluated at every 1 m chain sample (`shared_knot_min_step_m`) and
+  the crossing of `nose_gap_m` is interpolated linearly in the bracketing 1 m pair; the primary's open length likewise
+  between the two samples' projections. Free geometry only, so it is classification. Rejected: (i) the I5 upper bound
+  only before the nose (it would accept a gore opened up to `nose_step_m` too late as built); (iii) a finer
+  `nose_step_m` alone (still quantised).
 - Inside a shared interval the facing side of both ways is **open**: no shoulder, no verge, no edge line, no edge
   falloff, no carve boundary. The pavement between the facing lane edges is filled by the surface builder (the gore
   area). This replaces the gore-shoulder rule and removes defect A1 by construction: an edge can only exist on a side
@@ -189,7 +195,8 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    primary carriageway's solved boundary. The facing edge is the outer edge of the primary's outermost DRIVING lane on
    the facing side (on an open side the lanes abut, no shoulder, verge or edge line between them). At the node each
    linked lane of the secondary lies on the lane it is linked to (that gives c(0); without a linked lane, c(0) is the
-   rule below at the node). From the node to the open end, sampled every `nose_step_m`, with g_free(s) the free facing
+   rule below at the node). From the node to the open end, sampled every `nose_step_m` plus the located open end itself
+   (a sample and a knot of its own when it lies between two samples, ruling I5 (ii)), with g_free(s) the free facing
    gap (free secondary edge against free primary edge; it decides which samples overlap, see the ordering principle),
    g(s) the placement gap (the secondary edge with every part placed so far against the free primary edge; it gives
    the amount at an overlapping sample) and theta(s) the angle between the
@@ -267,8 +274,10 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   construction up to interpolation error; once g >= 0 the facing edge leaves at the link's divergence angle, which is
   no shift and is not bounded - beyond the last g < 0 sample only (i) applies, to the secondary's own ramp-out); the shear (|dc/ds| of the secondary's own sections) is within
   `profile.max_shared_shift_per_m`; beyond it the fallback reason is `shear`.
-- I5 one edge (Q5): at every `nose_step_m` station of an open side the partner way is abreast (a valid projection) with
-  a facing gap in [-`overlap_tol_mm`, `nose_gap_m` + `overlap_tol_mm`]; a closed side is I1's.
+- I5 one edge (Q5): at every `nose_step_m` station of an open side before its located open end (ruling I5 (ii)) the
+  partner way is abreast (a valid projection) with a facing gap in [-`overlap_tol_mm`, `nose_gap_m` +
+  `overlap_tol_mm`]; a closed side is I1's. The located nose station itself is measured (census: solved gap minus
+  `nose_gap_m`) and not checked; whether it should be is open (ROADS, 2026-11-23).
 A component failing any invariant takes the fallback with the invariant id (`I1`..`I5`, or `angle`, `shear`, `knots`, `length`) as reason.
 
 **Fallback (the only one)**: a component (2.5) in which the construction cannot meet I1-I5, or that exceeds the

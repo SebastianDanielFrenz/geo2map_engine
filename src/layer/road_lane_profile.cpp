@@ -1007,7 +1007,12 @@ struct LaneProfileSolver::Impl {
         out.g_free0 = ga0.valid ? ga0.g_free : 0.0;
         bool crossed = !(ga0.valid && ga0.g_free < 0);
         double prev_d = 0, prev_g = out.g_free0;
-        for (double dd = 0.0; dd <= si.secondary_open_m + 1e-9; dd += step) {
+        // ROADS ruling I5 (ii): the open end is located, not quantised; when it lies between two nose_step_m samples it is a sample
+        // (and a knot) of its own
+        std::vector<double> stations;
+        for (double dd = 0.0; dd <= si.secondary_open_m + 1e-9; dd += step) stations.push_back(dd);
+        if (stations.empty() || si.secondary_open_m - stations.back() > 1e-9) stations.push_back(si.secondary_open_m);
+        for (const double dd : stations) {
             const GapAt ga = gap_at(si, pc, dd, pr);
             if (!crossed && ga.valid && dd > 0.0) {
                 if (ga.g_free >= 0) {
@@ -1034,7 +1039,7 @@ struct LaneProfileSolver::Impl {
                 }
             } else o = last_o;
             if (dd == 0.0 && out.node_target) o = sigma * w0 * c0 - p;
-            if (!ds.empty()) out.need_rate = std::max(out.need_rate, std::abs((o + p) - (last_o + last_p)) / step);
+            if (!ds.empty()) out.need_rate = std::max(out.need_rate, std::abs((o + p) - (last_o + last_p)) / (dd - ds.back()));
             ds.push_back(dd); vo.push_back(o); vp.push_back(p);
             last_o = o; last_p = p;
         }
@@ -1078,6 +1083,17 @@ struct LaneProfileSolver::Impl {
                 if (dd == 0.0 && out.node_target) o = sigma * w0 * c0 - p;
                 fx.push_back(dd); fo.push_back(o); fp.push_back(p);
                 lo = o; lp = p;
+            }
+            // ruling I5 (ii): the located open end is a target sample too
+            if (si.secondary_open_m - fx.back() > 1e-9) {
+                const double dd = si.secondary_open_m;
+                const GapAt ga = gap_at(si, pc, dd, pr);
+                double o = 0, p = lp;
+                if (ga.valid) {
+                    p = ga.d_shift / std::max(ga.cos_theta, min_cos);
+                    if (ga.g_free < 0 && ga.g_cur < 0 && ga.cos_theta >= min_cos) o = -ga.g_cur / ga.cos_theta;
+                } else o = lo;
+                fx.push_back(dd); fo.push_back(o); fp.push_back(p);
             }
         }
         const auto build = [&](const std::vector<double>& v, const std::vector<double>& fv, double dmax, double node_slope) {
@@ -1561,11 +1577,21 @@ struct LaneProfileSolver::Impl {
                     ld.open_m = si->secondary_open_m;
                     const auto pc = chain_samples(si->primary_legs);
                     bool first = true;
-                    for (double dd = 0.0; dd < si->secondary_open_m - 1e-9; dd += step) {
+                    // ruling I5 (ii): the nose_step_m samples before the located open end are checked; a reached nose's located station
+                    // itself is measured for the census (the residual, solved gap minus nose_gap_m) and not checked (ROADS to rule)
+                    std::vector<double> at;
+                    for (double dd = 0.0; dd < si->secondary_open_m - 1e-9; dd += step) at.push_back(dd);
+                    if (si->reached && si->secondary_open_m > 0) at.push_back(si->secondary_open_m);
+                    for (const double dd : at) {
                         const GapAt ga = gap_at(*si, pc, dd, pr);
+                        if (si->reached && dd == si->secondary_open_m) {
+                            if (ga.valid) { ld.nose_valid = true; ld.nose_residual_m = ga.g_solved - sr.nose_gap_m; ld.nose_free_m = ga.g_free; ld.nose_dshift_m = ga.d_shift; }
+                            continue;
+                        }
                         if (!ga.valid) { ++ld.invalid; wr.note(4, -static_cast<double>(sr.nose_gap_m) - 1.0, e.way_id, dd); continue; }
                         if (first || ga.g_solved < ld.min_gap_m) ld.min_gap_m = ga.g_solved;
-                        if (first || ga.g_solved > ld.max_gap_m) ld.max_gap_m = ga.g_solved;
+                        if (first || ga.g_solved > ld.max_gap_m) { ld.max_gap_m = ga.g_solved; ld.max_gap_at_m = dd; ld.max_gap_free_m = ga.g_free; ld.max_gap_dshift_m = ga.d_shift; }
+                        if (si->reached && dd == si->secondary_open_m) { ld.nose_valid = true; ld.nose_residual_m = ga.g_solved - sr.nose_gap_m; }
                         first = false;
                         ld.gap_valid = true;
                         const double m1 = otol + ga.g_solved;

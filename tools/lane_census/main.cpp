@@ -38,7 +38,10 @@
 //      w1..w5 (worst way per invariant) shear (shear margin, "-" no shared-overlap stretch) junctions (intervals with outcome junction)
 //      tangled (lanes in no group, rule 2) t1..t5 (where the worst value came from, InvariantReport::worst_tag)
 //   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
-//   PL component node secondary primary fork|merge live node_valid gap_node centre gap_valid min_gap open
+//   PL component node secondary primary fork|merge live node_valid gap_node centre gap_valid min_gap open max_gap invalid rate_clamped
+//      nose_valid nose_residual nose_free nose_dshift max_gap_at max_gap_free max_gap_dshift   (ruling I5 (ii): a reached nose's
+//      solved facing gap at its located open end minus nose_gap_m, the free gap and the primary edge shift there; the same two at
+//      the station of max_gap)
 //   PN component node secondary clamped need_rate class_rate node_target overlap_m cos_node_valid cos_node cos_last_valid cos_last
 //      min_cos angle junction r1_class secondary_highway g_free0 open_m open_rate   (one per live interval rule 3 saw; junction: ruling c)
 //   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate over_one_m   (one per shared-overlap stretch per way)
@@ -236,7 +239,7 @@ int run_surfaces(TileStore& store, const char* scope, const TileKey& k0, const T
     };
     for (const auto& i : plan.intervals) {
         const auto* n = node_at(i.node_id);
-        std::printf("SI %lld %.2f %.2f %lld %lld %s %c %d %.0f %.3f %d %d %s %s %d %d %lld %.0f %.0f %.0f %lld %lld %s %s %d %d %d %d %lld %.0f\n", static_cast<long long>(i.node_id),
+        std::printf("SI %lld %.2f %.2f %lld %lld %s %c %d %.2f %.3f %d %d %s %s %d %d %lld %.0f %.0f %.0f %lld %lld %s %s %d %d %d %d %lld %.0f\n", static_cast<long long>(i.node_id),
                     n ? n->position.x / 1000.0 : 0.0, n ? n->position.y / 1000.0 : 0.0, static_cast<long long>(i.secondary.way_id),
                     static_cast<long long>(i.primary.way_id), i.fork ? "fork" : "merge", i.secondary_left ? 'L' : 'R', i.reached ? 1 : 0, i.nose_m,
                     i.min_gap_m, i.fit_failed ? 1 : 0, i.no_partner ? 1 : 0, ids_text(i.secondary_ways).c_str(), ids_text(i.primary_ways).c_str(),
@@ -340,9 +343,11 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                         ss.s_lo, ss.s_hi, ss.max_shear, ss.over_half_m, ss.max_edge_rate, ss.over_one_m);
         }
         for (const auto& l : cp.landings)
-            std::printf("PL %lld %lld %lld %lld %s %d %d %.4f %.4f %d %.4f %.1f %.4f %zu %d\n", static_cast<long long>(c.id), static_cast<long long>(l.node_id),
+            std::printf("PL %lld %lld %lld %lld %s %d %d %.4f %.4f %d %.4f %.2f %.4f %zu %d %d %.4f %.4f %.4f %.2f %.4f %.4f\n", static_cast<long long>(c.id), static_cast<long long>(l.node_id),
                         static_cast<long long>(l.secondary_way), static_cast<long long>(l.primary_way), l.fork ? "fork" : "merge", l.live ? 1 : 0,
-                        l.node_valid ? 1 : 0, l.gap_node_m, l.centre_m, l.gap_valid ? 1 : 0, l.min_gap_m, l.open_m, l.max_gap_m, l.invalid, l.rate_clamped ? 1 : 0);
+                        l.node_valid ? 1 : 0, l.gap_node_m, l.centre_m, l.gap_valid ? 1 : 0, l.min_gap_m, l.open_m, l.max_gap_m, l.invalid, l.rate_clamped ? 1 : 0,
+                        l.nose_valid ? 1 : 0, l.nose_residual_m, l.nose_free_m, l.nose_dshift_m,
+                        l.max_gap_at_m, l.max_gap_free_m, l.max_gap_dshift_m);
     }
     for (const auto& sw : plan.ways) {
         const auto* rw = way_at(sw.way_id);

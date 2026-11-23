@@ -340,31 +340,65 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
     r.secondary_legs = cs.legs;
     r.primary_legs = cp.legs;
     if (cs.s.empty() || cp.s.empty()) { r.no_partner = cs.s.empty() || cp.s.empty(); return r; }
-    std::size_t at_p = 0;
-    bool first = true;
-    for (std::int32_t d = 0; d <= rules.shared_max_m; d += rules.nose_step_m) {
-        if (static_cast<std::size_t>(d) >= cs.s.size()) break;
-        const Sample& a = cs.s[static_cast<std::size_t>(d)];
+    // The free facing gap at secondary chain station d (chain samples are 1 m apart): the secondary's facing edge projected onto the
+    // nearest primary chain sample among the first d + 101
+    struct FreeGap { double gap = 0, invalid_below = 0; std::size_t best = 0; };
+    const auto free_gap = [&](std::size_t d) {
+        FreeGap f;
+        const Sample& a = cs.s[d];
         const double nx = -a.dy, ny = a.dx;
         const double et = r.secondary_left ? a.right : a.left;
         const double ex = a.x + nx * et, ey = a.y + ny * et;
-        const std::size_t lim = std::min(cp.s.size(), static_cast<std::size_t>(d) + 101);
-        std::size_t best = 0; double bd = -1;
+        const std::size_t lim = std::min(cp.s.size(), d + 101);
+        double bd = -1;
         for (std::size_t k = 0; k < lim; ++k) {
             const double qx = ex - cp.s[k].x, qy = ey - cp.s[k].y, dd = qx * qx + qy * qy;
-            if (bd < 0 || dd < bd) { bd = dd; best = k; }
+            if (bd < 0 || dd < bd) { bd = dd; f.best = k; }
         }
-        const Sample& p = cp.s[best];
+        const Sample& p = cp.s[f.best];
         const double t = (ex - p.x) * -p.dy + (ey - p.y) * p.dx;
-        const double gap = r.secondary_left ? t - p.left : p.right - t;
+        f.gap = r.secondary_left ? t - p.left : p.right - t;
+        f.invalid_below = -((p.left - p.right) + (a.left - a.right));
+        return f;
+    };
+    double at_p = 0;
+    bool first = true;
+    std::int32_t prev_d = -1;
+    for (std::int32_t d = 0; d <= rules.shared_max_m; d += rules.nose_step_m) {
+        if (static_cast<std::size_t>(d) >= cs.s.size()) break;
+        const FreeGap fg = free_gap(static_cast<std::size_t>(d));
+        const double gap = fg.gap;
         if (first || gap < r.min_gap_m) r.min_gap_m = gap;
         first = false;
-        at_p = best;
+        at_p = static_cast<double>(fg.best);
         // N1 rule 4 / R2d P1: a gap below minus both paved widths projects onto the wrong part of the primary chain (at the node
         // itself the two ways overlap by (w_s + w_p) / 2, so the primary width alone is crossed by a secondary as wide as it).
         ++r.projection_samples;
-        if (gap < -((p.left - p.right) + (a.left - a.right))) ++r.projection_invalid;
-        if (gap >= rules.nose_gap_m) { r.reached = true; r.nose_m = d; break; }
+        if (gap < fg.invalid_below) ++r.projection_invalid;
+        if (gap >= rules.nose_gap_m) {
+            r.reached = true;
+            r.nose_m = static_cast<double>(d);
+            // ROADS ruling I5 (ii), 2026-11-23: the nose station is located, not quantised (as L_ov in ruling c). Inside the bracketing
+            // nose_step_m segment the free gap is evaluated at every chain sample (1 m = shared_knot_min_step_m) and the station where
+            // it equals nose_gap_m is interpolated linearly in the bracketing 1 m pair; the primary station likewise between the two
+            // samples' projections. Free geometry only: this is classification. The coarse samples stay the nose_step_m grid
+            // (projection counts and min_gap unchanged)
+            if (prev_d >= 0) {
+                FreeGap lo = free_gap(static_cast<std::size_t>(prev_d));
+                for (std::int32_t k = prev_d + 1; k <= d; ++k) {
+                    const FreeGap hi = k == d ? fg : free_gap(static_cast<std::size_t>(k));
+                    if (hi.gap >= rules.nose_gap_m) {
+                        const double u = std::clamp((rules.nose_gap_m - lo.gap) / (hi.gap - lo.gap), 0.0, 1.0);
+                        r.nose_m = static_cast<double>(k - 1) + u;
+                        at_p = static_cast<double>(lo.best) + u * (static_cast<double>(hi.best) - static_cast<double>(lo.best));
+                        break;
+                    }
+                    lo = hi;
+                }
+            }
+            break;
+        }
+        prev_d = d;
     }
     r.bad_projection = static_cast<double>(r.projection_invalid) > rules.projection_invalid_max_fraction * static_cast<double>(r.projection_samples);
     if (!r.reached && cs.stop == ChainStop::Partner) {
@@ -400,10 +434,12 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
         r.primary_open_m = static_cast<double>(jp);
         return r;
     }
-    const std::size_t ns = std::min(cs.s.size() - 1, static_cast<std::size_t>(r.nose_m));
+    // the ways up to the nose: every chain sample up to the (located) station's ceiling
+    const std::size_t ns = std::min(cs.s.size() - 1, static_cast<std::size_t>(std::ceil(r.nose_m - 1e-9)));
+    const std::size_t np = std::min(cp.s.size() - 1, static_cast<std::size_t>(std::ceil(at_p - 1e-9)));
     for (std::size_t k = 0; k <= ns; ++k) push_unique(r.secondary_ways, cs.s[k].way);
-    for (std::size_t k = 0; k <= at_p; ++k) push_unique(r.primary_ways, cp.s[k].way);
-    if (r.reached) { r.secondary_open_m = static_cast<double>(ns); r.primary_open_m = static_cast<double>(at_p); }
+    for (std::size_t k = 0; k <= np; ++k) push_unique(r.primary_ways, cp.s[k].way);
+    if (r.reached) { r.secondary_open_m = std::min(r.nose_m, static_cast<double>(cs.s.size() - 1)); r.primary_open_m = at_p; }
     return r;
 }
 

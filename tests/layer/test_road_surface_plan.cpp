@@ -33,10 +33,14 @@
 //        makes every chain way unanchored, which unions its ends), kept for symmetry with the rejoin
 // R3 (ROADS ruling 1, component ids):
 //   SA24 the id back to the smallest way id                                              -> R3 component id fails
+// R3 (ROADS ruling I5 (ii), 2026-11-23, the nose station located):
+//   SA25 no 1 m refinement (the nose = the first nose_step_m sample at or above nose_gap_m)  -> I5 (ii) fails (nose 110 m vs 106.52, 105 m vs 103.39:
+//        overshoots 3.48 m and 1.62 m), P1 and P2 fail at 0.5 m
 #include "road_fixture.h"
 #include "g2m/layer/road_surface_plan.h"
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <tuple>
 using namespace g2m;
@@ -92,14 +96,14 @@ SurfacePlan plan(const RoadGraph& g) {
 }
 // The nose of a straight branch leaving a straight carriageway on +x at slope (dx, -dy) on its right (independent closed form): at
 // station d of the branch its left edge lies d*dy/len - left*dx/len below the axis; the gap to the carriageway's right edge.
-int expected_nose(const CarriagewayEdges& primary, const CarriagewayEdges& branch, double dx, double dy) {
+// The straight branch's facing edge crosses nose_gap_m from the primary's facing edge at this chain station (ROADS ruling I5 (ii):
+// the plan locates the crossing, it does not quantise it to nose_step_m)
+double expected_nose(const CarriagewayEdges& primary, const CarriagewayEdges& branch, double dx, double dy) {
     const auto& r = builtin_surface_plan_rules_de();
     const double len = std::sqrt(dx * dx + dy * dy);
-    for (int d = 0; d <= r.shared_max_m; d += r.nose_step_m) {
-        const double ey = -d * dy / len + branch.left * dx / len;
-        if (primary.right - ey >= r.nose_gap_m) return d;
-    }
-    return -1;
+    // gap(d) = primary.right - (-d dy / len + branch.left dx / len), linear in d
+    const double d = (r.nose_gap_m - primary.right + branch.left * dx / len) * len / dy;
+    return d >= 0 && d <= r.shared_max_m ? d : -1;
 }
 } // namespace
 
@@ -141,10 +145,10 @@ TEST_CASE("P1 surface plan: a fork's shared interval ends at the nose", "[layer]
     CHECK_FALSE(i->secondary_left);
     CHECK(i->primary.way_id == 10);
     CHECK(i->reached);
-    const int want = expected_nose(edges_of(g, 10), edges_of(g, 12), 400, 32);
+    const double want = expected_nose(edges_of(g, 10), edges_of(g, 12), 400, 32);
     REQUIRE(want > 0);
     CAPTURE(i->nose_m, want, i->min_gap_m);
-    CHECK(std::abs(i->nose_m - want) <= builtin_surface_plan_rules_de().nose_step_m);
+    CHECK(std::abs(i->nose_m - want) <= 0.5);   // located (ruling I5 (ii)); the fitted references bend near their ends
     CHECK(i->secondary_ways == std::vector<std::int64_t>{12});
     // both ends of the shared interval claim the nose
     const auto* s = way_of(p, 12);
@@ -173,9 +177,36 @@ TEST_CASE("P2 surface plan: a merge measures the same interval walked against tr
     CHECK_FALSE(i->fork);
     CHECK_FALSE(i->secondary_left);   // walking away from the node the link is still on the right of +x
     CHECK(i->reached);
-    const int want = expected_nose(edges_of(g, 10), edges_of(g, 12), 400, 32);
+    // every way runs toward the node: walking away from it, a way's left is its reference right
+    const auto mirror = [](CarriagewayEdges e) { return CarriagewayEdges{-e.right, -e.left}; };
+    const double want = expected_nose(mirror(edges_of(g, 10)), mirror(edges_of(g, 12)), 400, 32);
     CAPTURE(i->nose_m, want);
-    CHECK(std::abs(i->nose_m - want) <= builtin_surface_plan_rules_de().nose_step_m);
+    CHECK(std::abs(i->nose_m - want) <= 0.5);   // located (ruling I5 (ii)); the fitted references bend near their ends
+}
+
+TEST_CASE("I5 (ii) surface plan: the nose station is located, not quantised", "[layer][surface_plan][roads]") {
+    // The free gap of a straight branch is linear in the station, so the true crossing of nose_gap_m is known; the branch angle puts
+    // it well inside a nose_step_m segment (a quantised nose would overshoot it by more than 1 m)
+    const double step = builtin_surface_plan_rules_de().nose_step_m;
+    const auto check = [&](const RoadGraph& g, double want, const char* what) {
+        const auto p = plan(g);
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        REQUIRE(i->reached);
+        INFO(what << ": nose " << i->nose_m << " m, true crossing " << want << " m");
+        REQUIRE(std::ceil(want / step) * step - want > 1.0);   // the premise: quantisation would miss by more than 1 m
+        CHECK(std::abs(i->nose_m - want) <= 0.05);
+        CHECK(i->secondary_open_m == i->nose_m);           // the open end is the located station, not a sample index
+        CHECK(i->primary_open_m > 0.0);
+        CHECK(i->primary_open_m != std::floor(i->primary_open_m));
+    };
+    const auto fork = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -32}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+    check(fork, expected_nose(edges_of(fork, 10), edges_of(fork, 12), 400, 32), "fork");
+    const auto merge = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -32}}},
+        {way(11, {2, 1}, oneway(3)), way(10, {3, 2}, oneway(2)), way(12, {4, 2}, oneway(1, "trunk_link"))});
+    const auto mirror = [](CarriagewayEdges e) { return CarriagewayEdges{-e.right, -e.left}; };
+    check(merge, expected_nose(mirror(edges_of(merge, 10)), mirror(edges_of(merge, 12)), 400, 32), "merge");
 }
 
 TEST_CASE("P3 surface plan: the interval follows plain joins and, N1, non-plain nodes", "[layer][surface_plan][roads]") {
