@@ -222,6 +222,17 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    `relax_zero_offset_mm` (0.5 mm, data) AND every linked lane's width matches within the same value; otherwise the clamp
    applies as written (so a 1 mm mismatch still claims `relax_min_m`). The width test matters: two ways whose outer
    boundaries agree but whose lane split differs still need a ramp.
+   **What a node measures against (ROADS ruling W1, 2026-11-23):** the offset c0 and the width deltas a node's targets
+   become are measured on the way's current profile WITHOUT the parts anchored at the way's other end that rule 4 will
+   compress (rule-2 ramps, rule-3 class ramp-outs, end ramps: an anchored part that is no transition and no read part,
+   beyond its own data stretch). On a way shorter than such a ramp the ramp still carries a value at this end before
+   rule 4; measured against it, the node's parts compensated a value rule 4 then removes, and the joint moved by exactly
+   that value (all five split groups of V3). Pointwise data parts and transitions stay in. The ruling named c0; the width
+   deltas follow the same principle (with c0 alone two continuations got worse, I2 -0.21 -> -0.43 and -0.18 -> -0.36,
+   because the width deltas still compensated the far width ramps). Region box (home-2026-09r1), against V2: fm I2
+   8 -> 1 (295710017, -0.001 mm rounding), non-fm I2 cured in 13 components (60469452 and fm 507110 now report their old I4 failure), nothing fails anew; falling margins that
+   still pass: 27422154 I4 0.0928 -> 0.0923, 544620 I4 0.1118 -> 0.1048, 1949135149 I5 0.2545 -> 0.2500; 560732 I4
+   -4.889 -> -4.954 (already on the length fallback).
 3. **Secondary end (R3 ruling Q4, rewritten by ruling A, 2026-11-22)**: the secondary's lanes are placed against the
    primary carriageway's solved boundary. The facing edge is the outer edge of the primary's outermost DRIVING lane on
    the facing side (on an open side the lanes abut, no shoulder, verge or edge line between them). At the node each

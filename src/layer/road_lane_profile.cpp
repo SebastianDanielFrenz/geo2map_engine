@@ -846,10 +846,29 @@ struct LaneProfileSolver::Impl {
         std::vector<std::pair<std::size_t, double>> centre;     // (band, target centre in its travel frame)
         std::vector<LaneDirection> dir;
     };
+    // ROADS ruling W1 (2026-11-23): a part anchored at the way's OTHER end (not `which`) that rule 4 compresses - a rule-2 ramp, a
+    // rule-3 end ramp, a rule-3 part at a station beyond its data stretch (its class ramp-out). Pointwise data (T3), a U1
+    // transition and a width part rule 3 has read are never compressed and stay.
+    static bool far_compressible(const ProfilePart& q, int which, double L, double s) {
+        if (q.end < 0 || q.end == which || q.f.knots.empty() || q.transition || q.read) return false;
+        if (q.data_m < 0) return true;
+        const auto dist = [&](double x) { return q.end == 0 ? x : L - x; };
+        return dist(s) > dist(q.data_m) + 1e-9;
+    }
     // c0 (ref frame) aligning the position-target lanes with the node widths applied, and the residual (max |target - centre|).
-    std::pair<double, double> align_offset(const WayData& d, const WayProfile& p, const EndTargets& t, double s) const {
+    // Rule 2 (which >= 0, ROADS ruling W1) measures without the other end's compressible parts: on a way shorter than such a ramp it
+    // still carries a value at this end that rule 4 later compresses away, and c0 would compensate a shift that does not stay.
+    std::pair<double, double> align_offset(const WayData& d, const WayProfile& p, const EndTargets& t, double s, int which = -1) const {
         if (t.centre.empty()) return {0.0, 0.0};
         WayProfile q = p;
+        if (which >= 0) {
+            const auto drop = [&](std::vector<ProfilePart>& v) {
+                v.erase(std::remove_if(v.begin(), v.end(), [&](const ProfilePart& x) { return far_compressible(x, which, d.length, s); }),
+                        v.end());
+            };
+            drop(q.offset);
+            for (auto& w : q.width) drop(w);
+        }
         // node widths: the targets exactly at the node
         if (q.width.size() < d.xs->bands.size()) q.width.resize(d.xs->bands.size());
         for (const auto& [band, wt] : t.width) {
@@ -883,9 +902,16 @@ struct LaneProfileSolver::Impl {
                          std::int64_t node, double* c0_out) const {
         const double s = which == 0 ? 0.0 : d.length;
         if (p.width.size() < d.xs->bands.size()) p.width.resize(d.xs->bands.size());
-        const auto [c0, res] = align_offset(d, p, t, s);
+        const auto [c0, res] = align_offset(d, p, t, s, rule == ProfileRule::Relax ? which : -1);
+        WayProfile pf;
+        const bool far_drop = rule == ProfileRule::Relax;
+        if (far_drop) {
+            pf = p;
+            for (auto& w : pf.width)
+                w.erase(std::remove_if(w.begin(), w.end(), [&](const ProfilePart& x) { return far_compressible(x, which, d.length, s); }), w.end());
+        }
         for (const auto& [band, wt] : t.width) {
-            const double delta = wt.first - p.band_width_m(band, s);
+            const double delta = wt.first - (far_drop ? pf : p).band_width_m(band, s);
             if (std::abs(delta) < 1e-9) continue;
             const bool taper = wt.second;
             if (!taper && (skip_relax || !(relax > 0.0))) continue;

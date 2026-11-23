@@ -26,6 +26,9 @@
 //   SA29 the bound back to ctol only   -> P4a fails (a free 0.5 m step with a neutral solve falls back)
 // ROADS ruling V2, 2026-11-23 (I1 off shared intervals bounded by max(overlap_tol, free overlap)):
 //   SA38 the bound back to overlap_tol for every pair   -> V2 fails (a free 0.95 m overlap with a neutral solve falls back)
+// ROADS ruling W1, 2026-11-23 (rule 2 measures c0 without the other end's compressible parts):
+//   SA39 the old c0 (every part of the current profile)   -> W1 fails (I2 -0.536 at the group joint, the far ramp's value)
+//   SA40 rule 2's width deltas against every part of the current profile   -> W1 width fails (I2 -0.302 at the group joint)
 //   SA31 rule 3 ignores the plan's angle_junction flag (open rate only)   -> P2' lane profile fails (the collinear-opposite end
 //        is placed, an angle fallback)
 // ROADS ruling S1, 2026-11-23 (the shear on served stations):
@@ -1280,4 +1283,50 @@ TEST_CASE("V1 lane profile: an interval-order cycle is solved by sweeps", "[laye
     REQUIRE(s0);
     CHECK(s0->cp.fallback == ProfileFallback::Plan);
     CHECK(s0->cp.order_sweeps == 0);
+}
+
+TEST_CASE("W1 lane profile: rule 2 aligns a split group without the far end's compressible ramp", "[layer][lane_profile][roads]") {
+    // a one-lane way (10) splits into a 13 m two-lane pair way (11) at node 3; at its far node 2 the pair way continues into a
+    // two-lane way placed middle_of:1, so rule 2 at node 2 (solved first, the lower node id) gives way 11 a 0.875 m offset ramp
+    // over its relax length, far longer than the way. Rule 4 compresses that ramp into the way; the group's c0 at node 3 must
+    // not compensate the value it still has at node 3 before that.
+    const auto g = graph_of({{1, {-200, 0}}, {3, {0, 0}}, {2, {13, 0}}, {4, {213, 0}}},
+        {way(10, {1, 3}, oneway(1)), way(11, {3, 2}, oneway(2)),
+         way(12, {2, 4}, {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "2"}, {"placement", "middle_of:1"}})});
+    const auto s = solve_with(g, 11);
+    REQUIRE(s);
+    const auto& r = s->cp.report;
+    const WayProfile* w = nullptr;
+    for (const auto& x : s->cp.ways) if (x.way_id == 11) w = &x;
+    REQUIRE(w);
+    CAPTURE(r.margin[1], r.worst_tag[1], r.worst_way[1], w->scale_end, profile_fallback_name(s->cp.fallback));
+    REQUIRE(r.measured[1]);
+    CHECK(w->scale_end < 1.0);                                       // the far ramp was compressed
+    CHECK(r.margin[1] >= 0.0);                                       // the pair's outer edge meets the single's edge (delta 0)
+    CHECK(s->cp.fallback != ProfileFallback::I2);
+    for (const auto& p : w->offset)
+        if (p.node_id == 2) CHECK(std::abs(p.f.at(0.0)) < 1e-12);   // compressed: no value left at the group node
+        else if (p.node_id == 3) CHECK(std::abs(p.f.at(0.0)) < 0.05);   // the group's own c0, not the far ramp's 0.55 m
+}
+
+TEST_CASE("W1 lane profile: rule 2's width deltas at a split group ignore the far end's compressible width ramps", "[layer][lane_profile][roads]") {
+    // as above, but the far way 12 has 4.5 m lanes (width:lanes): rule 2 at node 2 gives the 13 m pair way 11 width ramps toward the
+    // mean width, longer than the way. The group's width deltas at node 3 must be measured without them, like its c0.
+    const auto g = graph_of({{1, {-200, 0}}, {3, {0, 0}}, {2, {13, 0}}, {4, {213, 0}}},
+        {way(10, {1, 3}, oneway(1)), way(11, {3, 2}, oneway(2)),
+         way(12, {2, 4}, {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "2"}, {"width:lanes", "4.5|4.5"}, {"placement", "middle_of:1"}})});
+    const auto s = solve_with(g, 11);
+    REQUIRE(s);
+    const auto& r = s->cp.report;
+    const WayProfile* w = nullptr;
+    for (const auto& x : s->cp.ways) if (x.way_id == 11) w = &x;
+    REQUIRE(w);
+    CAPTURE(r.margin[1], r.worst_tag[1], r.worst_way[1], w->scale_end, profile_fallback_name(s->cp.fallback));
+    bool far_width = false;
+    for (const auto& b : w->width) for (const auto& p : b) if (p.node_id == 2) far_width = true;
+    CHECK(far_width);                                                // the far node did write width parts
+    CHECK(w->scale_end < 1.0);
+    REQUIRE(r.measured[1]);
+    CHECK(r.margin[1] >= 0.0);
+    CHECK(s->cp.fallback != ProfileFallback::I2);
 }
