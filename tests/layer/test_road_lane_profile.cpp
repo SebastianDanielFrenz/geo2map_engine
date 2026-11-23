@@ -656,3 +656,98 @@ TEST_CASE("J2b lane profile: a partition without conflicts solves each component
     }
 }
 
+
+// ROADS ruling K3 (2026-11-23): the J2b merge step on hand-made part intervals (merge_components, no solver). A component's profile
+// carries one offset part per (way, [lo, hi]) with a nonzero value inside, zero at both knots' ends (support = the knot span); the
+// re-solve returns the merged component's ways without parts. Sabotage (a value test: two components conflict when both hold a nonzero
+// part on the same way, whatever the stations): "touching" merges.
+TEST_CASE("K3 lane profile: the merge step merges components whose live part intervals overlap on one way (ROADS ruling K3)", "[layer][lane_profile][roads]") {
+    using Iv = std::tuple<std::int64_t, double, double>;   // way, lo, hi
+    struct Comp { std::int64_t id; std::vector<std::int64_t> ways; std::vector<Iv> parts; };
+    const auto make = [](const std::vector<Comp>& cs, std::vector<SurfaceComponent>& comps, std::vector<ComponentProfile>& profs) {
+        for (const auto& c : cs) {
+            SurfaceComponent sc;
+            sc.id = c.id;
+            sc.ways = c.ways;
+            sc.nodes = {c.id};
+            sc.min_x = 0; sc.min_y = 0; sc.max_x = 10; sc.max_y = 10;
+            sc.extent_m = std::sqrt(200.0);
+            comps.push_back(sc);
+            ComponentProfile cp;
+            for (const auto w : c.ways) {
+                WayProfile wp;
+                wp.way_id = w;
+                wp.length_m = 100;
+                for (const auto& [pw, lo, hi] : c.parts)
+                    if (pw == w) {
+                        ProfilePart p;
+                        p.f.knots = {{lo, 0, 0}, {(lo + hi) / 2, 1.5, 0}, {hi, 0, 0}};
+                        wp.offset.push_back(p);
+                    }
+                cp.ways.push_back(wp);
+            }
+            profs.push_back(cp);
+        }
+    };
+    std::size_t resolves = 0;
+    const auto resolve = [&](const SurfaceComponent& m) {
+        ++resolves;
+        ComponentProfile cp;
+        for (const auto w : m.ways) { WayProfile wp; wp.way_id = w; wp.length_m = 100; cp.ways.push_back(wp); }
+        return cp;
+    };
+    const auto sr = builtin_surface_plan_rules_de();
+    const auto lr = builtin_lane_profile_rules_de();
+    REQUIRE(lr.max_merge_rounds >= 1);
+    const auto run = [&](const std::vector<Comp>& cs, const LaneProfileRules& rules) {
+        std::vector<SurfaceComponent> comps;
+        std::vector<ComponentProfile> profs;
+        make(cs, comps, profs);
+        resolves = 0;
+        return merge_components(comps, profs, resolve, sr, rules);
+    };
+    SECTION("overlapping intervals on one way: one merged component after round 1") {
+        const auto mp = run({{20, {1, 2}, {{1, 0, 30}}}, {10, {1, 3}, {{1, 25, 60}}}}, lr);
+        CHECK(mp.rounds == 1);
+        REQUIRE(mp.components.size() == 1);
+        CHECK(mp.components[0].id == 10);
+        CHECK(mp.components[0].ways == std::vector<std::int64_t>{1, 2, 3});
+        CHECK(mp.components[0].nodes == std::vector<std::int64_t>{10, 20});
+        CHECK(mp.merge_round[0] == 1);
+        CHECK(mp.merged_per_round == std::vector<std::size_t>{2});
+        CHECK(mp.unresolved == 0);
+        CHECK(mp.parts_overlap_across_components == 0);
+        CHECK(resolves == 1);
+    }
+    SECTION("touching, not overlapping: no merge") {
+        const auto mp = run({{10, {1, 2}, {{1, 0, 30}}}, {20, {1, 3}, {{1, 30, 60}}}}, lr);
+        CHECK(mp.rounds == 0);
+        CHECK(mp.components.size() == 2);
+        CHECK(mp.parts_overlap_across_components == 0);
+        CHECK(resolves == 0);
+    }
+    SECTION("a chain A-B on way 1, B-C on way 2: one component in one round") {
+        const auto mp = run({{30, {1, 4}, {{1, 0, 30}}}, {10, {1, 2}, {{1, 20, 50}, {2, 60, 90}}}, {20, {2, 5}, {{2, 80, 100}}},
+                             {40, {6}, {{6, 0, 50}}}}, lr);
+        CHECK(mp.rounds == 1);
+        REQUIRE(mp.components.size() == 2);
+        CHECK(mp.components[0].id == 10);
+        CHECK(mp.components[0].ways == std::vector<std::int64_t>{1, 2, 4, 5});
+        CHECK(mp.merge_round == std::vector<std::int32_t>{1, 0});
+        CHECK(mp.components[1].id == 40);
+        CHECK(resolves == 1);
+    }
+    SECTION("cap exceeded: every conflicting component takes the fallback plan") {
+        auto capped = lr;
+        capped.max_merge_rounds = 0;
+        const auto mp = run({{10, {1, 2}, {{1, 0, 30}}}, {20, {1, 3}, {{1, 25, 60}}}, {40, {6}, {{6, 0, 50}}}}, capped);
+        CHECK(mp.rounds == 0);
+        CHECK(mp.unresolved == 2);
+        REQUIRE(mp.profiles.size() == 3);
+        CHECK(mp.profiles[0].fallback == ProfileFallback::Plan);
+        CHECK(mp.profiles[1].fallback == ProfileFallback::Plan);
+        CHECK(mp.profiles[2].fallback == ProfileFallback::None);
+        CHECK(mp.parts_overlap_across_components == 0);   // a fallback component's parts are never served
+        CHECK(resolves == 0);
+    }
+}

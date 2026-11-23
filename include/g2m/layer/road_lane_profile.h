@@ -16,6 +16,7 @@
 #include "g2m/layer/road_rules.h"
 #include "g2m/layer/road_surface_plan.h"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -302,4 +303,9 @@ struct MergedProfiles {
 bool profile_part_support(const ProfilePart& part, double len, double& lo, double& hi);
 MergedProfiles solve_components(const LaneProfileSolver& solver, const SurfacePlan& plan, const SurfacePlanRules& surface_rules,
                                 const LaneProfileRules& rules);
+// The merge step itself (ROADS ruling K3: testable without a solver): `components` with their solved `profiles` (parallel), `resolve`
+// solves a merged component. solve_components is this with the plan's components, solver.solve(i) and solver.solve(merged).
+MergedProfiles merge_components(std::vector<SurfaceComponent> components, std::vector<ComponentProfile> profiles,
+                                const std::function<ComponentProfile(const SurfaceComponent&)>& resolve,
+                                const SurfacePlanRules& surface_rules, const LaneProfileRules& rules);
 } // namespace g2m

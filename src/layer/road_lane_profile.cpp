@@ -2221,10 +2221,18 @@ std::size_t uf_find(std::vector<std::size_t>& p, std::size_t x) {
 } // namespace
 
 MergedProfiles solve_components(const LaneProfileSolver& solver, const SurfacePlan& plan, const SurfacePlanRules& sr, const LaneProfileRules& rules) {
+    std::vector<ComponentProfile> profiles;
+    profiles.reserve(plan.components.size());
+    for (std::size_t i = 0; i < plan.components.size(); ++i) profiles.push_back(solver.solve(i));
+    return merge_components(plan.components, std::move(profiles), [&](const SurfaceComponent& m) { return solver.solve(m); }, sr, rules);
+}
+
+MergedProfiles merge_components(std::vector<SurfaceComponent> components, std::vector<ComponentProfile> profiles,
+                                const std::function<ComponentProfile(const SurfaceComponent&)>& resolve, const SurfacePlanRules& sr,
+                                const LaneProfileRules& rules) {
     MergedProfiles out;
-    out.components = plan.components;
-    out.profiles.reserve(plan.components.size());
-    for (std::size_t i = 0; i < plan.components.size(); ++i) out.profiles.push_back(solver.solve(i));
+    out.components = std::move(components);
+    out.profiles = std::move(profiles);
     out.merge_round.assign(out.components.size(), 0);
     for (std::int32_t round = 1;; ++round) {
         // conflicts: two components live over overlapping stations of one way
@@ -2280,7 +2288,7 @@ MergedProfiles solve_components(const LaneProfileSolver& solver, const SurfacePl
             if (m.truncated) m.fallback = SurfaceFallback::Truncated;
             else if (static_cast<std::int64_t>(m.ways.size()) > sr.component_max_ways) m.fallback = SurfaceFallback::OverWays;
             else if (m.extent_m > static_cast<double>(sr.component_max_extent_m)) m.fallback = SurfaceFallback::OverExtent;
-            np.push_back(solver.solve(m));
+            np.push_back(resolve(m));
             nc.push_back(std::move(m));
             nr.push_back(round);
         }
