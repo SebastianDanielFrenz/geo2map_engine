@@ -1711,6 +1711,37 @@ struct LaneProfileSolver::Impl {
         // junction nodes: every interval rule 3 saw there is a junction
         const std::vector<std::int64_t> closed = junction_nodes(cp);
         bool i1_rate_worst = false;
+        // ROADS ruling R-1: meshed per fit stretch (the stretches encoding 10 fits: b.fit concatenates fit_stretch with the same limits,
+        // a stretch starts at a segment with break_before), the profile read at the way station; no quad spans a stretch boundary
+        const auto stretch_meshes = [&](const WayData& d) {
+            std::vector<std::vector<RefSample>> out;
+            if (!d.ref || d.ref->segments.empty()) return out;
+            const auto& sg = d.ref->segments;
+            std::vector<std::size_t> starts;
+            for (std::size_t i = 0; i < sg.size(); ++i) if (i == 0 || sg[i].break_before) starts.push_back(i);
+            for (std::size_t k = 0; k < starts.size(); ++k) {
+                const std::size_t i0 = starts[k], i1 = k + 1 < starts.size() ? starts[k + 1] : sg.size();
+                const double s0 = sg[i0].station_m, s1 = i1 < sg.size() ? sg[i1].station_m : d.length;
+                const auto pose = [&](double st) {
+                    std::size_t i = i0;
+                    while (i + 1 < i1 && sg[i + 1].station_m <= st) ++i;
+                    return sg[i].curve.at(std::clamp(st - sg[i].station_m, 0.0, sg[i].curve.length));
+                };
+                std::vector<RefSample> v;
+                const auto push = [&](double st) {
+                    if (!v.empty() && st - v.back().s < 1e-6) return;
+                    const auto q = pose(st);
+                    if (!q) return;
+                    double sn, cs; det::sincos(q->heading, sn, cs);
+                    v.push_back({q->x, q->y, cs, sn, st});
+                };
+                push(s0);
+                for (double st = std::floor(s0) + 1.0; st < s1 - 1e-6; st += 1.0) push(st);
+                push(s1);
+                if (v.size() >= 2) out.push_back(std::move(v));
+            }
+            return out;
+        };
         // I1 (a) widths, I3 band, I4 slope
         for (const auto& p : cp.ways) {
             const auto& d = way(p.way_id);
@@ -1732,11 +1763,24 @@ struct LaneProfileSolver::Impl {
             double m4 = 0.0, m4s = 0.0;
             const auto probe = [&](double st) {
                 const double v = std::abs(p.offset_slope(st));
-                if (inside(st)) {
-                    for (auto& ss : cp.stretches)
-                        if (ss.way_id == p.way_id && st >= ss.s_lo && st <= ss.s_hi) ss.max_shear = std::max(ss.max_shear, v);
-                } else if (v > m4) { m4 = v; m4s = st; }
+                if (!inside(st) && v > m4) { m4 = v; m4s = st; }
             };
+            // ROADS ruling S1 (2026-11-23, the R-1 principle): the shear is measured on the served geometry - the secant |dc|/|ds|
+            // between consecutive served stations of the fit stretch (stretch_meshes, the I6 sampling: stretch start, every whole
+            // metre, stretch end; the mesh is linear between them), each station pair clipped to the shared-overlap stretch. What is
+            // not meshed cannot shear the surface, so a Hermite peak between two stations does not count.
+            {
+                const auto meshes = stretch_meshes(d);
+                for (auto& ss : cp.stretches) {
+                    if (ss.way_id != p.way_id) continue;
+                    for (const auto& ms : meshes)
+                        for (std::size_t i = 0; i + 1 < ms.size(); ++i) {
+                            const double xa = std::max(ms[i].s, ss.s_lo), xb = std::min(ms[i + 1].s, ss.s_hi);
+                            if (xb - xa < 1e-9) continue;
+                            ss.max_shear = std::max(ss.max_shear, std::abs(p.offset_m(xb) - p.offset_m(xa)) / (xb - xa));
+                        }
+                }
+            }
             for (const auto& part : p.offset)
                 for (std::size_t k = 1; k < part.f.knots.size(); ++k) probe((part.f.knots[k - 1].s_m + part.f.knots[k].s_m) / 2.0);
             for (double st = 0.0; st <= p.length_m; st += 1.0) probe(st);
@@ -2161,37 +2205,6 @@ struct LaneProfileSolver::Impl {
         if (!r.split_sum_exact && (!r.measured[1] || r.margin[1] > -0.001)) { r.measured[1] = true; r.margin[1] = -0.001; r.worst_tag[1] = 4; }
         // I6 (ROADS V3): the mesh as served (R5: facing non-counted bands absent on open sides, design 2.3) - boundaries on the way's
         // fitted reference samples (the census views draw the same)
-        // ROADS ruling R-1: meshed per fit stretch (the stretches encoding 10 fits: b.fit concatenates fit_stretch with the same limits,
-        // a stretch starts at a segment with break_before), the profile read at the way station; no quad spans a stretch boundary
-        const auto stretch_meshes = [&](const WayData& d) {
-            std::vector<std::vector<RefSample>> out;
-            if (!d.ref || d.ref->segments.empty()) return out;
-            const auto& sg = d.ref->segments;
-            std::vector<std::size_t> starts;
-            for (std::size_t i = 0; i < sg.size(); ++i) if (i == 0 || sg[i].break_before) starts.push_back(i);
-            for (std::size_t k = 0; k < starts.size(); ++k) {
-                const std::size_t i0 = starts[k], i1 = k + 1 < starts.size() ? starts[k + 1] : sg.size();
-                const double s0 = sg[i0].station_m, s1 = i1 < sg.size() ? sg[i1].station_m : d.length;
-                const auto pose = [&](double st) {
-                    std::size_t i = i0;
-                    while (i + 1 < i1 && sg[i + 1].station_m <= st) ++i;
-                    return sg[i].curve.at(std::clamp(st - sg[i].station_m, 0.0, sg[i].curve.length));
-                };
-                std::vector<RefSample> v;
-                const auto push = [&](double st) {
-                    if (!v.empty() && st - v.back().s < 1e-6) return;
-                    const auto q = pose(st);
-                    if (!q) return;
-                    double sn, cs; det::sincos(q->heading, sn, cs);
-                    v.push_back({q->x, q->y, cs, sn, st});
-                };
-                push(s0);
-                for (double st = std::floor(s0) + 1.0; st < s1 - 1e-6; st += 1.0) push(st);
-                push(s1);
-                if (v.size() >= 2) out.push_back(std::move(v));
-            }
-            return out;
-        };
         for (const auto& p : cp.ways) {
             const auto& d = way(p.way_id);
             const auto meshes = stretch_meshes(d);

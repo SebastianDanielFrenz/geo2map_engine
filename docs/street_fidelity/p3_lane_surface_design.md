@@ -411,7 +411,13 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   I5 (margin -1.75), 25675133 (solved 0.232 vs free 0.203) still fails; I4 39 -> 36, fm fallback 16.57 % -> 16.28 %) (0 by
   construction up to interpolation error; once g >= 0 the facing edge leaves at the link's divergence angle, which is
   no shift and is not bounded - beyond the last g < 0 sample only (i) applies, to the secondary's own ramp-out); the shear (|dc/ds| of the secondary's own sections) is within
-  `profile.max_shared_shift_per_m`; beyond it the fallback reason is `shear`.
+  `profile.max_shared_shift_per_m`; beyond it the fallback reason is `shear`. ROADS ruling S1 (2026-11-23, the R-1 principle): the shear is
+  measured on the served geometry - the secant |dc|/|ds| between consecutive served stations of the fit stretch (the I6
+  sampling: stretch start, every whole metre, stretch end; the mesh is linear between them), each station pair clipped to the
+  shared-overlap stretch. A Hermite peak between two stations is not meshed and cannot shear the surface. Region home-r1: shear
+  fallbacks 14 -> 4 (28200261 1.07, 6005563309 1.06, 13312037253 1.74, 9574617618 2.47 /m stay); of the 10, 5 pass and 5 show
+  the invariant the shear masked (I4 x2, I2 x2, I1); fm failing 70 -> 65. Rejected: the analytic peak (Hermite midpoints and
+  every metre) - it judges slopes no quad serves.
 - I5 one edge (Q5): at every `nose_step_m` station of an open side before its located open end (ruling I5 (ii)) the
   partner way is abreast (a valid projection) with a facing gap in [-`overlap_tol_mm`, `nose_gap_m` +
   `overlap_tol_mm`]; a closed side is I1's. Since ROADS ruling d_last' (2026-11-23) the located nose station itself

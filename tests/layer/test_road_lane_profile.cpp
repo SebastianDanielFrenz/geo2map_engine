@@ -26,6 +26,9 @@
 //   SA29 the bound back to ctol only   -> P4a fails (a free 0.5 m step with a neutral solve falls back)
 //   SA31 rule 3 ignores the plan's angle_junction flag (open rate only)   -> P2' lane profile fails (the collinear-opposite end
 //        is placed, an angle fallback)
+// ROADS ruling S1, 2026-11-23 (the shear on served stations):
+//   SA32 the shear sampled at the part-knot midpoints again (analytic Hermite slope)   -> SH1 fails (the 0.95 m secant step with a
+//        1.4 midpoint slope falls back)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -889,4 +892,55 @@ TEST_CASE("P2' lane profile: an interval the plan flagged by its node angle is a
     CHECK(s->cp.fallback != ProfileFallback::Angle);
     CHECK(s->cp.intervals == 0);
     CHECK(s->cp.junctions == 1);
+}
+
+// ROADS ruling S1 (2026-11-23, the R-1 principle): the shear inside a shared-overlap stretch is the secant |dc|/|ds| between
+// consecutive served stations (the I6 sampling: whole metres along the fit stretch), not the analytic Hermite slope between them.
+// A 1 m Hermite step between whole-metre stations: rise 0.95 with end slopes 0.05 peaks at 1.4 m/m mid-segment but serves a 0.95
+// secant - it passes; rise 1.1 (secant 1.1) falls back on shear.
+TEST_CASE("SH1 lane profile: the shear is measured on the served stations (ROADS ruling S1)", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -187}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    const LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                                   builtin_lane_profile_rules_de(), plan);
+    std::size_t idx = plan.components.size();
+    for (std::size_t i = 0; i < plan.components.size(); ++i)
+        if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), std::int64_t{12})) idx = i;
+    REQUIRE(idx < plan.components.size());
+    const double limit = builtin_lane_profile_rules_de().max_shared_shift_per_m;
+    REQUIRE(limit == 1.0);
+    const auto shear_of = [&](double rise) {
+        ComponentProfile cp = solver.construct(idx);
+        WayProfile* w = nullptr;
+        for (auto& x : cp.ways) if (x.way_id == 12) w = &x;
+        REQUIRE(w);
+        REQUIRE(w->length_m > 40.0);
+        ProfilePart part;
+        part.rule = ProfileRule::Secondary;
+        part.node_id = 2;
+        part.end = 0;
+        part.f.kind = KnotKind::Hermite;
+        part.f.knots = {{0.0, 0.0, 0.0}, {20.0, 0.0, 0.05}, {21.0, rise, 0.05}, {40.0, rise, 0.0}};
+        w->offset = {part};
+        for (auto& bw : w->width) bw.clear();
+        cp.stretches.clear();
+        ComponentProfile::SharedStretch ss;
+        ss.node_id = 2; ss.secondary_way = 12; ss.way_id = 12; ss.s_lo = 0.0; ss.s_hi = 40.0;
+        cp.stretches.push_back(ss);
+        const auto r = solver.check(idx, cp);
+        REQUIRE(r.shear_measured);
+        return std::pair<double, double>{cp.stretches.front().max_shear, std::abs(w->offset_slope(20.5))};
+    };
+    const auto [pass_shear, pass_peak] = shear_of(0.95);
+    CAPTURE(pass_shear, pass_peak);
+    CHECK(pass_peak > 1.39);                       // the analytic peak between the stations is over the limit
+    CHECK(std::abs(pass_shear - 0.95) < 1e-9);     // the served secant is the measure
+    CHECK(pass_shear <= limit);
+    const auto [fail_shear, fail_peak] = shear_of(1.1);
+    CAPTURE(fail_shear, fail_peak);
+    CHECK(std::abs(fail_shear - 1.1) < 1e-9);
+    CHECK(fail_shear > limit);
 }
