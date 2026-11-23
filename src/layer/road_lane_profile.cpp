@@ -1061,6 +1061,7 @@ struct LaneProfileSolver::Impl {
         double push_coarse = 0, push_loc = 0;          // census: the overlap part at those two stations (the ramp-out start)
         double g_max = 0, fo_end = 0, fp_end = 0, fp_v = 0;   // census (ROADS J2), see IntervalNote
         int ramp_o = -1, ramp_p = -1;                         // census (ROADS S2), see IntervalNote
+        int cap_o = 0, cap_p = 0;                             // census (ROADS S3), see IntervalNote
         std::vector<ComponentProfile::SharedStretch> stretches;
     };
     // Rule 3 for one live interval (design 2.4, ruling A). At every sample d (nose_step_m apart, node to open end) with the free facing
@@ -1335,9 +1336,27 @@ struct LaneProfileSolver::Impl {
         if (Fp.knots.size() >= 2) out.fp_v = Fp.knots[Fp.knots.size() - 2].v_m;
         if (d_last >= 0) { out.d_lo = std::max(0.0, d_first - step); out.d_hi = d_last_loc; }
         // distribute onto the legs
-        const auto distribute = [&](const KnotFunction& F, int& outcome) {
-            const double dend = F.knots.back().s_m;
+        // ROADS ruling S3 (2026-11-23): a ramp-out never crosses a node of degree >= 3. It ends at the first such node inside it
+        // (value 0 there): its end knot moves to the node, the data stretch keeps its knots (rule 4's arithmetic, D + (x - D) f with
+        // f = room / ramp length: the ramp-out is one segment, so only its end moves) and I4 (i) against the K1 limit judges it.
+        const auto junction_at = [&](std::int64_t node) { return node != 0 && graph(node).ends.size() >= 3; };
+        const auto distribute = [&](const KnotFunction& F_in, int& outcome, int& capped) {
+            KnotFunction F = F_in;
+            double dend = F.knots.back().s_m;
             const double ddata = F.knots.size() >= 2 ? F.knots[F.knots.size() - 2].s_m : 0.0;   // the last data knot; the ramp-out follows
+            const auto cap_at = [&](double x, int kind) {
+                if (F.knots.size() < 2 || !(x > ddata + 1e-9 && x < dend - 1e-9)) return;
+                F.knots.back().s_m = x;
+                dend = x;
+                capped = std::max(capped, kind);
+            };
+            // a chain leg starting inside the ramp-out at a node of degree >= 3 (stretches split at every such node)
+            for (const auto& leg : si.secondary_legs) {
+                if (leg.from_m >= dend) break;
+                if (leg.from_m <= ddata + 1e-9) continue;
+                const auto& dd = way(leg.way_id);
+                if (dd.way && junction_at(dd.way->node_ids[leg.ref])) { cap_at(leg.from_m, 1); break; }
+            }
             // ROADS ruling Q3b: the leg the chain ends on carries the whole ramp-out, its knots at their unclamped stations beyond the
             // way end; rule 4 then compresses it into what is left of the way (never cut off at the way end)
             const ChainLeg* last_leg = nullptr;
@@ -1346,24 +1365,45 @@ struct LaneProfileSolver::Impl {
                 if (!std::binary_search(comp_ways.begin(), comp_ways.end(), leg.way_id) || !way(leg.way_id).ok) continue;
                 last_leg = &leg;
             }
+            // ROADS ruling S2 (2026-11-23): a chain stop ends the DATA, not the part. When the data reaches the last leg's end and the
+            // same way continues beyond that station, the ramp-out is placed on the way from there (its unclamped stations as in
+            // Q3b, rule 4 compresses it into the room left, K1 decides). When the way itself ends at the stop the ramp-out is
+            // dropped as before (I2 fallback): at a node of degree >= 3 by the ruling; at a plain two-way joint the chain walk never
+            // stops unless its limit or the lane links end it, so that case is only reported. Way-continues tolerance: 1 m (the
+            // chain samples are whole metres, a way length is not). S3: on the way beyond the stop the ramp-out ends at the first
+            // node of degree >= 3 before the way end.
+            bool s2_overrun = false;
+            if (last_leg) {
+                const ChainLeg& leg = *last_leg;
+                const auto& d = way(leg.way_id);
+                if (leg.to_m < dend && ddata >= leg.to_m - 1e-9) {
+                    const double se = leg.leaves ? node_station(d, leg.ref) + (leg.to_m - leg.from_m) : node_station(d, leg.ref) - (leg.to_m - leg.from_m);
+                    const double room = leg.leaves ? d.length - se : se;
+                    if (room > 1.0) {
+                        s2_overrun = true;
+                        outcome = 1;
+                        const auto st = b.stretches(leg.way_id);
+                        if (st && d.way) {
+                            const auto last_ref = static_cast<std::uint32_t>(d.way->node_ids.size() - 1);
+                            double best = -1;
+                            for (const auto& x : *st)
+                                for (const std::uint32_t r : {x.start_ref, x.end_ref}) {
+                                    if (r == 0 || r == last_ref || d.way->node_ids[r] == si.secondary_stop_node || !junction_at(d.way->node_ids[r])) continue;
+                                    const double rs = node_station(d, r);
+                                    const double ahead = leg.leaves ? rs - se : se - rs;
+                                    if (ahead > 1e-9 && (best < 0 || ahead < best)) best = ahead;
+                                }
+                            if (best > 0) cap_at(leg.to_m + best, 2);
+                        }
+                    } else outcome = (si.secondary_stop_node != 0 && graph(si.secondary_stop_node).ends.size() == 2) ? 3 : 2;
+                } else if (outcome < 0) outcome = ddata < leg.to_m ? 0 : -1;
+            }
             for (const auto& leg : si.secondary_legs) {
                 if (leg.from_m >= dend) break;
                 if (!std::binary_search(comp_ways.begin(), comp_ways.end(), leg.way_id)) continue;
                 const auto& d = way(leg.way_id);
                 if (!d.ok) continue;
-                bool overrun = &leg == last_leg && leg.to_m < dend && ddata < leg.to_m;
-                // ROADS ruling S2 (2026-11-23): a chain stop ends the DATA, not the part. When the data reaches the last leg's end and the
-                // same way continues beyond that station, the ramp-out is placed on the way from there (its unclamped stations as in
-                // Q3b, rule 4 compresses it into the room left, K1 decides). When the way itself ends at the stop the ramp-out is
-                // dropped as before (I2 fallback): at a node of degree >= 3 by the ruling; at a plain two-way joint the chain walk never
-                // stops unless its limit or the lane links end it, so that case is only reported. Way-continues tolerance: 1 m (the
-                // chain samples are whole metres, a way length is not).
-                if (&leg == last_leg && leg.to_m < dend && ddata >= leg.to_m - 1e-9) {
-                    const double se = leg.leaves ? node_station(d, leg.ref) + (leg.to_m - leg.from_m) : node_station(d, leg.ref) - (leg.to_m - leg.from_m);
-                    const double room = leg.leaves ? d.length - se : se;
-                    if (room > 1.0) { overrun = true; outcome = 1; }
-                    else outcome = (si.secondary_stop_node != 0 && graph(si.secondary_stop_node).ends.size() == 2) ? 3 : 2;
-                } else if (&leg == last_leg && outcome < 0) outcome = ddata < leg.to_m ? 0 : -1;
+                const bool overrun = &leg == last_leg && leg.to_m < dend && (ddata < leg.to_m || s2_overrun);
                 const double a = leg.from_m, bb = overrun ? dend : std::min(leg.to_m, dend);
                 std::vector<double> xs{a};
                 for (const auto& k : F.knots) if (k.s_m > a && k.s_m < bb) xs.push_back(k.s_m);
@@ -1396,8 +1436,8 @@ struct LaneProfileSolver::Impl {
                 pr[leg.way_id].offset.push_back(std::move(part));
             }
         };
-        distribute(Fo, out.ramp_o);
-        distribute(Fp, out.ramp_p);
+        distribute(Fo, out.ramp_o, out.cap_o);
+        distribute(Fp, out.ramp_p, out.cap_p);
         // the stretch on each secondary way it covers
         if (out.d_lo >= 0)
             for (const auto& leg : si.secondary_legs) {
@@ -1597,6 +1637,7 @@ struct LaneProfileSolver::Impl {
             nt.d_last_coarse = o.d_last_coarse; nt.d_last_loc = o.d_last_loc; nt.push_coarse = o.push_coarse; nt.push_loc = o.push_loc;
             nt.g_max = o.g_max; nt.fo_end = o.fo_end; nt.fp_end = o.fp_end; nt.fp_v = o.fp_v;
             nt.ramp_o = o.ramp_o; nt.ramp_p = o.ramp_p;
+            nt.cap_o = o.cap_o; nt.cap_p = o.cap_p;
             if (o.angle && !o.junction) angle = true;   // ROADS ruling P1: never for a junction interval
             cp.notes.push_back(nt);
             for (auto& x : o.stretches) cp.stretches.push_back(x);

@@ -58,7 +58,7 @@
 //      (sec_dir: +1 the secondary leaves the node, -1 enters, 0 two-way; single_ref: the single arm of three directional arms carries
 //      a secondary ref 1 / not 0 / no single arm -1) ... g_max fo_end fp_end fp_v open_junction angle_junction (ROADS P2': the
 //      junction cause, open rate (c) / the plan's node-angle flag) ramp_o ramp_p (ROADS S2: where each ramp-out went when the data
-//      reached the chain end, see IntervalNote)   (one per live interval rule 3 saw; junction: ruling c)
+//      reached the chain end, see IntervalNote) cap_o cap_p (ROADS S3: the ramp-out ended at a node of degree >= 3)   (one per live interval rule 3 saw; junction: ruling c)
 //   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate over_one_m   (one per shared-overlap stretch per way)
 //   PT way highway band kind width_mm   (a counted non-parking band outside [min_lane_mm, max_lane_mm] by its own tags)
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
@@ -718,12 +718,12 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             const std::string r1 = lane_graph_class_name(match_node_lanes(*builder, nt.node_id, rr, lg));
             int sec_dir = 9, n_arms = 0, single = -1;
             arm_info(nt.node_id, nt.secondary_way, sec_dir, n_arms, single);
-            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f %.4f %.1f %.1f %.4f %.4f %d %d %d %.4f %.2f %.2f %.4f %d %d %d %d\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
+            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f %.4f %.1f %.1f %.4f %.4f %d %d %d %.4f %.2f %.2f %.4f %d %d %d %d %d %d\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
                         static_cast<long long>(nt.secondary_way), nt.clamped ? 1 : 0, nt.need_rate, nt.class_rate, nt.node_target ? 1 : 0,
                         nt.overlap_m, nt.cos_node_valid ? 1 : 0, nt.cos_node, nt.cos_last_valid ? 1 : 0, nt.cos_last, nt.min_cos, nt.angle ? 1 : 0,
                         nt.junction ? 1 : 0, r1.c_str(), sw ? tag_of(*sw, "highway").c_str() : "?", nt.g_free0, nt.open_m, nt.open_rate, nt.g_free_mean,
                         nt.d_last_coarse, nt.d_last_loc, nt.push_coarse, nt.push_loc, sec_dir, n_arms, single, nt.g_max, nt.fo_end, nt.fp_end, nt.fp_v,
-                        nt.open_junction ? 1 : 0, nt.angle_junction ? 1 : 0, nt.ramp_o, nt.ramp_p);
+                        nt.open_junction ? 1 : 0, nt.angle_junction ? 1 : 0, nt.ramp_o, nt.ramp_p, nt.cap_o, nt.cap_p);
         }
         for (const auto& ss : cp.stretches) {
             const auto* sw = way_at(ss.way_id);

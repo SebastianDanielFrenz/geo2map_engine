@@ -256,6 +256,9 @@ struct ComponentProfile {
         // same way beyond the chain stop, 2 the way ends at the stop at a node of degree >= 3 (dropped, as before), 3 the way ends at
         // a plain two-way joint (dropped; reported, not continued)
         int ramp_o = -1, ramp_p = -1;
+        // census only (ROADS ruling S3): the ramp-out ended early at a node of degree >= 3 - 0 no, 1 at a chain leg's start node, 2 at
+        // a junction on the way beyond an S2 chain stop
+        int cap_o = 0, cap_p = 0;
     };
     std::vector<IntervalNote> notes;
     // One per secondary way a shared-overlap stretch lies on (ascending node, interval way, way, s_lo). Shear figures filled by check.

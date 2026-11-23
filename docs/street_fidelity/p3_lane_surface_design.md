@@ -331,7 +331,12 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    as before (I2 fallback) at a node of degree >= 3; a plain two-way joint never stops the walk but by its limit or a
    lane-link end and is only counted (census PN ramp_o / ramp_p). Region home-r1: 7 intervals placed on the same way,
    2 components to none (the two I2 joints of ruling P4a), no other fallback moved; the stop node is no component node,
-   so no I2 joint reads the offset there. The data stretches of the two ends overlapping, or
+   so no I2 joint reads the offset there. A ramp-out never crosses a node of degree >= 3 (ROADS ruling S3, 2026-11-23):
+   it ends at the first such node inside it - a chain leg's start node, or a junction on the way beyond an S2 stop -
+   with value 0 there; the ramp-out being one segment, only its end knot moves (rule 4's D + (x - D) f), and I4 (i)
+   against the K1 limit judges it (census PN cap_o / cap_p). Region home-r1: 18 crossings in 13 intervals before
+   (|value at the node| p50 0.007, p90 0.72, max 2.24 m); I2 10 -> 9, one conflict merge less (a component split
+   in two passing ones). The data stretches of the two ends overlapping, or
    nothing left for a ramp with a nonzero amount, is the fallback `length` (counted separately); I4 (i) judges the
    scaled ramps. Called after rule 2 and once more per way when its profile is final (below). Every probe that reads
    a neighbour's boundary uses the served lengths.

@@ -32,6 +32,8 @@
 // ROADS ruling S2, 2026-11-23 (a chain stop ends the data, not the part):
 //   SA33 the old overrun condition (ddata < leg.to_m) - no ramp-out when the data reaches a chain stop mid-way along the way
 //                                                                                    -> S2 fails (the value is held to the way end)
+// ROADS ruling S3, 2026-11-23 (a ramp-out never crosses a node of degree >= 3):
+//   SA34 no cap at a chain leg's degree >= 3 start node (crossing allowed)           -> S3 fails (the ramp-out runs on past the fork node)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -974,4 +976,34 @@ TEST_CASE("S2 lane profile: the ramp-out continues on the same way beyond an at-
     CHECK(std::abs(v_stop) > 0.01);     // the data reaches the crossing with a nonzero shift
     CHECK(beyond > 21.0);               // a knot beyond the chain stop on the same way
     CHECK(std::abs(v_end) < 1e-9);      // the ramp-out returns to 0 before the way end
+}
+
+// ROADS ruling S3 (2026-11-23): a ramp-out never crosses a node of degree >= 3. The branch way 12 forks again 30 m out (node 5:
+// ways 13 and 14 leave it); the shared overlap's data ends before that node and its ramp-out would run on past it. It ends at node 5
+// with value 0 there: no pure ramp-out part (no data stretch) of the node-2 interval lies beyond it. (The d_p part's own data runs
+// on past the node - data, not a ramp-out.)
+TEST_CASE("S3 lane profile: the ramp-out ends at a fork node it would cross", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {30, -6}}, {4, {400, -80}}, {9, {200, -150}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link")),
+         way(13, {5, 4}, oneway(1, "trunk_link")), way(14, {5, 9}, oneway(1, "trunk_link"))});
+    const auto s = solve_with(g, 12);
+    REQUIRE(s);
+    const auto* n = note_of(s->cp, 2, 12);
+    REQUIRE(n);
+    CAPTURE(n->cap_o, n->cap_p, n->ramp_o, n->ramp_p, n->d_last_loc, n->fo_end, n->fp_end, n->junction);
+    CHECK_FALSE(n->junction);
+    CHECK((n->cap_o == 1 || n->cap_p == 1));
+    const WayProfile* w = nullptr;
+    for (const auto& x : s->cp.ways) if (x.way_id == 12) w = &x;
+    REQUIRE(w);
+    double v_mid = 0;
+    for (double st = 0; st <= w->length_m; st += 0.5) v_mid = std::max(v_mid, std::abs(w->offset_m(st)));
+    int beyond = 0;
+    for (const auto& x : s->cp.ways)
+        if (x.way_id == 13 || x.way_id == 14)
+            for (const auto& p : x.offset) if (p.rule == ProfileRule::Secondary && p.node_id == 2 && p.data_m < 0) ++beyond;
+    CAPTURE(v_mid, beyond, w->length_m, w->offset_m(w->length_m), profile_fallback_name(s->cp.fallback));
+    CHECK(v_mid > 0.01);                                  // the shared overlap shifts way 12
+    CHECK(std::abs(w->offset_m(w->length_m)) < 1e-9);     // 0 at the fork node
+    CHECK(beyond == 0);                                   // no ramp-out of the node-2 interval past it
 }
