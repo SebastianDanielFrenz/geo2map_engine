@@ -1701,7 +1701,10 @@ struct LaneProfileSolver::Impl {
         // with no crossing within the way is abreast all the way and is checked from the node on. Pairs sharing no node: unchanged.
         // The free overlap of way a at station s with way b (nearest sample, |along| <= 1 as below, no angle test: L_ov is the rule-3
         // routine, pure geometry, so a ref line that leaves the node steeper than 45 deg still counts from the node); nullopt: b ends
-        const auto free_ov = [&](const WayData& da, double s, const WayData& db) -> std::optional<double> {
+        // there (no sample of b within one metre along) - never a crossing. walk_lov (J1, single way pair) ends its walk there: the
+        // partner way's end; chain_lov (J1b) reads the partner chain's other ways and ends only where a chain ends.
+        const auto free_ov = [&](const WayData& da, double s, const WayData& db, double* dist = nullptr) -> std::optional<double> {
+            if (!da.ok || !db.ok || da.samples.empty()) return std::nullopt;
             const RefSample& a = sample_at(da, s);
             const auto ba = bounds(da, nullptr, s);
             const double al = ba[da.first_band], ar = ba[da.last_band + 1];
@@ -1714,40 +1717,113 @@ struct LaneProfileSolver::Impl {
             const RefSample& q = db.samples[bk];
             const double along = (a.x - q.x) * q.cs + (a.y - q.y) * q.sn;
             if (std::abs(along) > 1.0) return std::nullopt;
+            if (dist) *dist = best;
             const auto bb = bounds(db, nullptr, q.s);
             const double bl = bb[db.first_band], br = bb[db.last_band + 1];
             const double t1 = (a.x - al * a.sn - q.x) * -q.sn + (a.y + al * a.cs - q.y) * q.cs;
             const double t2 = (a.x - ar * a.sn - q.x) * -q.sn + (a.y + ar * a.cs - q.y) * q.cs;
             return std::min(std::max(t1, t2), bl) - std::max(std::min(t1, t2), br);
         };
-        // [lo, hi) stations of way a left out of the abreast check against way b: from each shared node to the located L_ov
+        // The located crossing of one walk of way x from station sn (direction dir) against way y; 0: the walk ends without crossing.
+        // y ending under the walk (free_ov nullopt) is no crossing: the pair is abreast up to y's end, so the walk's L_ov is that
+        // station (the single-way analogue of J1b's "abreast to the chain end").
+        const auto walk_lov = [&](const WayData& dx, double sn, double dir, const WayData& dy) {
+            const double hs = rules.shared_knot_min_step_m;
+            const double room = dir > 0 ? dx.length - sn : sn;
+            double prev_d = 0, prev_ov = 0;
+            for (double d = 0.0; d <= room + 1e-9; d += hs) {
+                const auto ov = free_ov(dx, sn + dir * d, dy);
+                if (!ov || *ov <= 0.0) return d > 0.0 ? (ov ? prev_d + (d - prev_d) * prev_ov / (prev_ov - *ov) : prev_d) : 0.0;
+                prev_d = d; prev_ov = *ov;
+            }
+            return 0.0;
+        };
+        // [lo, hi) stations of way a left out of the abreast check against way b. ROADS ruling J1 (2026-11-23): L_ov is a property of
+        // the pair at the node, one number - the largest crossing located on either way's walk from that node (every ref of each way
+        // at the node, both directions); each way skips [0, min(L_ov, its own room)] in every direction from the node. Only when no
+        // walk crosses is the pair abreast all the way and checked from the node on. (Rejected: a per-way L_ov - a short stub never
+        // crosses within its own length and then fails against its partner's junction area.)
         const auto shared_skip = [&](const WayData& da, const WayData& db, std::vector<std::pair<double, double>>& out) {
             out.clear();
             if (!da.way || !db.way) return;
-            const double hs = rules.shared_knot_min_step_m;
             for (std::uint32_t ra = 0; ra < da.way->node_ids.size(); ++ra) {
                 const auto nid = da.way->node_ids[ra];
                 if (std::find(db.way->node_ids.begin(), db.way->node_ids.end(), nid) == db.way->node_ids.end()) continue;
+                double lov = 0.0;
+                for (const auto* w : {&da, &db}) {
+                    const auto* o = w == &da ? &db : &da;
+                    for (std::uint32_t r2 = 0; r2 < w->way->node_ids.size(); ++r2) {
+                        if (w->way->node_ids[r2] != nid) continue;
+                        const double s2 = node_station(*w, r2);
+                        for (const double dir : {1.0, -1.0}) {
+                            lov = std::max(lov, walk_lov(*w, s2, dir, *o));
+                        }
+                    }
+                }
+                if (!(lov > 0.0)) continue;   // no crossing on either way: abreast all the way, checked from the node on
                 const double sn = node_station(da, ra);
                 for (const double dir : {1.0, -1.0}) {
                     const double room = dir > 0 ? da.length - sn : sn;
                     if (room <= 0.0) continue;
-                    double prev_d = 0, prev_ov = 0, lov = 0;
-                    bool crossed = false;
-                    for (double d = 0.0; d <= room + 1e-9; d += hs) {
-                        const auto ov = free_ov(da, sn + dir * d, db);
-                        if (!ov || *ov <= 0.0) {
-                            crossed = true;
-                            if (d > 0.0) lov = ov ? prev_d + (d - prev_d) * prev_ov / (prev_ov - *ov) : prev_d;
-                            break;
-                        }
-                        prev_d = d; prev_ov = *ov;
-                    }
-                    if (!crossed || lov <= 0.0) continue;   // no crossing: abreast all the way, checked from the node on
-                    out.push_back(dir > 0 ? std::make_pair(sn, sn + lov) : std::make_pair(sn - lov, sn));
+                    const double l = std::min(lov, room);
+                    out.push_back(dir > 0 ? std::make_pair(sn, sn + l) : std::make_pair(sn - l, sn));
                 }
             }
         };
+        // ROADS ruling J1b (2026-11-23): at a node with a rule-3 interval the skip is a property of the pair of CHAINS (the plan's
+        // walk_chain legs, secondary and primary), not of the two ways. L_ov = the largest crossing located on the walks of either
+        // chain from the node against the other chain; a partner WAY ending inside the walk is no crossing (the walk reads the partner
+        // chain's next way), only a chain ending ends the walk ("abreast to the chain end": the skip reaches that station). Every way
+        // on either chain skips its part of [0, L_ov] measured along its chain, against every way of the other chain. Pairs on no
+        // such chain pair keep the J1 rule above. A pair at a chain node takes the union of both skips: the chain walk runs one way
+        // (the plan's legs), the J1 walk both ways from the node; the chain skip alone newly failed 6 region components on the
+        // junction side the chain does not walk. (Rejected: the J1 per-way pair alone - a 3.34 m stub ends the pair while the
+        // overlap carries on into the next way, which shares no node with the partner and was checked from its start.)
+        const auto chain_lov = [&](const std::vector<ChainLeg>& X, const std::vector<ChainLeg>& Y) {
+            if (X.empty() || Y.empty()) return 0.0;
+            const double total = X.back().to_m, hs = rules.shared_knot_min_step_m;
+            double prev_d = 0, prev_ov = 0;
+            for (double d = 0.0;; d += hs) {
+                if (d > total + 1e-9) return prev_d > 0.0 ? total : 0.0;   // X ends abreast
+                const LegPos lp = leg_at(X, d);
+                if (!lp.leg) return 0.0;
+                const WayData& dx = way(lp.leg->way_id);
+                std::optional<double> ov;
+                double bd = -1;
+                for (const auto& ly : Y) {
+                    double dist = 0;
+                    const auto o = free_ov(dx, lp.s, way(ly.way_id), &dist);
+                    if (o && (bd < 0 || dist < bd)) { bd = dist; ov = o; }
+                }
+                if (!ov) return d > 0.0 ? prev_d : 0.0;   // Y ends here: abreast to its end
+                if (*ov <= 0.0) return d > 0.0 ? prev_d + (d - prev_d) * prev_ov / (prev_ov - *ov) : 0.0;
+                prev_d = d; prev_ov = *ov;
+            }
+        };
+        std::map<std::pair<std::int64_t, std::int64_t>, std::vector<std::pair<double, double>>> chain_skip;
+        for (const SharedInterval* si : intervals_of(c)) {
+            const auto& S = si->secondary_legs;
+            const auto& P = si->primary_legs;
+            const double lov = std::max(chain_lov(S, P), chain_lov(P, S));
+            for (int side = 0; side < 2; ++side) {
+                const auto& X = side == 0 ? S : P;
+                const auto& Y = side == 0 ? P : S;
+                for (const auto& lx : X) {
+                    for (const auto& ly : Y) {
+                        if (lx.way_id == ly.way_id) continue;
+                        if (!(lov > lx.from_m)) continue;
+                        const WayData& d = way(lx.way_id);
+                        if (!d.ok) continue;
+                        const double s0 = node_station(d, lx.ref);
+                        // the plan's legs are whole metres: a leg L_ov passes in full covers its way up to the way's end
+                        const double room = lx.leaves ? d.length - s0 : s0;
+                        const double l = lov >= lx.to_m && &lx != &X.back() ? room : std::min(lov, lx.to_m) - lx.from_m;
+                        const double s1 = std::clamp(lx.leaves ? s0 + l : s0 - l, 0.0, d.length);
+                        chain_skip[{lx.way_id, ly.way_id}].push_back({std::min(s0, s1), std::max(s0, s1)});
+                    }
+                }
+            }
+        }
         std::vector<std::vector<std::pair<double, double>>> skips(cp.ways.size());
         std::vector<char> have_skip(cp.ways.size());
         for (const auto& pa : cp.ways) {
@@ -1764,7 +1840,12 @@ struct LaneProfileSolver::Impl {
                     const auto& db = way(pb.way_id);
                     if (a.x < db.min_x - 30 || a.x > db.max_x + 30 || a.y < db.min_y - 30 || a.y > db.max_y + 30) continue;
                     const auto ib = static_cast<std::size_t>(&pb - cp.ways.data());
-                    if (!have_skip[ib]) { shared_skip(da, db, skips[ib]); have_skip[ib] = 1; }
+                    if (!have_skip[ib]) {
+                        shared_skip(da, db, skips[ib]);   // the J1 node skip, then the J1b chain skip on top (union)
+                        const auto it = chain_skip.find({pa.way_id, pb.way_id});
+                        if (it != chain_skip.end()) skips[ib].insert(skips[ib].end(), it->second.begin(), it->second.end());
+                        have_skip[ib] = 1;
+                    }
                     bool skipped = false;
                     for (const auto& iv : skips[ib]) if (s > iv.first - 1e-9 && s < iv.second - 1e-9) skipped = true;
                     if (skipped) continue;

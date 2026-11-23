@@ -326,6 +326,21 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   linearly in the bracketing pair where it reaches 0. A pair with no crossing within the way is abreast all the way
   and is checked from the node on. Pairs sharing no node are unchanged. The inner corner at a shared node is the
   node's surface (junction area or shared interval), not two carriageways abreast.
+  (J1, ROADS ruling 2026-11-23) L_ov is a property of the pair at the node, one number: the largest crossing located
+  on any walk of either way from that node (every ref at the node, both directions); each way skips [0, min(L_ov, its
+  room)] in every direction from the node. A partner way ending under the walk is no crossing: the pair is abreast up
+  to that end and the walk's L_ov is there. Rejected: a per-way L_ov (a short stub never crosses within its own length
+  and then fails against its partner's junction area).
+  (J1b, ROADS ruling 2026-11-23) At a node with a live rule-3 interval the skip is also a property of the pair of
+  CHAINS (the plan's `walk_chain` legs, the same continuation rule 3 walks): L_ov = the largest crossing located on the
+  walk of either chain against the other chain; a partner way ending inside the walk is no crossing (the walk reads
+  the partner chain's next way), only a chain ending ends it (abreast to the chain end). Every way on either chain
+  skips its part of [0, L_ov] along its chain, against every way of the other chain; a leg L_ov passes in full skips
+  to its way's end (the legs are whole metres). The pair's skip is the union of the J1 node skip and the chain skip:
+  the chain skip alone newly failed 6 region components on the junction side the chain does not walk. Region
+  (home-2026-09r1): I1 27 (base) -> 18 (J1) -> 15 (J1b). The three left (two pairs sharing no node; one pair of service
+  ways that merge at one end and start abreast at the other, forking off a third way at two different nodes) are
+  outside both rules.
   (d) The outer bands of a landing (ROADS ruling Q2, 2026-11-23) are counted, not checked: a landed stretch whose outer
   non-counted band overlaps the through way's is reported (census `outer_overlap_landings`, region 54 landings in 50
   components) and is no fallback. A cap on the landing walk was rejected (vault G2M-037).
@@ -468,3 +483,10 @@ Until R6 both paths build; `g2m_lane_census` compares them.
 - Encoding 11 changes what racing_game reads; old stores need a re-bake (allowed).
 - Lanes wider than 5 m on one-lane streets (1066 ways, 88 km): the lane profile gives the excess to shoulders unless
   ruled otherwise.
+- Ribbon overlap of non-counted bands (ROADS ruling J3, 2026-11-23; HyDPP G2M-15): R2 has no general rule for the
+  shoulder/verge bands of two ribbons overlapping outside a shared node's surface; road_ribbons draws both and only terrain
+  carving resolves the point (paved over verge, lowest core among equals, G2M-032). Census (1 m stations; a point counts
+  when its own outer edge lies in the other way's non-counted strip outside its counted span +- tol, depth past the other's
+  outer edge capped at the own strip width; crossings/junction cores, differing layer/bridge/tunnel and the shared-node
+  zone skipped): 1623 way pairs above overlap_tol - 238 landed pairs (worst 2.50 m), 399 sharing a node (2.60 m), 986
+  sharing none (3.33 m). Not R3 work.
