@@ -226,6 +226,10 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    paid for it: where d_p moves the primary edge toward the secondary the surfaces overlap (I1: 2), where it moves it away the nose
    gap becomes 3 - d_shift (I5: 3), one ramp-out was cut by the way end (I4), one new merge failed I2; fm I4 25 -> 14, I1 7 -> 9,
    I5 24 -> 28, I2 15 -> 16, fm fallback 16.28 % -> 15.75 %.
+   Also rejected (L3b): keep the tail but as two knots (block_m at the data's end slope, secondary_open_m at d_p with slope 0)
+   joined by the Hermite. fm I4 25 -> 20, I1 7 -> 8, I5 24 -> 26, fallback 16.28 % -> 15.99 %; the Hermite leaves the pointwise
+   d_p by p50 0.000 / p90 0.055 / max 3.506 m over the 823 tails and that made a new I1 loser (1.75 m off where the projection
+   switches primary way); 6 tail cases still failed I4. The tail stays pointwise; the tail I4 cases stay fallbacks.
    **Angle limit (ROADS ruling 4, 2026-11-22):**
    - (a) when c(0) comes from linked lanes, the node sample is left out of the angle test and of -g/cos (the link
      fixes c(0));
