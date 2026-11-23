@@ -37,6 +37,7 @@
 //   PC id ways nodes fallback fork_merge intervals rate_clamped max_knots split_exact i1_rate m1..m5 (margin, "-" unmeasured)
 //      w1..w5 (worst way per invariant) shear (shear margin, "-" no shared-overlap stretch) junctions (intervals with outcome junction)
 //      tangled (lanes in no group, rule 2) t1..t5 (where the worst value came from, InvariantReport::worst_tag) s1..s5 (station of it on the worst way)
+//      order_cycle (the interval dependency order has a cycle) late_writes (parts placed on a way already read as a primary)
 //   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
 //   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length
 //      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
@@ -395,10 +396,10 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         }
         char shear[32] = "-";
         if (r.shear_measured) std::snprintf(shear, sizeof shear, "%.4f", r.shear_margin);
-        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d %.1f %.1f %.1f %.1f %.1f\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
+        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d %.1f %.1f %.1f %.1f %.1f %d %zu\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
                     profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
                     r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions, cp.tangled, r.worst_tag[0], r.worst_tag[1], r.worst_tag[2], r.worst_tag[3], r.worst_tag[4],
-                    r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4]);
+                    r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4], cp.order_cycle ? 1 : 0, cp.late_writes);
         // census (ROADS, closed-side abreast I1): the pair, their shared nodes with R1 class and whether a non-Turn link joins them
         // there (n nonturn/turn), and each way's open-interval count in the surface plan
         if (r.worst_tag[0] == 2 && r.i1_partner_way != 0) {

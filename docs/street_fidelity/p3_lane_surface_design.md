@@ -256,6 +256,11 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    5 m sample the ramp-out started from a push the free geometry no longer needed (region p50 0.71 m, max 7.0 m; the
    nose missed `nose_gap_m` by p50 0.40 m, max 3.0 m). The ramp-out joins at d_last' by value only: the Hermite keeps
    its data slope there, bounded to 0 .. 3 x the ramp secant (0 when its sign differs) so the ramp-out stays monotone.
+   **The refinement judges the curve that is built (ROADS, 2026-11-23):** every slope limit - Fritsch-Carlson, the box,
+   the end slope at d_last' - is applied before the fit error is measured, and again after each split. (The bound was
+   applied after the refinement: the cut end slope bent the last accepted segment under its target, unchecked - the
+   I4 (ii) failures at the pair ending at d_last'. Measured, region box with the dependency order below: I4 inside the
+   overlap 75 -> 16, I4 fallback 114 -> 57.)
    Rejected: (a) a zero-value knot at L_ov (the whole tangent change, 6-17 deg on links, in one metre); (b) clamping
    the overlap part to 0 at L_ov (a kink); (c) keeping the 1-2 m outward displacement as a design choice (it is an
    artefact of the sample step).
@@ -273,8 +278,17 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    Hermite keeps its curve); node values stay exact. Where the secondary chain ends, its last way carries the whole
    ramp-out (never cut off at the way end) and rule 4 compresses it. The data stretches of the two ends overlapping, or
    nothing left for a ramp with a nonzero amount, is the fallback `length` (counted separately); I4 (i) judges the
-   scaled ramps. Called after rule 2 and again after rule 3. Every probe that reads a neighbour's boundary uses the
-   served lengths. (Stage 16's bug was the absence of this rule. Rejected: scaling every part by f - it steepens the
+   scaled ramps. Called after rule 2 and once more per way when its profile is final (below). Every probe that reads
+   a neighbour's boundary uses the served lengths.
+   **Order: a secondary reads its primary's final profile (ROADS ruling stale d_p, 2026-11-23).** Rule 3 runs over the
+   live intervals in dependency order: a primary before its secondaries, so a way that is secondary in one interval and
+   primary in another comes after its own primary (its own interval first). A way's second rule 4 runs right before
+   the first interval that reads it as a primary; from then on the way is frozen - no further rule 4 and, in a
+   well-ordered component, no further rule-3 part. Ways never read get their second rule 4 after rule 3. A cycle in
+   the order is the fallback `plan` (counted with the census field `order_cycle`; region box: 4 components). There is
+   no second rule-4 pass over a primary after a secondary's d_p part has copied it. (The old order ran rule 4 once
+   more over every way after all of rule 3: a primary's Relax ramp, squeezed by its own later data stretch, moved
+   after the secondary's d_p part had copied the unsqueezed one - measured v_dp -1.28 against d_shift / cos -0.12.) (Stage 16's bug was the absence of this rule. Rejected: scaling every part by f - it steepens the
    data stretch by 1/f, measured dc/ds 0.478 -> 1.030 at f 0.32.)
    **Blocking stretch (ROADS ruling rule-2 I4, 2026-11-23, option a).** A data stretch blocks authored ramps only
    where it constrains the secondary: the stations with g_free < 0, padded by one `shared_knot_min_step_m` on each
@@ -292,7 +306,9 @@ Invariants, checked by the census on every surface and asserted in tests:
 All tolerances and bounds are keys of the `profile` block of `data/road_rules/de_lane_graph.json` (R3 rulings Q2, Q3, Q5).
 
 - I1 no overlap: lanes of one surface never overlap by more than `overlap_tol_mm`; on a closed side no other way of
-  the component is abreast within `overlap_tol_mm`.
+  the component is abreast within `overlap_tol_mm`. A live interval is checked at its node, at its samples beyond
+  the node, and (ROADS, 2026-11-23: no holes in an invariant) on 0.1 m samples over the last metre before its
+  located L_ov, where the ramp-out joins the data.
   For a pair of ways sharing a node (ROADS ruling abreast I1, 2026-11-23) the abreast check starts at the pair's
   located L_ov from that node: the free overlap of the two ways, walked from the node on `shared_knot_min_step_m`
   samples (nearest sample within 1 m along, no angle test - the rule-3 L_ov routine is pure geometry), located

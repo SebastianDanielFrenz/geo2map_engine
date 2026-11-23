@@ -123,7 +123,7 @@ struct InvariantReport {
     // where the worst value of an invariant came from (census breakdown). I4: 1 the facing edge's rate in the primary's frame
     // (inside the shared overlap), 2 a way's slope outside the shared overlap from a rule-2 part, 3 from a rule-3 part, 4 from a
     // rule-3 ramp-out. I1: 1 a band width, 2 a closed-side abreast overlap, 3 a live interval's node sample, 4 a live interval
-    // beyond the node. I2: 1 a continue, 2 a Begin / End, 3 a group's edges, 4 a group's split sum.
+    // beyond the node, 5 the last metre before L_ov (0.1 m samples). I2: 1 a continue, 2 a Begin / End, 3 a group's edges, 4 a group's split sum.
     int worst_tag[5] = {0, 0, 0, 0, 0};
     bool split_sum_exact = true;       // I2: every Split / Join pair sums to the single lane's width in integer mm
     bool i1_rate = false;              // the worst I1 violation lies on an open side whose construction was rate-limited
@@ -172,6 +172,8 @@ struct ComponentProfile {
     std::size_t intervals = 0;         // live shared intervals placed by rule 3
     bool fork_merge = false;           // the component holds a secondary end that is not a junction (ROADS ruling 4b)
     std::size_t junctions = 0;         // intervals whose outcome is junction
+    bool order_cycle = false;          // the interval dependency order has a cycle (fallback plan; ROADS ruling stale d_p)
+    std::size_t late_writes = 0;       // rule-3 / decay parts placed on a way already read as a primary (census only)
     std::size_t tangled = 0;           // lanes linked to two or more lanes that are themselves such lanes (no group, design 2.4 rule 2)
     bool rate_clamped = false;
     // one per live interval rule 3 placed, ascending (node, secondary way)

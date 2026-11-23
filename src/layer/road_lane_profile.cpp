@@ -1168,9 +1168,14 @@ struct LaneProfileSolver::Impl {
             for (std::size_t i = 0; i < ds.size() && ds[i] <= dmax + 1e-9; ++i) kn.push_back({ds[i], v[i], 0.0});
             if (located && dmax > 0.0 && (kn.empty() || dmax - kn.back().s_m > 1e-9))
                 for (std::size_t j = 0; j < fx.size(); ++j) if (fx[j] == dmax) { kn.push_back({dmax, fv[j], 0.0}); break; }
+            // ROADS ruling (end slope inside the fit, 2026-11-23): the refinement judges exactly the curve that is built, so the end
+            // slope at d_last' is bounded (0..3 x the ramp-out secant, 0 on a sign mismatch) before every error measurement
             const auto end_slope = [&](const std::vector<ProfileKnot>& k) {
                 if (!located || k.size() < 2) return 0.0;
-                return (k.back().v_m - k[k.size() - 2].v_m) / (k.back().s_m - k[k.size() - 2].s_m);
+                const double ds = (k.back().v_m - k[k.size() - 2].v_m) / (k.back().s_m - k[k.size() - 2].s_m);
+                const double rs = -k.back().v_m / std::max(2.0 * std::abs(k.back().v_m) * shift, step);
+                if (!((ds > 0.0 && rs > 0.0) || (ds < 0.0 && rs < 0.0))) return 0.0;
+                return rs > 0.0 ? std::min(ds, 3.0 * rs) : std::max(ds, 3.0 * rs);
             };
             KnotFunction F = monotone_hermite(kn, node_slope, end_slope(kn));
             while (kn.size() <= static_cast<std::size_t>(rules.max_knots)) {
@@ -1302,13 +1307,14 @@ struct LaneProfileSolver::Impl {
                 v.push_back(&si);
         return v;
     }
-    // Kahn order: an interval whose primary chain uses a way of another interval's secondary chain comes after it; ties (and what a
-    // cycle leaves) in plan order.
-    std::vector<const SharedInterval*> order(const std::vector<const SharedInterval*>& v) const {
+    // Kahn order: an interval whose primary chain uses a way of another interval's secondary chain comes after it; ties in plan
+    // order. A cycle is reported (fallback plan); what it leaves is taken in plan order.
+    std::vector<const SharedInterval*> order(const std::vector<const SharedInterval*>& v, bool* cycle = nullptr) const {
         const std::size_t n = v.size();
         std::vector<std::vector<std::int64_t>> sec(n), prim(n);
         for (std::size_t i = 0; i < n; ++i) {
-            for (const auto& l : v[i]->secondary_legs) if (l.from_m < v[i]->secondary_open_m || l.from_m == 0) sec[i].push_back(l.way_id);
+            // every leg rule 3 may write: the data stretch and the ramp-out beyond the open end (ROADS ruling stale d_p)
+            for (const auto& l : v[i]->secondary_legs) sec[i].push_back(l.way_id);
             for (const auto& l : v[i]->primary_legs) prim[i].push_back(l.way_id);
             std::sort(sec[i].begin(), sec[i].end());
             std::sort(prim[i].begin(), prim[i].end());
@@ -1331,7 +1337,10 @@ struct LaneProfileSolver::Impl {
                 for (const auto j : dep[i]) if (!done[j]) { ready = false; break; }
                 if (ready) pick = i;
             }
-            if (pick == n) for (std::size_t i = 0; i < n; ++i) if (!done[i]) { pick = i; break; }
+            if (pick == n) {
+                if (cycle) *cycle = true;
+                for (std::size_t i = 0; i < n; ++i) if (!done[i]) { pick = i; break; }
+            }
             done[pick] = 1;
             out.push_back(v[pick]);
         }
@@ -1372,10 +1381,47 @@ struct LaneProfileSolver::Impl {
         bool length_fail = false;
         for (auto& [w, p] : pr) length_fail = !rule4(p) || length_fail;
         // rule 3: live intervals in dependency order, then secondary ends without one
-        const auto iv = order(intervals_of(c));
+        // ROADS ruling stale d_p (2026-11-23): a secondary's rule 3 reads its primary's FINAL profile. Intervals run in dependency
+        // order (a way's own secondary intervals before the intervals it is primary of); a primary way gets its final rule 4 right
+        // before the first read and is frozen from then on: no later rule 4, no later rule-3 part. A cycle in the order is fallback
+        // `plan`.
+        bool cycle = false;
+        const auto iv = order(intervals_of(c), &cycle);
+        if (cycle) { cp.order_cycle = true; cp.fallback = ProfileFallback::Plan; return cp; }
+        std::vector<std::int64_t> frozen;
+        const auto is_frozen = [&](std::int64_t w) { return std::binary_search(frozen.begin(), frozen.end(), w); };
         bool angle = false;
         std::vector<const SharedInterval*> placed, junction;
+        // a secondary end of way w with no placed interval decays (rule3_decay: it reads node values only); run before w is frozen -
+        // by the order every interval with secondary w is done then - or after rule 3 for a way never read
+        std::vector<std::pair<std::int64_t, std::size_t>> decayed;   // (node, end index) done
+        const auto decay_way = [&](std::int64_t w) {
+            for (const auto n : c.nodes) {
+                const auto& ends = graph(n).ends;
+                for (std::size_t k = 0; k < ends.size(); ++k) {
+                    const auto& e = ends[k];
+                    if (e.way_id != w || e.role != CarriagewayRole::Secondary || !std::binary_search(c.ways.begin(), c.ways.end(), w)) continue;
+                    if (std::find(decayed.begin(), decayed.end(), std::make_pair(n, k)) != decayed.end()) continue;
+                    bool has = false;
+                    for (const auto* si : placed) if (si->node_id == n && si->secondary.way_id == w && si->secondary.ref == e.ref) has = true;
+                    decayed.emplace_back(n, k);
+                    if (has) continue;
+                    if (is_frozen(w)) ++cp.late_writes;
+                    rule3_decay(n, e, pr);
+                }
+            }
+        };
         for (const auto* si : iv) {
+            for (const auto& leg : si->primary_legs) {
+                if (is_frozen(leg.way_id)) continue;
+                const auto it = pr.find(leg.way_id);
+                if (it == pr.end()) continue;
+                decay_way(leg.way_id);
+                length_fail = !rule4(it->second) || length_fail;
+                frozen.insert(std::lower_bound(frozen.begin(), frozen.end(), leg.way_id), leg.way_id);
+            }
+            if (is_frozen(si->secondary.way_id)) ++cp.late_writes;
+            else for (const auto& leg : si->secondary_legs) if (is_frozen(leg.way_id)) { ++cp.late_writes; break; }
             Rule3Out o = rule3(*si, c.ways, pr);
             (o.junction ? junction : placed).push_back(si);
             const double sh = static_cast<double>(way(si->secondary.way_id).cls->taper.shift_m_per_m);
@@ -1411,14 +1457,9 @@ struct LaneProfileSolver::Impl {
             return a.node_id != b.node_id ? a.node_id < b.node_id : a.secondary_way < b.secondary_way;
         });
         for (const auto n : c.nodes)
-            for (const auto& e : graph(n).ends) {
-                if (e.role != CarriagewayRole::Secondary || !std::binary_search(c.ways.begin(), c.ways.end(), e.way_id)) continue;
-                bool has = false;
-                for (const auto* si : placed) if (si->node_id == n && si->secondary.way_id == e.way_id && si->secondary.ref == e.ref) has = true;
-                if (!has) rule3_decay(n, e, pr);
-            }
-        // ROADS rulings Q3 / Q3b: the length budget again, now with the rule-3 data stretches placed
-        for (auto& [w, p] : pr) length_fail = !rule4(p) || length_fail;
+            for (const auto& e : graph(n).ends) decay_way(e.way_id);
+        // ROADS rulings Q3 / Q3b: the length budget again, now with the rule-3 data stretches placed (ways never read as a primary)
+        for (auto& [w, p] : pr) if (!is_frozen(w)) length_fail = !rule4(p) || length_fail;
         cp.intervals = placed.size();
         cp.junctions = junction.size();
         if (!junction.empty()) {
@@ -1750,7 +1791,8 @@ struct LaneProfileSolver::Impl {
                         wr.note(0, m1, e.way_id, dd, dd == 0.0 ? 3 : 4);
                         wr.note(4, std::min(ga.g_solved + otol, sr.nose_gap_m + otol - ga.g_solved), e.way_id, dd);
                     }
-                    // census only: the last metre before L_ov (the ramp-out from d_last' joins the data there)
+                    // I1 (c) over the last metre before L_ov too (ROADS 2026-11-23: no holes in an invariant; the ramp-out from d_last'
+                    // joins the data there), 0.1 m samples, tag 5; the census keeps its worst one per landing
                     for (const auto& nt : cp.notes) {
                         if (nt.node_id != n || nt.secondary_way != e.way_id || nt.junction || nt.open_m <= 0.0) continue;
                         for (int q = 0; q <= 10; ++q) {
@@ -1758,6 +1800,7 @@ struct LaneProfileSolver::Impl {
                             const GapAt ga = gap_at(*si, pc, dd, pr);
                             if (!ga.valid) continue;
                             const double m1 = otol + ga.g_solved;
+                            wr.note(0, m1, e.way_id, dd, 5);
                             if (!ld.lov_valid || m1 < ld.lov_i1_margin_m) { ld.lov_i1_margin_m = m1; ld.lov_at_m = dd; }
                             ld.lov_valid = true;
                         }

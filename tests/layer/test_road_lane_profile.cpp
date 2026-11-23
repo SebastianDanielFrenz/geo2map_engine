@@ -438,3 +438,52 @@ TEST_CASE("A3 lane profile: the abreast I1 check of a pair sharing a node starts
     CHECK(r.margin[0] >= 0.0);
     CHECK(s->cp.fallback != ProfileFallback::I1);
 }
+
+
+// ROADS ruling stale d_p (2026-11-23): a secondary's rule 3 reads its primary's FINAL profile. Way 10 is the primary of the fork at
+// node 2 (branch 12) and itself the secondary of the merge into 8 / 9 at node 3; that merge's data stretch on 10 squeezes 10's rule-2
+// Relax ramp at node 2. The dependency order runs node 3 first, then gives 10 its final rule 4 before 12 reads it, so 12's d_p part
+// follows 10's solved facing edge to the fit tolerance; the sabotage (10 squeezed only after 12 copied it) misses by 0.33 m.
+TEST_CASE("O1 lane profile: a secondary's d_p part follows its primary's final shift (ROADS ruling stale d_p)", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {60, -8}}, {4, {400, -80}}, {6, {600, 51}}, {7, {-140, -30}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link")),
+         way(8, {7, 3}, oneway(3)), way(9, {3, 6}, oneway(5))});
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                             builtin_lane_profile_rules_de(), plan);
+    solver.set_trace(true);
+    std::optional<ComponentProfile> cp;
+    for (std::size_t i = 0; i < plan.components.size(); ++i)
+        if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), std::int64_t{12})) cp = solver.solve(i);
+    REQUIRE(cp);
+    CHECK_FALSE(cp->order_cycle);
+    CHECK(cp->late_writes == 0);
+    // the premise: 10 is the secondary at node 3 and its Relax ramp at node 2 is squeezed by rule 4
+    const auto* n3 = note_of(*cp, 3, 10);
+    REQUIRE(n3);
+    CHECK_FALSE(n3->junction);
+    double scale = 1;
+    for (const auto& w : cp->ways) if (w.way_id == 10) scale = w.scale_start;
+    CHECK(scale < 0.9);
+    const ProfileLanding* ld = nullptr;
+    for (const auto& l : cp->landings) if (l.node_id == 2 && l.secondary_way == 12) ld = &l;
+    REQUIRE(ld);
+    const double tol = builtin_lane_profile_rules_de().shared_fit_tol_mm / 1000.0;
+    const double min_cos = builtin_lane_profile_rules_de().shared_min_cos;
+    double worst = 0, sign = 0;
+    int n = 0;
+    for (const auto& t : ld->trace) {
+        // the 1 m samples over the first 50 m of the chain (way 10, before the step into 9 at its end)
+        if (!t.valid || t.parts < 2 || std::fmod(t.dd, 1.0) != 0.0 || t.dd > 50.0) continue;
+        const double p = t.d_shift / std::max(t.cos_theta, min_cos);
+        if (sign == 0 && std::abs(p) > 0.1) sign = t.v[1] * p > 0 ? 1.0 : -1.0;   // the part's sign convention (sigma, leg direction)
+        if (sign == 0) continue;
+        worst = std::max(worst, std::abs(t.v[1] - sign * p));
+        ++n;
+    }
+    INFO("samples " << n << ", worst |v_dp - d_shift / cos| " << worst << " m, Relax factor of 10 " << scale);
+    CHECK(n >= 40);
+    CHECK(worst <= tol + 1e-9);
+}
