@@ -91,7 +91,14 @@ the out arms left to right when their number equals k; otherwise the angle rule 
 
 - At a secondary end, the secondary way and the primary carriageway beside it are **one paved surface** from the node
   to the **nose**: the station where the free gap between their facing lane edges reaches `nose_gap_m` (the room
-  two shoulders and a verge need; data). The search steps `nose_step_m` and is capped at `shared_max_m`; the station
+  two shoulders and a verge need; data). The **facing lane edge** is the outer edge of the outermost counted
+  non-Parking (driving) band on the facing side, everywhere: the plan's nose, placement (rule 3) and I5 use the same
+  edge (ROADS ruling M1, 2026-11-23). A facing Cycle or Parking band is non-counted and absent on an open side (2.7),
+  so it cannot define the nose. Rejected: the carriageway edge (counted plus Cycle/Parking bands) for the nose - it
+  located the nose where the driving lanes were 3.0 + 1.85 m apart at a facing cycle lane (12 region components failed
+  I5 by +1.85 m); measuring I5 on carriageway edges instead failed the same 12 at -1.60 m inside the shared interval,
+  where the cycle lane is not served. Region (home-2026-09r1): exactly those 12 -> none, nothing else moved, fm
+  fallback 16.28 % -> 14.55 %. The projection guard (rule 4) keeps the paved (carriageway) widths. The search steps `nose_step_m` and is capped at `shared_max_m`; the station
   is **located, not quantised** (ROADS ruling I5 (ii), 2026-11-23, same principle as L_ov in rule 3 (b)): inside the
   bracketing `nose_step_m` segment the free gap is evaluated at every 1 m chain sample (`shared_knot_min_step_m`) and
   the crossing of `nose_gap_m` is interpolated linearly in the bracketing 1 m pair; the primary's open length likewise

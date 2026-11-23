@@ -126,7 +126,7 @@ double mm(std::int64_t v) { return static_cast<double>(v) / 1000.0; }
 
 // One 1 m sample of a chain walked away from a node: position, unit walk direction, the carriageway edges in the walk frame (t positive
 // left of the walk direction), and the way it lies on.
-struct Sample { double x = 0, y = 0, dx = 1, dy = 0, left = 0, right = 0; std::int64_t way = 0; };
+struct Sample { double x = 0, y = 0, dx = 1, dy = 0, left = 0, right = 0; std::int64_t way = 0; double paved = 0; };   // paved: carriageway width (rule 4)
 // stop_node: the node where the walk stopped (0: stopped by the length limit). legs: one per way entered, from_m its entry chain
 // distance, to_m filled when the walk ends.
 struct Chain {
@@ -153,8 +153,12 @@ bool sample_stretch(const RoadReferenceBuilder& b, const RoadRules& rr, std::int
     if (!way) return false;
     const auto base = resolve_cross_section_base(*way, rr);
     if (!base || !base->xs) return false;
-    const CarriagewayEdges e = carriageway_edges(*base->xs, 0.0);
+    // ROADS ruling M1 (2026-11-23): the facing edge is the driving-lane edge (design 2.3 / rule 3), as in placement and I5; a cycle
+    // or parking band is dropped on an open side (2.7), so it cannot define the nose
+    const CarriagewayEdges e = driving_lane_edges(*base->xs, 0.0);
     const double wl = leaves ? e.left : -e.right, wr = leaves ? e.right : -e.left;
+    const CarriagewayEdges ce = carriageway_edges(*base->xs, 0.0);
+    const double pw = ce.left - ce.right;
     // One sample per metre; a continuing stretch skips its first point (the previous stretch's last).
     if (const auto fit = b.fit_stretch(way_id, st, served_fit_limits(rr))) {
         const double L = fit->length_m;
@@ -162,7 +166,7 @@ bool sample_stretch(const RoadReferenceBuilder& b, const RoadRules& rr, std::int
             const auto p = fit->at(leaves ? d : L - d);
             if (!p) break;
             double sn, cs; det::sincos(p->heading, sn, cs);
-            c.s.push_back({p->x, p->y, leaves ? cs : -cs, leaves ? sn : -sn, wl, wr, way_id});
+            c.s.push_back({p->x, p->y, leaves ? cs : -cs, leaves ? sn : -sn, wl, wr, way_id, pw});
         }
         return true;
     }
@@ -183,7 +187,7 @@ bool sample_stretch(const RoadReferenceBuilder& b, const RoadRules& rr, std::int
         double d = carry;
         for (; d <= len; d += 1.0) {
             if (static_cast<double>(c.s.size()) > limit) return true;
-            c.s.push_back({pts[i - 1].first + sx * d / len, pts[i - 1].second + sy * d / len, sx / len, sy / len, wl, wr, way_id});
+            c.s.push_back({pts[i - 1].first + sx * d / len, pts[i - 1].second + sy * d / len, sx / len, sy / len, wl, wr, way_id, pw});
         }
         carry = d - len;
     }
@@ -358,7 +362,7 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
         const Sample& p = cp.s[f.best];
         const double t = (ex - p.x) * -p.dy + (ey - p.y) * p.dx;
         f.gap = r.secondary_left ? t - p.left : p.right - t;
-        f.invalid_below = -((p.left - p.right) + (a.left - a.right));
+        f.invalid_below = -(p.paved + a.paved);
         return f;
     };
     double at_p = 0;

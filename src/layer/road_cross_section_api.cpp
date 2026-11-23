@@ -45,6 +45,15 @@ CarriagewayEdges carriageway_edges(const RoadCrossSection& xs, double s) noexcep
     return {t[first], t[last + 1]};
 }
 
+CarriagewayEdges driving_lane_edges(const RoadCrossSection& xs, double s) noexcept {
+    std::array<double, kMaxBands + 1> t{};
+    if (!boundaries(xs, s, t)) return {};
+    std::size_t first = 0, last = 0;
+    if (!band_range(xs, [](const CrossSectionBand& b) { return b.counted && b.kind != LaneKind::Parking; }, first, last))
+        return carriageway_edges(xs, s);
+    return {t[first], t[last + 1]};
+}
+
 CarveFootprint carve_footprint(const RoadCrossSection& xs, double s) noexcept {
     CarveFootprint f;
     std::array<double, kMaxBands + 1> t{};

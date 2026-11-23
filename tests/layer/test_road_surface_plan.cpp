@@ -36,6 +36,8 @@
 // R3 (ROADS ruling I5 (ii), 2026-11-23, the nose station located):
 //   SA25 no 1 m refinement (the nose = the first nose_step_m sample at or above nose_gap_m)  -> I5 (ii) fails (nose 110 m vs 106.52, 105 m vs 103.39:
 //        overshoots 3.48 m and 1.62 m), P1 and P2 fail at 0.5 m
+// R3 (ROADS ruling M1, 2026-11-23, the nose on driving-lane edges):
+//   SA26 the plan's facing edge back to carriageway_edges                                 -> M1 fails (nose 129.72 m vs 106.52 m)
 #include "road_fixture.h"
 #include "g2m/layer/road_surface_plan.h"
 #include <catch2/catch_test_macros.hpp>
@@ -165,6 +167,30 @@ TEST_CASE("P1 surface plan: a fork's shared interval ends at the nose", "[layer]
         CHECK(il->reached);
         CHECK(std::abs(il->nose_m - i->nose_m) <= builtin_surface_plan_rules_de().nose_step_m);
     }
+}
+
+TEST_CASE("M1 surface plan: the nose is located on driving-lane edges, a facing cycle lane does not move it", "[layer][surface_plan][roads]") {
+    // ROADS ruling M1 (2026-11-23): the facing edge is the driving-lane edge (design 2.3 / rule 3). P1's fork with a cycle lane on
+    // the primary's facing (right) side: the cycle band is non-counted and dropped on the open side, so the nose is the one of
+    // the same fork without it
+    const auto make = [](bool cycle) {
+        Tags t = oneway(2);
+        if (cycle) t.push_back({"cycleway:right", "lane"});
+        return graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -32}}},
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, t), way(12, {2, 4}, oneway(1, "trunk_link"))});
+    };
+    const auto gc = make(true), g0 = make(false);
+    const auto pc = plan(gc), p0 = plan(g0);
+    const auto* ic = interval_of(pc, 2, 12);
+    const auto* i0 = interval_of(p0, 2, 12);
+    REQUIRE(ic); REQUIRE(i0);
+    REQUIRE(ic->reached); REQUIRE(i0->reached);
+    // the premise: the cycle lane widens the primary's facing carriageway edge
+    const auto ec = edges_of(gc, 10), e0 = edges_of(g0, 10);
+    REQUIRE(e0.right - ec.right > 1.0);
+    CAPTURE(ic->nose_m, i0->nose_m);
+    CHECK(std::abs(ic->nose_m - i0->nose_m) <= 1e-9);
+    CHECK(std::abs(ic->primary_open_m - i0->primary_open_m) <= 1e-9);
 }
 
 TEST_CASE("P2 surface plan: a merge measures the same interval walked against travel", "[layer][surface_plan][roads]") {

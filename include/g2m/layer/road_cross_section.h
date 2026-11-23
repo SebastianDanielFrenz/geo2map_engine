@@ -316,6 +316,9 @@ Result<LateralPoint> lateral_point(const RoadReferenceLine& reference, double s,
 // carriageway (design 3.4: the order outward is Parking, Cycle, Shoulder, Verge or Sidewalk).
 struct CarriagewayEdges { double left = 0, right = 0; };
 CarriagewayEdges carriageway_edges(const RoadCrossSection& xs, double s) noexcept;
+// t of the driving-lane edges at station s: the outer edges of the outermost counted non-Parking bands (design 2.3 /
+// rule 3: the facing edge of a shared surface). No such band: the carriageway edges.
+CarriagewayEdges driving_lane_edges(const RoadCrossSection& xs, double s) noexcept;
 
 enum class CrownKind : std::uint8_t { Roof = 0, OneSidedRight = 1, OneSidedLeft = 2 };
 // The one footprint that carving, the render ribbon and the grip raster all use (lateral t in metres,
