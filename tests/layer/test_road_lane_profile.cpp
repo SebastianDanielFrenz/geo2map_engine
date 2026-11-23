@@ -34,6 +34,8 @@
 //                                                                                    -> S2 fails (the value is held to the way end)
 // ROADS ruling S3, 2026-11-23 (a ramp-out never crosses a node of degree >= 3):
 //   SA34 no cap at a chain leg's degree >= 3 start node (crossing allowed)           -> S3 fails (the ramp-out runs on past the fork node)
+// ROADS ruling T1, 2026-11-23 (consecutive chain legs on one way make one part):
+//   SA35 one part per leg                                                              -> T1 fails (the held end values double-count)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -1006,4 +1008,52 @@ TEST_CASE("S3 lane profile: the ramp-out ends at a fork node it would cross", "[
     CHECK(v_mid > 0.01);                                  // the shared overlap shifts way 12
     CHECK(std::abs(w->offset_m(w->length_m)) < 1e-9);     // 0 at the fork node
     CHECK(beyond == 0);                                   // no ramp-out of the node-2 interval past it
+}
+
+// ROADS ruling T1 (2026-11-23): consecutive chain legs on the same way make ONE part. The branch way 12 runs on through its inner
+// node 5, where way 14 leaves it to the right, so the secondary chain has two legs on way 12 (a new leg at the stretch boundary);
+// the shared overlap's data ends at node 5, its ramp-outs run on across it. The node-2 interval's offset on way 12 equals the single-leg
+// reference (the same geometry without way 14): one part, no end value held over the other leg's stretch.
+TEST_CASE("T1 lane profile: two chain legs on one way make one part", "[layer][lane_profile][roads]") {
+    const auto mk = [](bool side) {
+        std::vector<RoadGraphWay> w{way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5, 4}, oneway(1, "trunk_link"))};
+        if (side) w.push_back(way(14, {5, 9}, oneway(1, "trunk_link")));
+        std::vector<std::pair<std::int64_t, std::pair<int, int>>> pts{{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {12, -5}}, {4, {240, -100}}};
+        if (side) pts.push_back({9, {80, -120}});
+        return graph_of(std::move(pts), std::move(w));
+    };
+    const auto s = solve_with(mk(true), 12);
+    const auto r = solve_with(mk(false), 12);
+    REQUIRE(s);
+    REQUIRE(r);
+    const auto parts_of = [](const Solved& x, std::vector<const ProfilePart*>& out, double& len) {
+        for (const auto& w : x.cp.ways)
+            if (w.way_id == 12) {
+                len = w.length_m;
+                for (const auto& p : w.offset) if (p.rule == ProfileRule::Secondary && p.node_id == 2) out.push_back(&p);
+            }
+    };
+    std::vector<const ProfilePart*> ps, pr;
+    double ls = 0, lr = 0;
+    parts_of(*s, ps, ls);
+    parts_of(*r, pr, lr);
+    const auto c2 = [](const std::vector<const ProfilePart*>& v, double st) {
+        double c = 0;
+        for (const auto* p : v) c += p->f.at(st);
+        return c;
+    };
+    double worst = 0, v_max = 0, at = -1;
+    for (double st = 0; st <= std::min(ls, lr); st += 0.25) {
+        const double d = std::abs(c2(ps, st) - c2(pr, st));
+        v_max = std::max(v_max, std::abs(c2(pr, st)));
+        if (d > worst) { worst = d; at = st; }
+    }
+    const auto* n = note_of(s->cp, 2, 12);
+    REQUIRE(n);
+    CAPTURE(ps.size(), pr.size(), ls, lr, worst, at, v_max, n->d_last_loc, n->fo_end, n->fp_end, n->cap_o, n->cap_p);
+    CHECK(v_max > 0.1);                 // the interval shifts way 12
+    CHECK(n->fo_end > 13.0);            // both functions reach past node 5 (13 m out)
+    CHECK(n->fp_end > 13.0);
+    CHECK(ps.size() == pr.size());      // one part per function, as with one leg
+    CHECK(worst < 1e-6);
 }

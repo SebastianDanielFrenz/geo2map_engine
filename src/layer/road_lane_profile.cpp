@@ -1398,42 +1398,56 @@ struct LaneProfileSolver::Impl {
                     } else outcome = (si.secondary_stop_node != 0 && graph(si.secondary_stop_node).ends.size() == 2) ? 3 : 2;
                 } else if (outcome < 0) outcome = ddata < leg.to_m ? 0 : -1;
             }
-            for (const auto& leg : si.secondary_legs) {
-                if (leg.from_m >= dend) break;
-                if (!std::binary_search(comp_ways.begin(), comp_ways.end(), leg.way_id)) continue;
-                const auto& d = way(leg.way_id);
+            // ROADS ruling T1 (2026-11-23): consecutive chain legs on the same way (the walk starts a new leg at every stretch
+            // boundary) make ONE part with one knot list - each leg's knots at its own stations, the boundary knot taken once, at
+            // the next leg's start (its node station; the whole-metre chain samples of the leg before end short of it). One part
+            // per leg double-counted: KnotFunction::at holds a part's end values past its knots, over the other leg's stretch.
+            const auto& L = si.secondary_legs;
+            for (std::size_t i = 0; i < L.size();) {
+                if (L[i].from_m >= dend) break;
+                const std::size_t i0 = i;
+                std::size_t j = i + 1;
+                while (j < L.size() && L[j].from_m < dend && L[j].way_id == L[i0].way_id && L[j].leaves == L[i0].leaves) ++j;
+                i = j;
+                const ChainLeg& leg0 = L[i0];
+                if (!std::binary_search(comp_ways.begin(), comp_ways.end(), leg0.way_id)) continue;
+                const auto& d = way(leg0.way_id);
                 if (!d.ok) continue;
-                const bool overrun = &leg == last_leg && leg.to_m < dend && (ddata < leg.to_m || s2_overrun);
-                const double a = leg.from_m, bb = overrun ? dend : std::min(leg.to_m, dend);
-                std::vector<double> xs{a};
-                for (const auto& k : F.knots) if (k.s_m > a && k.s_m < bb) xs.push_back(k.s_m);
-                xs.push_back(bb);
-                const double wl = leg.leaves ? 1.0 : -1.0;
+                const double wl = leg0.leaves ? 1.0 : -1.0;
                 ProfilePart part;
                 part.rule = ProfileRule::Secondary;
                 part.node_id = si.node_id;
                 part.f.kind = F.kind;
-                const double s0 = node_station(d, leg.ref);
-                part.end = static_cast<std::int8_t>(leg.ref == 0 ? 0 : (d.way && leg.ref + 1 == d.way->node_ids.size() ? 1 : -1));
-                if (part.end >= 0 && ddata > a) {
-                    const double xe = std::min(ddata, bb);
-                    part.data_m = std::clamp(leg.leaves ? s0 + (xe - a) : s0 - (xe - a), 0.0, d.length);
-                    // ROADS ruling rule-2 I4 (option a): the data stretch blocks only over its g_free < 0 runs (never beyond data_m)
-                    double bx = -1;
-                    for (const auto& r : block) if (r.first <= xe && r.second >= a) bx = std::max(bx, std::min(r.second, xe));
-                    if (bx >= a) part.block_m = std::clamp(leg.leaves ? s0 + (bx - a) : s0 - (bx - a), 0.0, d.length);
-                }
-                const bool unclamped = overrun && part.end >= 0;
-                for (const auto x : xs) {
-                    const double raw = leg.leaves ? s0 + (x - a) : s0 - (x - a);
-                    const double st = unclamped && x > leg.to_m ? raw : std::clamp(raw, 0.0, d.length);
-                    // value sigma wl F(x) at station s0 + wl (x - a): d/ds = sigma F'(x), so the cubic is carried exactly onto the leg
-                    part.f.knots.push_back({st, sigma * wl * F.at(x), sigma * F.slope_at_or_knot(x)});
+                part.end = static_cast<std::int8_t>(leg0.ref == 0 ? 0 : (d.way && leg0.ref + 1 == d.way->node_ids.size() ? 1 : -1));
+                for (std::size_t k = i0; k < j; ++k) {
+                    const ChainLeg& leg = L[k];
+                    const bool overrun = &leg == last_leg && leg.to_m < dend && (ddata < leg.to_m || s2_overrun);
+                    const double a = leg.from_m, bb = overrun ? dend : std::min(leg.to_m, dend);
+                    const bool joined = k + 1 < j;   // the next leg on this way starts at bb: its knot is the boundary knot
+                    std::vector<double> xs{a};
+                    for (const auto& kn : F.knots) if (kn.s_m > a && kn.s_m < bb) xs.push_back(kn.s_m);
+                    if (!joined) xs.push_back(bb);
+                    const double s0 = node_station(d, leg.ref);
+                    if (part.end >= 0 && ddata > a) {
+                        const double xe = std::min(ddata, bb);
+                        part.data_m = std::clamp(leg.leaves ? s0 + (xe - a) : s0 - (xe - a), 0.0, d.length);
+                        // ROADS ruling rule-2 I4 (option a): the data stretch blocks only over its g_free < 0 runs (never beyond data_m)
+                        double bx = -1;
+                        for (const auto& r : block) if (r.first <= xe && r.second >= a) bx = std::max(bx, std::min(r.second, xe));
+                        if (bx >= a) part.block_m = std::clamp(leg.leaves ? s0 + (bx - a) : s0 - (bx - a), 0.0, d.length);
+                    }
+                    const bool unclamped = overrun && part.end >= 0;
+                    for (const auto x : xs) {
+                        const double raw = leg.leaves ? s0 + (x - a) : s0 - (x - a);
+                        const double st = unclamped && x > leg.to_m ? raw : std::clamp(raw, 0.0, d.length);
+                        // value sigma wl F(x) at station s0 + wl (x - a): d/ds = sigma F'(x), so the cubic is carried exactly onto the leg
+                        part.f.knots.push_back({st, sigma * wl * F.at(x), sigma * F.slope_at_or_knot(x)});
+                    }
                 }
                 std::sort(part.f.knots.begin(), part.f.knots.end(), [](const ProfileKnot& p, const ProfileKnot& q) { return p.s_m < q.s_m; });
                 part.f.knots.erase(std::unique(part.f.knots.begin(), part.f.knots.end(),
                     [](const ProfileKnot& p, const ProfileKnot& q) { return p.s_m == q.s_m; }), part.f.knots.end());
-                pr[leg.way_id].offset.push_back(std::move(part));
+                pr[leg0.way_id].offset.push_back(std::move(part));
             }
         };
         distribute(Fo, out.ramp_o, out.cap_o);
