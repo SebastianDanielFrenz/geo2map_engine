@@ -126,9 +126,10 @@ struct InvariantReport {
     // rule-3 ramp-out. I1: 1 a band width, 2 a closed-side abreast overlap, 3 a live interval's node sample, 4 a live interval
     // beyond the node, 5 the last metre before L_ov (0.1 m samples). I2: 1 a continue, 2 a Begin / End, 3 a group's edges, 4 a group's split sum.
     int worst_tag[5] = {0, 0, 0, 0, 0};
-    // I6 (ROADS V3): the drawn mesh of every way - its boundaries on the fitted reference every 1 m sample: no band narrower than
-    // -overlap_tol_mm across the sample chord (tag 1, negative width) and no quad of a band with a triangle of signed area below
-    // -overlap_tol_mm x the sample step (tag 2, fold; only where the band is wider than overlap_tol_mm). Fallback `mesh`.
+    // I6 (ROADS V3, R-1): the served mesh of every way, per fit stretch (no quad spans a stretch boundary), 1 m samples: no band narrower
+    // than -overlap_tol_mm across the sample chord (tag 1, negative width) and no quad of a band with a triangle of signed area below
+    // -overlap_tol_mm x the sample step (tag 2, fold; only where the band is wider than overlap_tol_mm). Counted, not a fallback reason
+    // (ROADS ruling R-1: a meshing matter; `mesh` stays reserved).
     double i6_margin = 0;
     bool i6_measured = false;
     std::int64_t i6_worst_way = 0;

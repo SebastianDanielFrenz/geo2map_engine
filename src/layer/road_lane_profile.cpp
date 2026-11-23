@@ -1962,18 +1962,50 @@ struct LaneProfileSolver::Impl {
         if (!r.split_sum_exact && (!r.measured[1] || r.margin[1] > -0.001)) { r.measured[1] = true; r.margin[1] = -0.001; r.worst_tag[1] = 4; }
         // I6 (ROADS V3): the mesh as served (R5: facing non-counted bands absent on open sides, design 2.3) - boundaries on the way's
         // fitted reference samples (the census views draw the same)
+        // ROADS ruling R-1: meshed per fit stretch (the stretches encoding 10 fits: b.fit concatenates fit_stretch with the same limits,
+        // a stretch starts at a segment with break_before), the profile read at the way station; no quad spans a stretch boundary
+        const auto stretch_meshes = [&](const WayData& d) {
+            std::vector<std::vector<RefSample>> out;
+            if (!d.ref || d.ref->segments.empty()) return out;
+            const auto& sg = d.ref->segments;
+            std::vector<std::size_t> starts;
+            for (std::size_t i = 0; i < sg.size(); ++i) if (i == 0 || sg[i].break_before) starts.push_back(i);
+            for (std::size_t k = 0; k < starts.size(); ++k) {
+                const std::size_t i0 = starts[k], i1 = k + 1 < starts.size() ? starts[k + 1] : sg.size();
+                const double s0 = sg[i0].station_m, s1 = i1 < sg.size() ? sg[i1].station_m : d.length;
+                const auto pose = [&](double st) {
+                    std::size_t i = i0;
+                    while (i + 1 < i1 && sg[i + 1].station_m <= st) ++i;
+                    return sg[i].curve.at(std::clamp(st - sg[i].station_m, 0.0, sg[i].curve.length));
+                };
+                std::vector<RefSample> v;
+                const auto push = [&](double st) {
+                    if (!v.empty() && st - v.back().s < 1e-6) return;
+                    const auto q = pose(st);
+                    if (!q) return;
+                    double sn, cs; det::sincos(q->heading, sn, cs);
+                    v.push_back({q->x, q->y, cs, sn, st});
+                };
+                push(s0);
+                for (double st = std::floor(s0) + 1.0; st < s1 - 1e-6; st += 1.0) push(st);
+                push(s1);
+                if (v.size() >= 2) out.push_back(std::move(v));
+            }
+            return out;
+        };
         for (const auto& p : cp.ways) {
             const auto& d = way(p.way_id);
-            if (d.samples.size() < 2) continue;
+            const auto meshes = stretch_meshes(d);
             const std::size_t nb = p.free.bands.size() + 1;
             std::vector<double> ba(nb), bb(nb);
             const auto pt = [](const RefSample& q, double off) { return std::pair<double, double>{q.x - off * q.sn, q.y + off * q.cs}; };
             const auto area = [](std::pair<double, double> a, std::pair<double, double> b, std::pair<double, double> c) {
                 return 0.5 * ((b.first - a.first) * (c.second - a.second) - (c.first - a.first) * (b.second - a.second));
             };
-            for (std::size_t i = 0; i + 1 < d.samples.size(); ++i) {
-                const RefSample& qa = d.samples[i];
-                const RefSample& qb = d.samples[i + 1];
+            for (const auto& ms : meshes)
+            for (std::size_t i = 0; i + 1 < ms.size(); ++i) {
+                const RefSample& qa = ms[i];
+                const RefSample& qb = ms[i + 1];
                 if (!served(p.way_id, &p, closed, qa.s, std::span<double>(ba)) || !served(p.way_id, &p, closed, qb.s, std::span<double>(bb))) continue;
                 const auto ma0 = pt(qa, ba.front()), ma1 = pt(qa, ba.back()), mb0 = pt(qb, bb.front()), mb1 = pt(qb, bb.back());
                 const double dx = (mb0.first + mb1.first - ma0.first - ma1.first) / 2.0, dy = (mb0.second + mb1.second - ma0.second - ma1.second) / 2.0;
@@ -2001,7 +2033,7 @@ struct LaneProfileSolver::Impl {
             r.reason = k == 0 ? (r.i1_rate ? ProfileFallback::Rate : ProfileFallback::I1) : static_cast<ProfileFallback>(static_cast<int>(ProfileFallback::I1) + k);
             break;
         }
-        if (r.reason == ProfileFallback::None && r.i6_measured && r.i6_margin < 0) r.reason = ProfileFallback::Mesh;
+        // ROADS ruling R-1: I6 is a meshing matter, counted (i6_margin) but not a fallback reason until the stretch meshing is ruled in
         return r;
     }
 };

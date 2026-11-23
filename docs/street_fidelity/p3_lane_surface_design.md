@@ -339,8 +339,12 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
 - I6 mesh (ROADS V3, 2026-11-23): the served geometry (facing non-counted bands absent on an open side and ramping in
   over the class `edge_band_m` outside it, 2.7) on the way's fitted reference, 1 m samples: no band narrower than
   -`overlap_tol_mm` across the sample chord (negative width) and no band quad with a triangle of signed area below
-  -`overlap_tol_mm` x the step where the band is wider than `overlap_tol_mm` (fold). Reason `mesh`; checked after I1-I5.
-  Most failures are tight curves of the whole-way fitted reference (offset > radius), not placement.
+  -`overlap_tol_mm` x the step where the band is wider than `overlap_tol_mm` (fold). Checked after I1-I5.
+  Most failures were tight curves of the whole-way fitted reference (offset > radius), not placement. ROADS ruling R-1
+  (2026-11-23): I6 is a meshing matter. The served geometry is meshed per fit stretch (encoding 10's `fit_stretch`
+  boundaries: a stretch starts at a segment with `break_before`; the whole-way reference is their concatenation with
+  the same limits), no quad spans a stretch boundary. I6 is counted but is not a fallback reason (`mesh` stays reserved).
+  Region: fork/merge components failing I6 33 -> 3, all components 1147 -> 53.
 A component failing any invariant takes the fallback with the invariant id (`I1`..`I5`, or `angle`, `shear`, `knots`, `length`, `mesh`) as reason.
 
 **Fallback (the only one)**: a component (2.5) in which the construction cannot meet I1-I5, or that exceeds the
