@@ -16,6 +16,9 @@
 //   SA12 the ramp-out clamped at the end of the chain's last way (pre-Q3b distribute)     -> Q3b fails (f stays 1, the ramp is cut off)
 // ROADS ruling d_last', 2026-11-23 (the overlap part's data stretch ends at the located 1 m sample, the ramp-out starts there):
 //   SA13 d_last on the 5 m sample (d1 = d_last)   -> N1 fails: nose residual 1.227 m at 22 deg, 0.805 m at 16 deg, 0.418 m at 18 deg
+// ROADS ruling M2, 2026-11-23 (I5's upper bound at the nose: nose_gap_m + nose_gap_excess_max_m, one nose_step_m before it too):
+//   SA27 nose_gap_excess_max_m taken as a symmetric tolerance on every station (both sides)   -> M2 fails (overlap -0.3 m at the nose
+//        and +1.0 m 10 m before it pass)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -803,4 +806,29 @@ TEST_CASE("L2 lane profile: I4 (ii) bounds a pair by max(limit, free rate) (ROAD
     CHECK(i4_pair_margin(lim, -2.0, -0.2, -1.9, 0.0, 1.0) < 0.0);
     // the pair length scales both rates alike
     CHECK(std::abs(i4_pair_margin(lim, -2.0, -0.2, -1.0, 0.8, 2.0) - (0.0)) < 1e-12);
+}
+
+TEST_CASE("M2 lane profile: I5's upper bound widens by nose_gap_excess_max_m at the nose and one step before it (ROADS ruling M2)", "[layer][lane_profile][roads]") {
+    const SurfacePlanRules& sr = builtin_surface_plan_rules_de();
+    REQUIRE(sr.nose_gap_m == 3.0);
+    REQUIRE(sr.nose_step_m == 5);
+    REQUIRE(sr.nose_gap_excess_max_m == 1.5);
+    const double tol = builtin_lane_profile_rules_de().overlap_tol_mm / 1000.0;   // the overlap tolerance I5 uses
+    REQUIRE(tol == 0.25);
+    const double open = 76.42;    // a located nose between two nose_step_m samples
+    const auto margin = [&](double g, double dd, bool reached = true) { return i5_station_margin(sr, tol, g, dd, open, reached); };
+    // at the nose: +1.0 m passes, +2.0 m falls back, an overlap beyond the tolerance (g = -0.3 m) falls back (lower side unchanged)
+    CHECK(margin(sr.nose_gap_m + 1.0, open) > 0.0);
+    CHECK(std::abs(margin(sr.nose_gap_m + 1.0, open) - 0.5) < 1e-12);
+    CHECK(margin(sr.nose_gap_m + 2.0, open) < 0.0);
+    CHECK(margin(-0.3, open) < 0.0);
+    CHECK(std::abs(margin(-0.3, open) - (-0.05)) < 1e-12);
+    // before the nose: +1.0 m at 3 m before passes (within one step), at 10 m before falls back (nose_gap_m + tol as before M2)
+    CHECK(margin(sr.nose_gap_m + 1.0, open - 3.0) > 0.0);
+    CHECK(margin(sr.nose_gap_m + 1.0, open - 10.0) < 0.0);
+    CHECK(std::abs(margin(sr.nose_gap_m + 0.1, open - 10.0) - 0.15) < 1e-12);
+    // no reached nose: the old bound everywhere
+    CHECK(margin(sr.nose_gap_m + 1.0, open, false) < 0.0);
+    // an ordinary station: the lower side is the overlap tolerance
+    CHECK(std::abs(margin(0.0, 10.0) - tol) < 1e-12);
 }

@@ -53,10 +53,11 @@ Result<SurfacePlanRules> load_surface_plan_rules(std::span<const std::byte> byte
     if (!rd.text(j, "root", "format", format)) return fail();
     if (format != "g2m.lane_graph_rules/1") return make_error(ErrorCode::Unsupported, "surface plan rules: format '" + format + "'");
     const auto* s = rd.field(j, "root", "surface"); if (!s) return fail();
-    if (!rd.keys(*s, "surface", {"nose_gap_m", "nose_step_m", "shared_max_m", "relax_m_per_m", "relax_min_m", "relax_max_m",
+    if (!rd.keys(*s, "surface", {"nose_gap_m", "nose_step_m", "nose_gap_excess_max_m", "shared_max_m", "relax_m_per_m", "relax_min_m", "relax_max_m",
             "relax_zero_offset_mm", "component_max_ways", "component_max_extent_m", "projection_invalid_max_fraction"})) return fail();
     SurfacePlanRules r;
     if (!real_entry(rd, *s, "nose_gap_m", 0.1, 50.0, r.nose_gap_m) || !int_entry(rd, *s, "nose_step_m", 1, 100, r.nose_step_m) ||
+        !real_entry(rd, *s, "nose_gap_excess_max_m", 0.0, 50.0, r.nose_gap_excess_max_m) ||
         !int_entry(rd, *s, "shared_max_m", 1, 5000, r.shared_max_m) || !int_entry(rd, *s, "relax_m_per_m", 0, 1000, r.relax_m_per_m) ||
         !int_entry(rd, *s, "relax_min_m", 0, 5000, r.relax_min_m) || !int_entry(rd, *s, "relax_max_m", 0, 5000, r.relax_max_m) ||
         !real_entry(rd, *s, "relax_zero_offset_mm", 0.0, 100.0, r.relax_zero_offset_mm) ||

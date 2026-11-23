@@ -392,7 +392,15 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
 - I5 one edge (Q5): at every `nose_step_m` station of an open side before its located open end (ruling I5 (ii)) the
   partner way is abreast (a valid projection) with a facing gap in [-`overlap_tol_mm`, `nose_gap_m` +
   `overlap_tol_mm`]; a closed side is I1's. Since ROADS ruling d_last' (2026-11-23) the located nose station itself
-  is checked too (dd <= open); band unchanged.
+  is checked too (dd <= open). ROADS ruling M2 (2026-11-23): at a reached nose's located station and at the stations
+  within one `nose_step_m` before it the upper bound is `nose_gap_m` + `nose_gap_excess_max_m` (1.5 m, data; a wider
+  gore, no overlap - pending owner view); further back, and with no reached nose, `nose_gap_m` + `overlap_tol_mm` as
+  before, so a gore opened early is still caught; the lower side is unchanged. Rejected: a symmetric tolerance (it would
+  accept an overlap of up to 1.5 m at the nose and an early opening anywhere); re-locating the nose on the solved geometry
+  (the nose is classification and stays on free geometry). Region (home-2026-09r1, fm): I5 12 -> 4; 8 components pass,
+  of which 39050663's now-live parts merge it with 1818072826 (passing alone before) and the merged component falls back
+  on shear at 1818072826 (1.09 /m): fm shear 12 -> 13, fm none 593 -> 599. The early openings that pass (e.g. +0.24 m
+  9.4 m before a nose) lie inside `overlap_tol_mm`.
 - I6 mesh (ROADS V3, 2026-11-23): the served geometry (facing non-counted bands absent on an open side and ramping in
   over the class `edge_band_m` outside it, 2.7) on the way's fitted reference, 1 m samples: no band narrower than
   -`overlap_tol_mm` across the sample chord (negative width) and no band quad with a triangle of signed area below

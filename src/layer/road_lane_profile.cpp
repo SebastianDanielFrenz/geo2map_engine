@@ -243,6 +243,11 @@ double i4_pair_margin(double max_shift_per_m, double g_free0, double g_solved0, 
     const double free_rate = std::abs(g_free1 - g_free0) / da;
     return std::max(max_shift_per_m, free_rate) - rate;
 }
+double i5_station_margin(const SurfacePlanRules& rules, double tol, double g, double dd, double open, bool reached) noexcept {
+    const bool near_nose = reached && dd >= open - static_cast<double>(rules.nose_step_m) - 1e-9;
+    const double upper = rules.nose_gap_m + (near_nose ? rules.nose_gap_excess_max_m : tol);
+    return std::min(g + tol, upper - g);
+}
 
 // ---- way profile ----
 double WayProfile::offset_m(double s) const noexcept {
@@ -2053,7 +2058,8 @@ struct LaneProfileSolver::Impl {
                         const double m1 = otol + ga.g_solved;
                         if (!r.measured[0] || m1 < r.margin[0]) i1_rate_worst = m1 < 0 && ld.rate_clamped;
                         wr.note(0, m1, e.way_id, dd, dd == 0.0 ? 3 : 4);
-                        wr.note(4, std::min(ga.g_solved + otol, sr.nose_gap_m + otol - ga.g_solved), e.way_id, dd);
+                        // ROADS ruling M2 (2026-11-23): the upper bound widens by nose_gap_excess_max_m at the nose and one step before it
+                        wr.note(4, i5_station_margin(sr, otol, ga.g_solved, dd, si->secondary_open_m, si->reached), e.way_id, dd);
                     }
                     // I1 (c) over the last metre before L_ov too (ROADS 2026-11-23: no holes in an invariant; the ramp-out from d_last'
                     // joins the data there), 0.1 m samples, tag 5; the census keeps its worst one per landing

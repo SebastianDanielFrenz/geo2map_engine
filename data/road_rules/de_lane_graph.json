@@ -24,6 +24,7 @@
   "surface": {
     "nose_gap_m":             { "value": 3.0,  "source": "[assumed] the gore nose: where the facing lane edges of a secondary and its primary are a shoulder plus a gore marking apart (2.5 m hard shoulder + 0.5 m)" },
     "nose_step_m":            { "value": 5,    "source": "[assumed] station step of the nose search; finer than any lane-add taper, coarse enough to stay cheap" },
+    "nose_gap_excess_max_m":  { "value": 1.5,  "source": "[assumed] ROADS ruling M2, 2026-11-23: I5's upper bound at the nose station and the stations within one nose_step_m before it is nose_gap_m plus this (a wider gore, no overlap); further back nose_gap_m plus the overlap tolerance. Pending owner view" },
     "shared_max_m":           { "value": 400,  "source": "[assumed] the nose search gives up here: longer than the longest German exit lane (RAA ~250 m) with margin; not reached = a measurement finding, not a geometry" },
     "relax_m_per_m":          { "value": 12,   "source": "[assumed] a primary-primary boundary offset relaxes over 12 m per metre (about 1:12, between the lateral-shift tapers of de.json's classes)" },
     "relax_min_m":            { "value": 30,   "source": "[assumed] the shortest relax a linked primary-primary end claims when its lanes do not match (ROADS Q1, 2026-11-22: a matching join claims 0, see relax_zero_offset_mm)" },

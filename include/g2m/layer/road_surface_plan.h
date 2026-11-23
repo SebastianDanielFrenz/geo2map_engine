@@ -20,6 +20,7 @@ namespace g2m {
 struct SurfacePlanRules {
     double nose_gap_m = 0;               // the nose: the first station where the facing lane edges are this far apart
     std::int32_t nose_step_m = 0;        // station step of the nose search
+    double nose_gap_excess_max_m = 0;    // ruling M2: I5's upper bound at and one nose_step_m before the nose is nose_gap_m + this
     std::int32_t shared_max_m = 0;       // the search gives up here (nose not reached)
     std::int32_t relax_m_per_m = 0;      // primary-primary relax length per metre of boundary offset
     std::int32_t relax_min_m = 0, relax_max_m = 0;
