@@ -487,3 +487,68 @@ TEST_CASE("O1 lane profile: a secondary's d_p part follows its primary's final s
     CHECK(n >= 40);
     CHECK(worst <= tol + 1e-9);
 }
+
+// ROADS ruling item 3 (2026-11-23): a data stretch blocks only offset parts. The branch 12 of the fork at node 2 is one lane over
+// a short way and splits into two lanes at node 5 (way 13); rule 2 widens 12's end at node 5 over its relax. The fork's data
+// stretch covers all of 12. Rule 3 reads that widening in g_cur; rule 4 must not squeeze it afterwards, or the secondary is placed
+// for a lane 1.75 m wider than the one built and its solved facing edge steps at node 5 (the 527510 shape). Sabotage (rule 4
+// ignoring ProfilePart::read): 12's ramp squeezed to 0.24 m, late_width_writes > 0, step 0.844 m (g_solved +0.863 -> +0.018).
+// Deviation from the ruling's bound: the step is held to 2 x shared_fit_tol, not shared_fit_tol. Each way's data stretch is a
+// Hermite held to the fit tolerance of the same target, so the two sides can differ by twice it; measured 0.026 m (g_solved
+// -0.0065 on 12, +0.0178 on 13, each within shared_fit_tol of the touching edge).
+TEST_CASE("S1 lane profile: a secondary's width ramp read by rule 3 is not squeezed by its own data stretch (ROADS item 3)", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {400, 0}}, {5, {52, -5}}, {6, {400, -70}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link")),
+         way(13, {5, 6}, oneway(2, "trunk_link"))});
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                             builtin_lane_profile_rules_de(), plan);
+    solver.set_trace(true);
+    std::optional<ComponentProfile> cp;
+    for (std::size_t i = 0; i < plan.components.size(); ++i)
+        if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), std::int64_t{12})) cp = solver.solve(i);
+    REQUIRE(cp);
+    CHECK(cp->late_writes == 0);
+    CHECK(cp->late_width_writes == 0);
+    const auto* n2 = note_of(*cp, 2, 12);
+    REQUIRE(n2);
+    CHECK_FALSE(n2->junction);
+    // the premise: 12 carries a width ramp at node 5 that rule 3 read, kept at its rule-2 length
+    double ramp_len = 0;
+    bool read = false;
+    for (const auto& w : cp->ways)
+        if (w.way_id == 12)
+            for (const auto& band : w.width)
+                for (const auto& q : band)
+                    if (q.node_id == 5 && q.f.knots.size() >= 2) {
+                        read = read || q.read;
+                        ramp_len = std::max(ramp_len, q.f.knots.back().s_m - q.f.knots.front().s_m);
+                    }
+    const ProfileLanding* ld = nullptr;
+    for (const auto& l : cp->landings) if (l.node_id == 2 && l.secondary_way == 12) ld = &l;
+    REQUIRE(ld);
+    // the join: the sample where the chain station resets (12 -> 13); the jump against the linear extrapolation of the two before
+    const double tol = builtin_lane_profile_rules_de().shared_fit_tol_mm / 1000.0;
+    double jump = -1, at = -1, before = 0, after = 0;
+    const auto& t = ld->trace;
+    for (std::size_t i = 2; i < t.size(); ++i) {
+        if (!t[i].valid || !t[i - 1].valid || !t[i - 2].valid) continue;
+        if (std::abs((t[i].s - t[i - 1].s) - (t[i].dd - t[i - 1].dd)) < 1e-6) continue;   // same way
+        jump = std::abs(t[i].g_solved - (2 * t[i - 1].g_solved - t[i - 2].g_solved));
+        at = t[i].dd;
+        before = t[i - 1].g_solved;
+        after = t[i].g_solved;
+        break;
+    }
+    INFO("width ramp at node 5 on 12: " << ramp_len << " m, read " << read << "; join at dd " << at << ", step " << jump
+         << " m (g_solved " << before << " -> " << after << ")"
+         << " m; late_offset_writes " << cp->late_offset_writes);
+    CHECK(read);
+    CHECK(ramp_len >= 20.0);
+    REQUIRE(jump >= 0);
+    CHECK(jump <= 2 * tol + 1e-9);
+    CHECK(std::abs(before) <= tol + 1e-9);
+    CHECK(std::abs(after) <= tol + 1e-9);
+}

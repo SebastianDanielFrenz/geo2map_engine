@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 
 namespace g2m {
@@ -97,6 +98,7 @@ const char* profile_fallback_name(ProfileFallback f) {
     case ProfileFallback::Knots: return "knots";
     case ProfileFallback::Angle: return "angle";
     case ProfileFallback::Shear: return "shear";
+    case ProfileFallback::Mesh: return "mesh";
     case ProfileFallback::Length: return "length";
     }
     return "?";
@@ -278,6 +280,9 @@ double WayProfile::max_offset_slope() const noexcept {
 // to the other end's ramps, and a part's reach ends at the zero knot closing its last nonzero one. D is the blocking extent; a ramp
 // never reaches into a blocking run, so the parts still add to the target there.
 // Called once after rule 2 (no data stretch yet) and once after rule 3. Inner-station parts (end < 0) are never scaled.
+// ROADS ruling item 3 (2026-11-23): a data stretch blocks only OFFSET parts. A width part rule 3 has read on a secondary leg
+// (ProfilePart::read) keeps the length it had then (rule 2's, after the first, joint rule 4): it neither takes budget nor is scaled;
+// rule 3's target absorbed the facing edge it gives, so its width change shows beyond the blocking run.
 bool apply_length_budget(WayProfile& p) {
     const double L = p.length_m;
     if (!(L > 0.0)) return true;
@@ -306,6 +311,7 @@ bool apply_length_budget(WayProfile& p) {
         }
         if (far < 0) far = dist(q, q.end == 0 ? q.f.knots.back().s_m : q.f.knots.front().s_m);
         if (far <= data[q.end] + 1e-9) return;
+        if (q.read) return;
         double lo = q.f.knots.front().v_m, hi = lo;
         for (const auto& k : q.f.knots) { lo = std::min(lo, k.v_m); hi = std::max(hi, k.v_m); }
         if (hi - lo <= 1e-9) return;   // takes nothing out
@@ -322,7 +328,7 @@ bool apply_length_budget(WayProfile& p) {
     if (!(avail > 1e-9)) return false;
     const double f = avail / (r0 + r1);
     const auto scale = [&](ProfilePart& q) {
-        if (!anchored(q)) return;
+        if (!anchored(q) || q.read) return;
         const double D = data[q.end];
         for (auto& k : q.f.knots) {
             const double x = dist(q, k.s_m);
@@ -888,8 +894,13 @@ struct LaneProfileSolver::Impl {
         double d_shift_slope = 0;  // d(d_shift) / d(primary chain distance): the primary facing edge's own profile slope (0 if free)
         double cos_theta = 1;      // the two unit tangents (both walking away from the node), dot product
         double t_sol = 0, a_sol = 0;   // the solved facing edge in the primary's frame: lateral, and chain distance along it
+        double sx = 0, sy = 0, px = 0, py = 0;   // census views: the two solved facing lane edge points (world)
+        // with `closed` (ROADS items 2 / 3, report only): the served facing outer edges' gap and the free facing non-counted widths
+        bool outer = false;
+        double g_outer = 0, w_s = 0, w_p = 0;
     };
-    GapAt gap_at(const SharedInterval& si, const std::vector<ChainPt>& pc, double dd, const Profiles& pr) const {
+    GapAt gap_at(const SharedInterval& si, const std::vector<ChainPt>& pc, double dd, const Profiles& pr,
+                 const std::vector<std::int64_t>* closed = nullptr) const {
         GapAt r;
         const LegPos lp = leg_at(si.secondary_legs, dd);
         if (!lp.leg || pc.empty()) return r;
@@ -932,6 +943,21 @@ struct LaneProfileSolver::Impl {
         r.cos_theta = wl * (cs * p.dx + sn * p.dy);
         r.t_sol = ts;
         r.a_sol = static_cast<double>(pj.k) + (sx - p.x) * p.dx + (sy - p.y) * p.dy;
+        r.sx = sx; r.sy = sy; r.px = p.x - tps * p.dy; r.py = p.y + tps * p.dx;
+        if (closed) {
+            std::vector<double> bs(d.xs->bands.size() + 1), bp(pd.xs->bands.size() + 1);
+            if (served(lp.leg->way_id, sp, *closed, lp.s, bs) && served(p.way, pp, *closed, p.s, bp)) {
+                const std::size_t so = face_ref_left ? 0 : bs.size() - 1, po = pface_ref_left ? 0 : bp.size() - 1;
+                const double ox = pose->x - bs[so] * sn, oy = pose->y + bs[so] * cs;
+                const double tso = (ox - p.x) * -p.dy + (oy - p.y) * p.dx;
+                r.g_outer = sigma * (tso - w * bp[po]);
+                const auto fs = bounds(d, nullptr, lp.s);
+                const auto fp = bounds(pd, nullptr, p.s);
+                r.w_s = std::abs(fs[so] - (face_ref_left ? fs[d.first_band] : fs[d.last_band + 1]));
+                r.w_p = std::abs(fp[po] - (pface_ref_left ? fp[pd.first_band] : fp[pd.last_band + 1]));
+                r.outer = true;
+            }
+        }
         return r;
     }
 
@@ -1392,6 +1418,8 @@ struct LaneProfileSolver::Impl {
         const auto is_frozen = [&](std::int64_t w) { return std::binary_search(frozen.begin(), frozen.end(), w); };
         bool angle = false;
         std::vector<const SharedInterval*> placed, junction;
+        struct ReadSnap { std::int64_t way; std::int64_t band; std::size_t i; KnotFunction f; };   // band -1: offset part
+        std::vector<ReadSnap> read_snap;
         // a secondary end of way w with no placed interval decays (rule3_decay: it reads node values only); run before w is frozen -
         // by the order every interval with secondary w is done then - or after rule 3 for a way never read
         std::vector<std::pair<std::int64_t, std::size_t>> decayed;   // (node, end index) done
@@ -1422,6 +1450,18 @@ struct LaneProfileSolver::Impl {
             }
             if (is_frozen(si->secondary.way_id)) ++cp.late_writes;
             else for (const auto& leg : si->secondary_legs) if (is_frozen(leg.way_id)) { ++cp.late_writes; break; }
+            // ROADS ruling item 3: rule 3 reads the secondary legs' parts (g_cur); their width parts are fixed from here on
+            for (const auto& leg : si->secondary_legs) {
+                const auto it = pr.find(leg.way_id);
+                if (it == pr.end()) continue;
+                auto& wp = it->second;
+                for (std::size_t b = 0; b < wp.width.size(); ++b)
+                    for (std::size_t i = 0; i < wp.width[b].size(); ++i) {
+                        wp.width[b][i].read = true;
+                        read_snap.push_back({leg.way_id, static_cast<std::int64_t>(b), i, wp.width[b][i].f});
+                    }
+                for (std::size_t i = 0; i < wp.offset.size(); ++i) read_snap.push_back({leg.way_id, -1, i, wp.offset[i].f});
+            }
             Rule3Out o = rule3(*si, c.ways, pr);
             (o.junction ? junction : placed).push_back(si);
             const double sh = static_cast<double>(way(si->secondary.way_id).cls->taper.shift_m_per_m);
@@ -1460,6 +1500,17 @@ struct LaneProfileSolver::Impl {
             for (const auto& e : graph(n).ends) decay_way(e.way_id);
         // ROADS rulings Q3 / Q3b: the length budget again, now with the rule-3 data stretches placed (ways never read as a primary)
         for (auto& [w, p] : pr) if (!is_frozen(w)) length_fail = !rule4(p) || length_fail;
+        // census: parts changed after rule 3 read them (the last read of a part decides)
+        {
+            std::map<std::tuple<std::int64_t, std::int64_t, std::size_t>, const KnotFunction*> last;
+            for (const auto& r : read_snap) last[{r.way, r.band, r.i}] = &r.f;
+            for (const auto& [k, f] : last) {
+                const auto& wp = pr.at(std::get<0>(k));
+                const auto band = std::get<1>(k);
+                const auto& now = band < 0 ? wp.offset[std::get<2>(k)].f : wp.width[static_cast<std::size_t>(band)][std::get<2>(k)].f;
+                if (!(now == *f)) ++(band < 0 ? cp.late_offset_writes : cp.late_width_writes);
+            }
+        }
         cp.intervals = placed.size();
         cp.junctions = junction.size();
         if (!junction.empty()) {
@@ -1500,6 +1551,51 @@ struct LaneProfileSolver::Impl {
         }
         return false;
     }
+    std::vector<std::int64_t> junction_nodes(const ComponentProfile& cp) const {
+        std::vector<std::int64_t> closed;
+        for (const auto& nt : cp.notes) {
+            if (!nt.junction) continue;
+            bool other = false;
+            for (const auto& x : cp.notes) if (x.node_id == nt.node_id && !x.junction) other = true;
+            if (!other) closed.push_back(nt.node_id);
+        }
+        std::sort(closed.begin(), closed.end());
+        closed.erase(std::unique(closed.begin(), closed.end()), closed.end());
+        return closed;
+    }
+    // R5 serving (design 2.3 / 2.7, ROADS V2 option b): facing non-counted bands absent on an open side, ramping in with the class
+    // edge_band_m (smooth step 3x^2 - 2x^3) outside it. Left: new[k] = new[k+1] + m (b[k] - b[k+1]) for k < first_band; right
+    // mirrored beyond last_band + 1. The counted bands keep their solved boundaries.
+    bool served(std::int64_t w, const WayProfile* p, const std::vector<std::int64_t>& closed, double s, std::span<double> out) const {
+        const auto& d = way(w);
+        if (!d.xs || out.size() != d.xs->bands.size() + 1) return false;
+        if (p ? !p->boundaries_at(s, out) : !d.xs->boundaries_at(s, out)) return false;
+        const SurfaceWay* swy = surface_way(w);
+        if (!swy || swy->open.empty() || !d.has_driving) return true;
+        const double edge = d.cls ? static_cast<double>(d.cls->taper.edge_band_m) : 0.0;
+        double ml = 1.0, mr = 1.0;
+        for (const auto& o : swy->open) {
+            if (!closed.empty() && !o.nodes.empty() &&
+                std::all_of(o.nodes.begin(), o.nodes.end(), [&](std::int64_t n) { return std::binary_search(closed.begin(), closed.end(), n); }))
+                continue;
+            const double a = poly_to_ref(d, o.from_m), b = poly_to_ref(d, o.to_m);
+            const double dist = s < a ? a - s : (s > b ? s - b : 0.0);
+            double m = 1.0;
+            if (dist <= 0.0) m = 0.0;
+            else if (edge > 0.0 && dist < edge) { const double x = dist / edge; m = x * x * (3.0 - 2.0 * x); }
+            double& side = o.left ? ml : mr;
+            side = std::min(side, m);
+        }
+        if (ml < 1.0) {
+            double po = out[d.first_band];
+            for (std::size_t k = d.first_band; k-- > 0;) { const double o = out[k]; out[k] = out[k + 1] + ml * (o - po); po = o; }
+        }
+        if (mr < 1.0) {
+            double po = out[d.last_band + 1];
+            for (std::size_t k = d.last_band + 2; k < out.size(); ++k) { const double o = out[k]; out[k] = out[k - 1] + mr * (o - po); po = o; }
+        }
+        return true;
+    }
 
     InvariantReport check(std::size_t index, ComponentProfile& cp) const {
         InvariantReport r;
@@ -1513,15 +1609,7 @@ struct LaneProfileSolver::Impl {
         const double ctol = static_cast<double>(rules.continuity_tol_mm) / 1000.0;
         const double step = static_cast<double>(sr.nose_step_m);
         // junction nodes: every interval rule 3 saw there is a junction
-        std::vector<std::int64_t> closed;
-        for (const auto& nt : cp.notes) {
-            if (!nt.junction) continue;
-            bool other = false;
-            for (const auto& x : cp.notes) if (x.node_id == nt.node_id && !x.junction) other = true;
-            if (!other) closed.push_back(nt.node_id);
-        }
-        std::sort(closed.begin(), closed.end());
-        closed.erase(std::unique(closed.begin(), closed.end()), closed.end());
+        const std::vector<std::int64_t> closed = junction_nodes(cp);
         bool i1_rate_worst = false;
         // I1 (a) widths, I3 band, I4 slope
         for (const auto& p : cp.ways) {
@@ -1826,18 +1914,94 @@ struct LaneProfileSolver::Impl {
                             }
                         }
                     }
+                    // ROADS items 2 / 3 (report only) and the gore polygon of the views, on the served geometry
+                    {
+                        const auto& sdw = way(si->secondary.way_id);
+                        const auto& pdw = way(si->primary.way_id);
+                        double band = 0.0;
+                        if (sdw.cls) band = std::max(band, static_cast<double>(sdw.cls->taper.edge_band_m));
+                        if (pdw.cls) band = std::max(band, static_cast<double>(pdw.cls->taper.edge_band_m));
+                        const double total = si->secondary_legs.empty() ? 0.0 : si->secondary_legs.back().to_m;
+                        const double open = si->secondary_open_m;
+                        if (open > 0.0)
+                            for (double dd = open; dd <= std::min(total, open + band) + 1e-9; dd += 0.5) {
+                                const GapAt ga = gap_at(*si, pc, dd, pr, &closed);
+                                if (!ga.valid || !ga.outer) continue;
+                                if (ga.g_outer < -otol) ++ld.outer_overs;
+                                if (!ld.outer_valid || ga.g_outer < ld.outer_min_m) { ld.outer_min_m = ga.g_outer; ld.outer_at_m = dd; }
+                                ld.outer_valid = true;
+                            }
+                        double pdd = -1.0, pv = 0.0;
+                        for (double dd = 0.0; dd <= total + 1e-9; dd += 0.5) {
+                            const GapAt ga = gap_at(*si, pc, dd, pr, &closed);
+                            if (!ga.valid || !ga.outer) { pdd = -1.0; continue; }
+                            const double v = ga.g_solved - (ga.w_s + ga.w_p);
+                            if (v >= 0.0) {
+                                ld.full_wsum_m = ga.w_s + ga.w_p;
+                                ld.full_m = pdd >= 0.0 && pv < 0.0 ? pdd + (dd - pdd) * -pv / (v - pv) : dd;
+                                break;
+                            }
+                            pdd = dd; pv = v;
+                        }
+                        if (open > 0.0) {
+                            std::vector<std::pair<double, double>> back;
+                            for (double dd = 0.0;; dd += 1.0) {
+                                const double x = std::min(dd, open);
+                                const GapAt ga = gap_at(*si, pc, x, pr);
+                                if (ga.valid) { ld.gore.push_back({ga.sx, ga.sy}); back.push_back({ga.px, ga.py}); }
+                                if (x >= open) break;
+                            }
+                            ld.gore.insert(ld.gore.end(), back.rbegin(), back.rend());
+                        }
+                    }
                 }
                 cp.landings.push_back(ld);
             }
         // rate: the worst I1 lies on an open side of a rate-clamped construction
         r.i1_rate = i1_rate_worst;
         if (!r.split_sum_exact && (!r.measured[1] || r.margin[1] > -0.001)) { r.measured[1] = true; r.margin[1] = -0.001; r.worst_tag[1] = 4; }
+        // I6 (ROADS V3): the mesh as served (R5: facing non-counted bands absent on open sides, design 2.3) - boundaries on the way's
+        // fitted reference samples (the census views draw the same)
+        for (const auto& p : cp.ways) {
+            const auto& d = way(p.way_id);
+            if (d.samples.size() < 2) continue;
+            const std::size_t nb = p.free.bands.size() + 1;
+            std::vector<double> ba(nb), bb(nb);
+            const auto pt = [](const RefSample& q, double off) { return std::pair<double, double>{q.x - off * q.sn, q.y + off * q.cs}; };
+            const auto area = [](std::pair<double, double> a, std::pair<double, double> b, std::pair<double, double> c) {
+                return 0.5 * ((b.first - a.first) * (c.second - a.second) - (c.first - a.first) * (b.second - a.second));
+            };
+            for (std::size_t i = 0; i + 1 < d.samples.size(); ++i) {
+                const RefSample& qa = d.samples[i];
+                const RefSample& qb = d.samples[i + 1];
+                if (!served(p.way_id, &p, closed, qa.s, std::span<double>(ba)) || !served(p.way_id, &p, closed, qb.s, std::span<double>(bb))) continue;
+                const auto ma0 = pt(qa, ba.front()), ma1 = pt(qa, ba.back()), mb0 = pt(qb, bb.front()), mb1 = pt(qb, bb.back());
+                const double dx = (mb0.first + mb1.first - ma0.first - ma1.first) / 2.0, dy = (mb0.second + mb1.second - ma0.second - ma1.second) / 2.0;
+                const double len = std::sqrt(dx * dx + dy * dy);
+                if (len <= 0) continue;
+                const double nx = -dy / len, ny = dx / len, ds = qb.s - qa.s > 0 ? qb.s - qa.s : 1.0;
+                for (std::size_t k = 0; k + 1 < nb; ++k) {
+                    const auto a0 = pt(qa, ba[k]), a1 = pt(qa, ba[k + 1]), b0 = pt(qb, bb[k]), b1 = pt(qb, bb[k + 1]);
+                    const double w = (a0.first - a1.first) * nx + (a0.second - a1.second) * ny;
+                    r.i6_measured = true;
+                    double m = otol + w; int tag = 1;
+                    if (w < -otol) ++r.i6_negative;
+                    if (w > otol) {
+                        const double t = std::min(area(a0, a1, b1), area(a0, b1, b0)) / ds;
+                        if (t < -otol) ++r.i6_folds;
+                        if (otol + t < m) { m = otol + t; tag = 2; }
+                    }
+                    if (r.i6_worst_tag == 0 || m < r.i6_margin) { r.i6_margin = m; r.i6_worst_way = p.way_id; r.i6_worst_s = qa.s; r.i6_worst_tag = tag; }
+                }
+            }
+        }
         if (r.shear_measured && r.shear_margin < 0) { r.reason = ProfileFallback::Shear; return r; }
         for (int k = 0; k < 5; ++k) {
             if (!r.measured[k] || r.margin[k] >= 0) continue;
             r.reason = k == 0 ? (r.i1_rate ? ProfileFallback::Rate : ProfileFallback::I1) : static_cast<ProfileFallback>(static_cast<int>(ProfileFallback::I1) + k);
             break;
         }
+        if (r.reason == ProfileFallback::None && r.i6_measured && r.i6_margin < 0) r.reason = ProfileFallback::Mesh;
         return r;
     }
 };
@@ -1847,6 +2011,11 @@ LaneProfileSolver::LaneProfileSolver(const RoadReferenceBuilder& builder, const 
     : impl_(std::make_unique<Impl>(builder, road_rules, lg_rules, surface_rules, rules, plan)) {}
 LaneProfileSolver::~LaneProfileSolver() = default;
 ComponentProfile LaneProfileSolver::construct(std::size_t index) const { return impl_->construct(index); }
+bool LaneProfileSolver::served_boundaries(std::int64_t way_id, const WayProfile* p, const std::vector<std::int64_t>& closed, double s,
+                                          std::span<double> out) const {
+    return impl_->served(way_id, p, closed, s, out);
+}
+std::vector<std::int64_t> LaneProfileSolver::junction_nodes(const ComponentProfile& profile) const { return impl_->junction_nodes(profile); }
 void LaneProfileSolver::set_trace(bool on) { impl_->trace = on; }
 InvariantReport LaneProfileSolver::check(std::size_t index, ComponentProfile& profile) const { return impl_->check(index, profile); }
 ComponentProfile LaneProfileSolver::solve(std::size_t index) const {

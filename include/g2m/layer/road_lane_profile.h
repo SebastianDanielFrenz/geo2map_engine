@@ -82,6 +82,7 @@ struct ProfilePart {
     double data_m = -1;                // rule 3: the station where its data stretch (geometry, never scaled) ends; -1: no data stretch
     double block_m = -1;               // rule 3: the farthest station from its end where the data stretch blocks (g_free < 0, padded by
                                        // shared_knot_min_step_m); rule 4 keeps the other end's ramps out of [end, block_m]; -1: none
+    bool read = false;                 // a width part rule 3 has read on a secondary leg: rule 4 never moves it again (ROADS item 3)
     friend bool operator==(const ProfilePart&, const ProfilePart&) = default;
 };
 struct WayProfile {
@@ -108,7 +109,7 @@ struct WayProfile {
 // Rule 4: a way's length budget over its anchored parts (see road_lane_profile.cpp). False: fallback `length`. Exposed for tests.
 bool apply_length_budget(WayProfile& p);
 
-enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11, Length = 12 };
+enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11, Length = 12, Mesh = 13 };
 const char* profile_fallback_name(ProfileFallback f);
 
 // The one invariant checker's result. margin[k] (I1..I5 at k = 0..4): the bound minus the worst measured value (I1 / I2 / I5 metres,
@@ -125,6 +126,15 @@ struct InvariantReport {
     // rule-3 ramp-out. I1: 1 a band width, 2 a closed-side abreast overlap, 3 a live interval's node sample, 4 a live interval
     // beyond the node, 5 the last metre before L_ov (0.1 m samples). I2: 1 a continue, 2 a Begin / End, 3 a group's edges, 4 a group's split sum.
     int worst_tag[5] = {0, 0, 0, 0, 0};
+    // I6 (ROADS V3): the drawn mesh of every way - its boundaries on the fitted reference every 1 m sample: no band narrower than
+    // -overlap_tol_mm across the sample chord (tag 1, negative width) and no quad of a band with a triangle of signed area below
+    // -overlap_tol_mm x the sample step (tag 2, fold; only where the band is wider than overlap_tol_mm). Fallback `mesh`.
+    double i6_margin = 0;
+    bool i6_measured = false;
+    std::int64_t i6_worst_way = 0;
+    double i6_worst_s = 0;
+    int i6_worst_tag = 0;
+    std::size_t i6_negative = 0, i6_folds = 0;   // census: offending band x sample-step counts
     bool split_sum_exact = true;       // I2: every Split / Join pair sums to the single lane's width in integer mm
     bool i1_rate = false;              // the worst I1 violation lies on an open side whose construction was rate-limited
     std::int64_t i1_partner_way = 0;   // census: the other way of a closed-side abreast I1 worst (worst_tag[0] 2), and its station
@@ -154,6 +164,18 @@ struct ProfileLanding {
     // before L_ov, and where; not checked
     bool lov_valid = false;
     double lov_i1_margin_m = 0, lov_at_m = 0;
+    // census (ROADS item 2, report only): past the open end, while the facing non-counted bands ramp in (served geometry, design
+    // 2.3), the gap between the two ways' facing outer edges every 0.5 m over the larger class edge_band_m; overs: samples below
+    // -overlap_tol_mm. I1 abreast compares counted-lane extents only and skips open sides, so it does not see this.
+    bool outer_valid = false;
+    double outer_min_m = 0, outer_at_m = 0;
+    std::size_t outer_overs = 0;
+    // census (ROADS item 3, report only): the first secondary chain station (0.5 m samples, located linearly) where the solved lane
+    // gap reaches w_p + w_s, the free facing non-counted widths of the two ways there; full_m < 0: not reached
+    double full_m = -1, full_wsum_m = 0;
+    // census views: the gore polygon (world x, y) - the secondary's solved facing lane edge from the node to the open end, then the
+    // primary's facing lane edge back; empty without an open end
+    std::vector<std::pair<double, double>> gore;
     bool rate_clamped = false;
     // census trace (LaneProfileSolver::set_trace): the gap samples every 0.25 m from min(d_lo, d_last' - 3 m) to L_ov + 1 m, with the
     // secondary's rule-3 parts at this node (value and slope at the sample's way station, up to two parts); not checked
@@ -174,6 +196,8 @@ struct ComponentProfile {
     std::size_t junctions = 0;         // intervals whose outcome is junction
     bool order_cycle = false;          // the interval dependency order has a cycle (fallback plan; ROADS ruling stale d_p)
     std::size_t late_writes = 0;       // rule-3 / decay parts placed on a way already read as a primary (census only)
+    std::size_t late_width_writes = 0;  // width parts changed after rule 3 read them on a secondary leg (census only; ROADS item 3)
+    std::size_t late_offset_writes = 0; // offset parts changed after rule 3 read them on a secondary leg (census only, information)
     std::size_t tangled = 0;           // lanes linked to two or more lanes that are themselves such lanes (no group, design 2.4 rule 2)
     bool rate_clamped = false;
     // one per live interval rule 3 placed, ascending (node, secondary way)
@@ -234,6 +258,12 @@ public:
     ComponentProfile solve(std::size_t index) const;
     // census only: fill ProfileLanding::trace (costly; off by default)
     void set_trace(bool on);
+    // R5 serving (design 2.3 / 2.7): the way's boundaries from `p` (the free cross-section when null) with the facing non-counted
+    // bands absent inside an open interval and ramping in over the class edge_band_m outside it (smooth step); an interval whose
+    // nodes all lie in `closed` is not open. False when the way has no cross-section or out has the wrong size.
+    bool served_boundaries(std::int64_t way_id, const WayProfile* p, const std::vector<std::int64_t>& closed, double s, std::span<double> out) const;
+    // the component's junction-only nodes (ROADS ruling 4b), ascending: the `closed` argument above
+    std::vector<std::int64_t> junction_nodes(const ComponentProfile& profile) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

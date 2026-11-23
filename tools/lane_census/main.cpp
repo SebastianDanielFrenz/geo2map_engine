@@ -38,6 +38,8 @@
 //      w1..w5 (worst way per invariant) shear (shear margin, "-" no shared-overlap stretch) junctions (intervals with outcome junction)
 //      tangled (lanes in no group, rule 2) t1..t5 (where the worst value came from, InvariantReport::worst_tag) s1..s5 (station of it on the worst way)
 //      order_cycle (the interval dependency order has a cycle) late_writes (parts placed on a way already read as a primary)
+//      late_width_writes late_offset_writes (width / offset parts changed after rule 3 read them on a secondary leg)
+//      i6_margin i6_tag (1 negative width, 2 fold) i6_way i6_s i6_negative i6_folds   (I6, ROADS V3: the drawn mesh)
 //   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
 //   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length
 //      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
@@ -57,6 +59,7 @@
 //   PS component node secondary way highway s_lo s_hi max_shear over_half_m max_edge_rate over_one_m   (one per shared-overlap stretch per way)
 //   PT way highway band kind width_mm   (a counted non-parking band outside [min_lane_mm, max_lane_mm] by its own tags)
 //   SUM class count; HIST margin bucket count; NEAR count (runner-up within margin_near_percent of the cost); E10SUM reason class count.
+#include "g2m/core/det_math.h"
 #include "g2m/core/tile_key.h"
 #include "g2m/layer/road_cross_section.h"
 #include "g2m/layer/road_graph_tile.h"
@@ -89,6 +92,13 @@ namespace {
 LaneProfileRules g_profile_rules;
 bool g_profile_rules_set = false;
 std::set<std::int64_t> g_dump_components;   // --dump-component: PK knot lines for these components
+std::vector<std::pair<std::int64_t, std::int64_t>> g_join_traces;
+// census (ROADS R3 evidence): --geom-out FILE writes the new (solved profile) and old (encoding-10 resolve) lane boundaries of every
+// component whose bbox meets --geom-box, 1 m samples in world E N; --s16 FILE reads the stage-16 RF lines and prints one SX line
+// per landed node, old gore nose vs the new path's note
+std::string g_geom_out;
+std::string g_s16_in;
+std::set<std::int64_t> g_geom_comps;   // --geom-comp: also dump these components   // --join-trace A B: JT lines at the node the two ways share
 Result<RoadGraph> derive_graph(TileStore& store, const char* scope, const TileKey& key) {
     RoadGraphDeriver deriver;
     std::vector<InputTile> inputs;
@@ -298,7 +308,7 @@ int run_surfaces(TileStore& store, const char* scope, const TileKey& k0, const T
     return 0;
 }
 // R3: the surface plan as run_surfaces, then the lane profile of every component.
-int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const TileKey& k1) {
+int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const TileKey& k1, const double* gbox) {
     std::vector<RoadGraph> graphs;
     for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
         for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) {
@@ -381,8 +391,39 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             }
         }
     };
+    ReferenceFitLimits glim;
+    glim.allow_curvature_exceptions = true;
+    glim.chord_half_width_factor = static_cast<double>(rr.reference.chord_half_width_percent) / 100.0;
+    glim.chord_margin_m = static_cast<double>(rr.reference.chord_margin_mm) / 1000.0;
+    std::FILE* gf = nullptr;
+    if (!g_geom_out.empty()) fopen_s(&gf, g_geom_out.c_str(), "w");
+    const auto node_xy = [&](std::int64_t id, double& x, double& y) {
+        const auto it = std::lower_bound(merged->nodes.begin(), merged->nodes.end(), id, [](const RoadGraphNode& a, std::int64_t v) { return a.osm_id < v; });
+        if (it == merged->nodes.end() || it->osm_id != id) return false;
+        x = static_cast<double>(it->position.x) / 1000.0; y = static_cast<double>(it->position.y) / 1000.0;
+        return true;
+    };
+    // the stage-16 landed nodes: node -> (S, T, R)
+    struct S16 { std::int64_t s = 0, t = 0, r = 0; };
+    std::map<std::int64_t, S16> s16;
+    if (!g_s16_in.empty()) {
+        std::ifstream in(g_s16_in);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("RF ", 0) != 0) continue;
+            char reason[128]; long long nd = 0, S = 0, T = 0, R = 0; int landed = 0; double e = 0, n = 0;
+            if (sscanf_s(line.c_str(), "RF %lld %lf %lf %d %127s %lld %lld %lld", &nd, &e, &n, &landed, reason, static_cast<unsigned>(sizeof reason), &S, &T, &R) == 8 && landed == 1)
+                s16[nd] = S16{S, T, R};
+        }
+        std::fprintf(stderr, "s16: %zu landed nodes\n", s16.size());
+    }
+    struct S16New { std::int64_t comp = 0; ProfileFallback fb = ProfileFallback::None; bool fm = false; bool note = false; std::int64_t sec = 0; bool junction = false; double open_m = -1, overlap_m = 0, full_m = -1; };
+    std::map<std::int64_t, S16New> s16_new;
     LaneProfileSolver solver(*builder, rr, lg, sr, pr, plan);
     if (!g_dump_components.empty()) solver.set_trace(true);
+    // ROADS V1: a way in two or more components - its solved boundaries every 5 m per component, compared after the loop
+    struct DupEntry { std::int64_t comp; ProfileFallback fb; double len; std::size_t nbd; std::vector<double> b; };
+    std::map<std::int64_t, std::vector<DupEntry>> dup;
     for (std::size_t i = 0; i < plan.components.size(); ++i) {
         const auto& c = plan.components[i];
         const ComponentProfile cp = solver.solve(i);
@@ -394,12 +435,14 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             m += b;
             w += " " + std::to_string(r.worst_way[k]);
         }
+        char i6m[32] = "-";
+        if (r.i6_measured) std::snprintf(i6m, sizeof i6m, "%.4f", r.i6_margin);
         char shear[32] = "-";
         if (r.shear_measured) std::snprintf(shear, sizeof shear, "%.4f", r.shear_margin);
-        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d %.1f %.1f %.1f %.1f %.1f %d %zu\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
+        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d %.1f %.1f %.1f %.1f %.1f %d %zu %zu %zu %s %d %lld %.1f %zu %zu\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
                     profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
                     r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions, cp.tangled, r.worst_tag[0], r.worst_tag[1], r.worst_tag[2], r.worst_tag[3], r.worst_tag[4],
-                    r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4], cp.order_cycle ? 1 : 0, cp.late_writes);
+                    r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4], cp.order_cycle ? 1 : 0, cp.late_writes, cp.late_width_writes, cp.late_offset_writes, i6m, r.i6_worst_tag, static_cast<long long>(r.i6_worst_way), r.i6_worst_s, r.i6_negative, r.i6_folds);
         // census (ROADS, closed-side abreast I1): the pair, their shared nodes with R1 class and whether a non-Turn link joins them
         // there (n nonturn/turn), and each way's open-interval count in the surface plan
         if (r.worst_tag[0] == 2 && r.i1_partner_way != 0) {
@@ -433,6 +476,79 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                         static_cast<long long>(r.i1_partner_way), r.worst_s[0], r.i1_partner_s, r.margin[0], wa ? tag_of(*wa, "highway").c_str() : "?",
                         wb ? tag_of(*wb, "highway").c_str() : "?", open_n(r.worst_way[0]), open_n(r.i1_partner_way), len_of(r.worst_way[0]), len_of(r.i1_partner_way), shared.empty() ? " -" : shared.c_str());
         }
+        // census (ROADS item-3 trace): at the node two ways of this component share, the R1 links and roles, each way's free bands,
+        // its parts, and its boundaries at the node station free / without the rule-3 parts / solved, in the ref frame and in world E N
+        for (const auto& [ja, jb] : g_join_traces) {
+            if (!std::binary_search(c.ways.begin(), c.ways.end(), ja) || !std::binary_search(c.ways.begin(), c.ways.end(), jb)) continue;
+            const auto* wa = way_at(ja);
+            const auto* wb = way_at(jb);
+            if (!wa || !wb) continue;
+            for (const auto na : wa->node_ids) {
+                if (std::find(wb->node_ids.begin(), wb->node_ids.end(), na) == wb->node_ids.end()) continue;
+                const auto g = match_node_lanes(*builder, na, rr, lg);
+                std::printf("JT %lld %lld %lld %lld %s %s links=%s roles=%s flags=%s\n", static_cast<long long>(c.id), static_cast<long long>(na),
+                            static_cast<long long>(ja), static_cast<long long>(jb), lane_graph_class_name(g).c_str(), arms_text(g).c_str(),
+                            links_text(g).c_str(), roles_text(g).c_str(), flags_text(g.flags).c_str());
+                for (const auto wid : {ja, jb}) {
+                    const auto* rw = way_at(wid);
+                    const WayProfile* p = nullptr;
+                    for (const auto& q : cp.ways) if (q.way_id == wid) p = &q;
+                    if (!p) continue;
+                    ReferenceFitLimits lim;
+                    lim.allow_curvature_exceptions = true;
+                    lim.chord_half_width_factor = static_cast<double>(rr.reference.chord_half_width_percent) / 100.0;
+                    lim.chord_margin_m = static_cast<double>(rr.reference.chord_margin_mm) / 1000.0;
+                    const auto ref = builder->fit(wid, lim);
+                    if (!ref) continue;
+                    const bool at_start = rw->node_ids.front() == na;
+                    const double s = at_start ? 0.0 : p->length_m;
+                    std::string bands;
+                    for (std::size_t k = 0; k < p->free.bands.size(); ++k) {
+                        const auto& bd = p->free.bands[k];
+                        char b[128];
+                        std::snprintf(b, sizeof b, " %zu:k%d:d%d:c%d:%d:s%d/%d:e%d/%d", k, static_cast<int>(bd.kind), static_cast<int>(bd.direction), bd.counted ? 1 : 0,
+                                      bd.width_mm, bd.start.length_mm, bd.start.from_width_mm, bd.end.length_mm, bd.end.from_width_mm);
+                        bands += b;
+                    }
+                    std::printf("JTW %lld %lld %s s=%.3f len=%.3f oneway=%s lanes=%s anchor=%d/%d/%d offset_mode=%d flags=%u%s\n", static_cast<long long>(wid),
+                                static_cast<long long>(na), tag_of(*rw, "highway").c_str(), s, p->length_m, tag_of(*rw, "oneway").c_str(), tag_of(*rw, "lanes").c_str(),
+                                static_cast<int>(p->free.anchor.band), static_cast<int>(p->free.anchor.edge), static_cast<int>(p->free.anchor.source),
+                                static_cast<int>(p->free.offset.mode), static_cast<unsigned>(p->free.flags), bands.c_str());
+                    for (std::size_t q = 0; q < p->offset.size(); ++q) {
+                        const auto& part = p->offset[q];
+                        std::string kn;
+                        for (const auto& k : part.f.knots) { char b[96]; std::snprintf(b, sizeof b, " %.3f:%.4f", k.s_m, k.v_m); kn += b; }
+                        std::printf("JTP %lld off %zu rule%d node %lld end %d taper %d v@s %.4f%s\n", static_cast<long long>(wid), q, static_cast<int>(part.rule),
+                                    static_cast<long long>(part.node_id), static_cast<int>(part.end), part.taper ? 1 : 0, part.f.at(s), kn.c_str());
+                    }
+                    for (std::size_t band = 0; band < p->width.size(); ++band)
+                        for (std::size_t q = 0; q < p->width[band].size(); ++q) {
+                            const auto& part = p->width[band][q];
+                            std::string kn;
+                            for (const auto& k : part.f.knots) { char b[96]; std::snprintf(b, sizeof b, " %.3f:%.4f", k.s_m, k.v_m); kn += b; }
+                            std::printf("JTP %lld width%zu %zu rule%d node %lld end %d taper %d v@s %.4f%s\n", static_cast<long long>(wid), band, q, static_cast<int>(part.rule),
+                                        static_cast<long long>(part.node_id), static_cast<int>(part.end), part.taper ? 1 : 0, part.f.at(s), kn.c_str());
+                        }
+                    WayProfile no3 = *p;
+                    no3.offset.erase(std::remove_if(no3.offset.begin(), no3.offset.end(), [](const ProfilePart& x) { return x.rule == ProfileRule::Secondary; }), no3.offset.end());
+                    for (auto& wv : no3.width)
+                        wv.erase(std::remove_if(wv.begin(), wv.end(), [](const ProfilePart& x) { return x.rule == ProfileRule::Secondary; }), wv.end());
+                    const auto pose = ref->at(s);
+                    if (!pose) continue;
+                    double sn, cs; det::sincos(pose->heading, sn, cs);
+                    const auto line = [&](const char* tag, auto&& fill) {
+                        std::vector<double> t(p->free.bands.size() + 1);
+                        if (!fill(std::span<double>(t))) return;
+                        std::string out;
+                        for (const auto x : t) { char b[96]; std::snprintf(b, sizeof b, " %.4f@%.3f,%.3f", x, pose->x - x * sn, pose->y + x * cs); out += b; }
+                        std::printf("JTB %lld %s heading=%.5f ref=%.3f,%.3f%s\n", static_cast<long long>(wid), tag, pose->heading, pose->x, pose->y, out.c_str());
+                    };
+                    line("free", [&](std::span<double> t) { return p->free.boundaries_at(s, t); });
+                    line("no_r3", [&](std::span<double> t) { return no3.boundaries_at(s, t); });
+                    line("solved", [&](std::span<double> t) { return p->boundaries_at(s, t); });
+                }
+            }
+        }
         if (g_dump_components.count(c.id))
             for (const auto& l : cp.landings)
                 for (const auto& ts : l.trace)
@@ -449,6 +565,30 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                                 static_cast<int>(part.rule), static_cast<long long>(part.node_id), static_cast<int>(part.end), part.taper ? 1 : 0, part.data_m, part.block_m,
                                 p.length_m, kn.c_str());
                 }
+        for (const auto& p : cp.ways) {
+            DupEntry de{c.id, cp.fallback, p.length_m, p.free.bands.size() + 1, {}};
+            std::vector<double> t(p.free.bands.size() + 1), f0(p.free.bands.size() + 1);
+            for (double s = 0;; s += 1) {   // per station: the largest |solved - free| boundary move of this component
+                const double ss = s < p.length_m ? s : p.length_m;
+                double mv = 0;
+                if (p.boundaries_at(ss, std::span<double>(t)) && p.free.boundaries_at(ss, std::span<double>(f0)))
+                    for (std::size_t k = 0; k < t.size(); ++k) mv = std::max(mv, std::fabs(t[k] - f0[k]));
+                de.b.push_back(mv);
+                if (ss >= p.length_m) break;
+            }
+            dup[p.way_id].push_back(std::move(de));
+        }
+        if (g_dump_components.count(c.id))
+            for (const auto& p : cp.ways)
+                for (std::size_t b = 0; b < p.width.size(); ++b)
+                    for (std::size_t q = 0; q < p.width[b].size(); ++q) {
+                        const auto& part = p.width[b][q];
+                        std::string kn;
+                        for (const auto& k : part.f.knots) { char bb[96]; std::snprintf(bb, sizeof bb, " %.3f:%.4f:%.4f", k.s_m, k.v_m, k.d_m); kn += bb; }
+                        std::printf("PKW %lld %lld %zu %zu %d %lld %d %d %d %.2f%s\n", static_cast<long long>(c.id), static_cast<long long>(p.way_id), b, q,
+                                    static_cast<int>(part.rule), static_cast<long long>(part.node_id), static_cast<int>(part.end), part.taper ? 1 : 0, part.read ? 1 : 0,
+                                    p.length_m, kn.c_str());
+                    }
         for (const auto& p : cp.ways) {
             const auto* rw = way_at(p.way_id);
             std::printf("PW %lld %s %lld %.5f %zu %.4f %.4f\n", static_cast<long long>(p.way_id), rw ? tag_of(*rw, "highway").c_str() : "?",
@@ -472,11 +612,131 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                         ss.s_lo, ss.s_hi, ss.max_shear, ss.over_half_m, ss.max_edge_rate, ss.over_one_m);
         }
         for (const auto& l : cp.landings)
-            std::printf("PL %lld %lld %lld %lld %s %d %d %.4f %.4f %d %.4f %.2f %.4f %zu %d %d %.4f %.4f %.4f %.2f %.4f %.4f %d %.4f %.2f\n", static_cast<long long>(c.id), static_cast<long long>(l.node_id),
+            std::printf("PL %lld %lld %lld %lld %s %d %d %.4f %.4f %d %.4f %.2f %.4f %zu %d %d %.4f %.4f %.4f %.2f %.4f %.4f %d %.4f %.2f %d %.4f %.2f %zu %.2f %.3f\n", static_cast<long long>(c.id), static_cast<long long>(l.node_id),
                         static_cast<long long>(l.secondary_way), static_cast<long long>(l.primary_way), l.fork ? "fork" : "merge", l.live ? 1 : 0,
                         l.node_valid ? 1 : 0, l.gap_node_m, l.centre_m, l.gap_valid ? 1 : 0, l.min_gap_m, l.open_m, l.max_gap_m, l.invalid, l.rate_clamped ? 1 : 0,
                         l.nose_valid ? 1 : 0, l.nose_residual_m, l.nose_free_m, l.nose_dshift_m,
-                        l.max_gap_at_m, l.max_gap_free_m, l.max_gap_dshift_m, l.lov_valid ? 1 : 0, l.lov_i1_margin_m, l.lov_at_m);
+                        l.max_gap_at_m, l.max_gap_free_m, l.max_gap_dshift_m, l.lov_valid ? 1 : 0, l.lov_i1_margin_m, l.lov_at_m,
+                        l.outer_valid ? 1 : 0, l.outer_min_m, l.outer_at_m, l.outer_overs, l.full_m, l.full_wsum_m);
+        if (!s16.empty())
+            for (const auto nd : c.nodes) {
+                if (!s16.count(nd)) continue;
+                S16New v; v.comp = c.id; v.fb = cp.fallback; v.fm = cp.fork_merge;
+                for (const auto& nt : cp.notes) {
+                    if (nt.node_id != nd) continue;
+                    if (v.note && nt.secondary_way != s16[nd].r) continue;
+                    v.note = true; v.sec = nt.secondary_way; v.junction = nt.junction; v.open_m = nt.open_m; v.overlap_m = nt.overlap_m;
+                }
+                for (const auto& l : cp.landings) if (l.node_id == nd && l.secondary_way == v.sec) v.full_m = l.full_m;
+                s16_new[nd] = v;
+            }
+        if (gf && (g_geom_comps.count(c.id) || (gbox && c.max_x >= gbox[0] && c.min_x <= gbox[2] && c.max_y >= gbox[1] && c.min_y <= gbox[3]))) {
+            double cx = 0, cy = 0;
+            node_xy(c.id, cx, cy);
+            std::fprintf(gf, "C %lld %s %d %.3f %.3f\n", static_cast<long long>(c.id), profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cx, cy);
+            const std::vector<std::int64_t> closed = solver.junction_nodes(cp);
+            for (const auto& l : cp.landings) {
+                if (l.gore.size() < 3) continue;
+                std::fprintf(gf, "G %lld %lld %lld", static_cast<long long>(c.id), static_cast<long long>(l.node_id), static_cast<long long>(l.secondary_way));
+                for (const auto& [x, y] : l.gore) std::fprintf(gf, " %.3f,%.3f", x, y);
+                std::fprintf(gf, "\n");
+            }
+            for (const auto& nt : cp.notes) {
+                double x = 0, y = 0;
+                if (node_xy(nt.node_id, x, y))
+                    std::fprintf(gf, "P %lld %lld %lld %.3f %.3f %d\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id), static_cast<long long>(nt.secondary_way), x, y, nt.junction ? 1 : 0);
+            }
+            const auto emit = [&](const char* tag, std::int64_t way, int k, const RoadReferenceLine& ref, double len, auto&& bnd, std::size_t nb) {
+                std::vector<double> t(nb + 1);
+                const int n = static_cast<int>(len) + 1;
+                for (int i = 0; i <= n; ++i) {
+                    const double s = i < n ? static_cast<double>(i) : len;
+                    if (s > len) continue;
+                    if (!bnd(s, std::span<double>(t))) continue;
+                    const auto pose = ref.at(s);
+                    if (!pose) continue;
+                    double sn, cs; det::sincos(pose->heading, sn, cs);
+                    std::fprintf(gf, "%s %lld %d %.3f", tag, static_cast<long long>(way), k, s);
+                    for (const auto x : t) std::fprintf(gf, " %.3f,%.3f", pose->x - x * sn, pose->y + x * cs);
+                    std::fprintf(gf, "\n");
+                }
+            };
+            for (const auto& p : cp.ways) {
+                const auto ref = builder->fit(p.way_id, glim);
+                if (!ref) continue;
+                std::fprintf(gf, "W %lld %lld %.3f %zu", static_cast<long long>(c.id), static_cast<long long>(p.way_id), p.length_m, p.free.bands.size());
+                for (const auto& bd : p.free.bands) std::fprintf(gf, " %d:%d", static_cast<int>(bd.kind), bd.counted ? 1 : 0);
+                std::fprintf(gf, "\n");
+                // ROADS V2 option b: NEW draws what R5 serves - facing non-counted bands absent on open sides (F: the free profile served)
+                emit("N", p.way_id, 0, *ref, p.length_m, [&](double s, std::span<double> t) { return solver.served_boundaries(p.way_id, &p, closed, s, t); }, p.free.bands.size());
+                emit("F", p.way_id, 0, *ref, p.length_m, [&](double s, std::span<double> t) { return solver.served_boundaries(p.way_id, nullptr, closed, s, t); }, p.free.bands.size());
+                // old: encoding 10, one cross-section per stretch on the stretch's own reference
+                const auto sts = builder->stretches(p.way_id);
+                if (!sts) continue;
+                for (std::size_t k = 0; k < sts->size(); ++k) {
+                    const auto f = builder->fit_stretch(p.way_id, (*sts)[k], glim);
+                    if (!f) continue;
+                    CrossSectionTrace tr;
+                    const auto xs = resolve_cross_section(*builder, p.way_id, (*sts)[k], f->length_m, rr, &tr, &glim);
+                    if (!xs || !xs->xs) continue;
+                    const auto& X = *xs->xs;
+                    std::fprintf(gf, "OW %lld %lld %zu %.3f %zu", static_cast<long long>(c.id), static_cast<long long>(p.way_id), k, f->length_m, X.bands.size());
+                    for (const auto& bd : X.bands) std::fprintf(gf, " %d:%d", static_cast<int>(bd.kind), bd.counted ? 1 : 0);
+                    std::fprintf(gf, " notes=%s/%s\n", cross_section_end_note_name(tr.ends[0].note), cross_section_end_note_name(tr.ends[1].note));
+                    emit("O", p.way_id, static_cast<int>(k), *f, f->length_m, [&](double s, std::span<double> t) { return X.boundaries_at(s, t); }, X.bands.size());
+                }
+            }
+        }
+    }
+    if (gf) std::fclose(gf);
+    {
+        std::size_t multi = 0, differ = 0; double worst = 0; std::int64_t worst_way = 0;
+        for (const auto& [way, v] : dup) {
+            if (v.size() < 2) continue;
+            ++multi;
+            // V1: two components both moving the same station (their parts would add up in a served profile); the overlap at a
+            // station is the second-largest move among the components there
+            double md = 0; double at = -1;
+            std::size_t n = v[0].b.size();
+            for (const auto& e : v) n = std::min(n, e.b.size());
+            for (std::size_t k = 0; k < n; ++k) {
+                double m1 = 0, m2 = 0;
+                for (const auto& e : v) { const double x = e.b[k]; if (x > m1) { m2 = m1; m1 = x; } else if (x > m2) m2 = x; }
+                if (m2 > md) { md = m2; at = static_cast<double>(k); }
+            }
+            if (md > 0.001) ++differ;
+            if (md > worst) { worst = md; worst_way = way; }
+            std::string cl;
+            for (const auto& e : v) cl += " " + std::to_string(e.comp) + ":" + profile_fallback_name(e.fb);
+            std::printf("DW %lld %zu %.4f %.1f%s\n", static_cast<long long>(way), v.size(), md, at, cl.c_str());
+        }
+        std::printf("DWSUM ways_in_several_components %zu parts_overlap_over_1mm %zu worst %.4f way %lld\n", multi, differ, worst, static_cast<long long>(worst_way));
+    }
+    for (const auto& [nd, r] : s16) {
+        // old: the ramp's stretch ending at the node, fitted with the served limits, resolved with the trace (as refusals.cpp)
+        const auto* w = way_at(r.r);
+        std::string note = "-";
+        bool gore = false, reached = false; std::int32_t nose = 0, landing = 0;
+        if (w)
+            if (const auto sts = builder->stretches(r.r))
+                for (const auto& x : *sts)
+                    for (int e = 0; e < 2; ++e) {
+                        const std::uint32_t ri = e ? x.end_ref : x.start_ref;
+                        if (ri >= w->node_ids.size() || w->node_ids[ri] != nd) continue;
+                        const auto f = builder->fit_stretch(r.r, x, glim);
+                        if (!f) continue;
+                        CrossSectionTrace tr;
+                        if (!resolve_cross_section(*builder, r.r, x, f->length_m, rr, &tr, &glim)) continue;
+                        const auto& t = tr.ends[e];
+                        note = cross_section_end_note_name(t.note);
+                        gore = t.gore; reached = t.gore_nose_reached; nose = t.gore_nose_mm; landing = t.landing_final_mm;
+                    }
+        const auto it = s16_new.find(nd);
+        if (it == s16_new.end()) { std::printf("SX %lld %lld %lld %s %d %d %d %d nocomp\n", static_cast<long long>(nd), static_cast<long long>(r.r), static_cast<long long>(r.t), note.c_str(), gore ? 1 : 0, nose, reached ? 1 : 0, landing); continue; }
+        const auto& v = it->second;
+        std::printf("SX %lld %lld %lld %s %d %d %d %d %lld %s %d %d %lld %d %.3f %.3f %.3f\n", static_cast<long long>(nd), static_cast<long long>(r.r), static_cast<long long>(r.t), note.c_str(),
+                    gore ? 1 : 0, nose, reached ? 1 : 0, landing, static_cast<long long>(v.comp), profile_fallback_name(v.fb), v.fm ? 1 : 0, v.note ? 1 : 0,
+                    static_cast<long long>(v.sec), v.junction ? 1 : 0, v.open_m, v.overlap_m, v.full_m);
     }
     for (const auto& sw : plan.ways) {
         const auto* rw = way_at(sw.way_id);
@@ -512,6 +772,10 @@ int main(int argc, char** argv) {
         else if (a == "--surfaces") surfaces = true;
         else if (a == "--profiles") profiles = true;
         else if (a == "--dump-component" && i + 1 < argc) g_dump_components.insert(std::atoll(argv[++i]));
+        else if (a == "--geom-out" && i + 1 < argc) g_geom_out = argv[++i];
+        else if (a == "--geom-comp" && i + 1 < argc) g_geom_comps.insert(std::atoll(argv[++i]));
+        else if (a == "--s16" && i + 1 < argc) g_s16_in = argv[++i];
+        else if (a == "--join-trace" && i + 2 < argc) { g_join_traces.push_back({std::atoll(argv[i + 1]), std::atoll(argv[i + 2])}); i += 2; }
         else if (a == "--profile-rules" && i + 1 < argc) {
             std::ifstream in(argv[++i], std::ios::binary);
             const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -543,7 +807,7 @@ int main(int argc, char** argv) {
         cache.emplace(std::make_pair(k.y, k.x), ptr);
         return ptr;
     };
-    if (profiles) return run_profiles(**store, scope.c_str(), *k0, *k1);
+    if (profiles) return run_profiles(**store, scope.c_str(), *k0, *k1, geom ? gbox : nullptr);
     if (surfaces) return run_surfaces(**store, scope.c_str(), *k0, *k1, geom ? gbox : nullptr);
     std::map<std::string, std::size_t> by_class, hist;
     std::map<std::string, std::map<std::string, std::size_t>> e10_by_reason;   // reason -> matcher class -> count

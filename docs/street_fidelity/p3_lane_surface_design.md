@@ -98,6 +98,10 @@ the out arms left to right when their number equals k; otherwise the angle rule 
   between the two samples' projections. Free geometry only, so it is classification. Rejected: (i) the I5 upper bound
   only before the nose (it would accept a gore opened up to `nose_step_m` too late as built); (iii) a finer
   `nose_step_m` alone (still quantised).
+  Rejected (ROADS V2, 2026-11-23): scaling the facing non-counted bands by k(s) = g_lane / (w_p + w_s) before the nose
+  - the gore area would have zero area, the k = 1 station would be a second nose definition read from solved
+  geometry, and the band ramp would reach past the way-end claim. The open side, the gore polygon and the class-taper
+  ramp-in after the nose stand.
 - Inside a shared interval the facing side of both ways is **open**: no shoulder, no verge, no edge line, no edge
   falloff, no carve boundary. The pavement between the facing lane edges is filled by the surface builder (the gore
   area). This replaces the gore-shoulder rule and removes defect A1 by construction: an edge can only exist on a side
@@ -332,7 +336,12 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   partner way is abreast (a valid projection) with a facing gap in [-`overlap_tol_mm`, `nose_gap_m` +
   `overlap_tol_mm`]; a closed side is I1's. Since ROADS ruling d_last' (2026-11-23) the located nose station itself
   is checked too (dd <= open); band unchanged.
-A component failing any invariant takes the fallback with the invariant id (`I1`..`I5`, or `angle`, `shear`, `knots`, `length`) as reason.
+- I6 mesh (ROADS V3, 2026-11-23): the served geometry (facing non-counted bands absent on an open side and ramping in
+  over the class `edge_band_m` outside it, 2.7) on the way's fitted reference, 1 m samples: no band narrower than
+  -`overlap_tol_mm` across the sample chord (negative width) and no band quad with a triangle of signed area below
+  -`overlap_tol_mm` x the step where the band is wider than `overlap_tol_mm` (fold). Reason `mesh`; checked after I1-I5.
+  Most failures are tight curves of the whole-way fitted reference (offset > radius), not placement.
+A component failing any invariant takes the fallback with the invariant id (`I1`..`I5`, or `angle`, `shear`, `knots`, `length`, `mesh`) as reason.
 
 **Fallback (the only one)**: a component (2.5) in which the construction cannot meet I1-I5, or that exceeds the
 component bounds, is built as plain separate ribbons from the free placements (what encoding 10 does at a refused
