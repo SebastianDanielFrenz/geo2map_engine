@@ -238,6 +238,12 @@ KnotFunction monotone_hermite(const std::vector<ProfileKnot>& in, double d_first
     return f;
 }
 
+double i4_pair_margin(double max_shift_per_m, double g_free0, double g_solved0, double g_free1, double g_solved1, double da) noexcept {
+    const double rate = std::abs(g_solved1 - g_solved0) / da;
+    const double free_rate = std::abs(g_free1 - g_free0) / da;
+    return std::max(max_shift_per_m, free_rate) - rate;
+}
+
 // ---- way profile ----
 double WayProfile::offset_m(double s) const noexcept {
     double v = 0.0;
@@ -2002,17 +2008,21 @@ struct LaneProfileSolver::Impl {
                     for (const auto& nt : cp.notes) {
                         if (nt.node_id != n || nt.secondary_way != e.way_id || nt.d_lo < 0) continue;
                         const auto pc = chain_samples(si->primary_legs);
+                        // ROADS ruling L2 (2026-11-23): the bound of a pair is max(max_shift_per_m, the free gap's own rate over the same
+                        // pair) - where the free gap closes faster than the limit the fallback serves that same free geometry, so the
+                        // solve may not make the rate worse than free, and may not exceed the limit where free is under it
                         bool have = false;
-                        double pt = 0, pa = 0, worst = 0;
+                        double pt = 0, pf = 0, pa = 0, worst = 0;
                         for (double dd = nt.d_lo; dd <= nt.d_hi + 1e-9; dd += 1.0) {
                             const GapAt ga = gap_at(*si, pc, dd, pr);
                             if (!ga.valid || ga.g_free >= 0.0) { have = false; continue; }
                             if (have && std::abs(ga.a_sol - pa) >= 0.5) {
-                                const double rate = std::abs(ga.g_solved - pt) / std::abs(ga.a_sol - pa);
+                                const double da = std::abs(ga.a_sol - pa);
+                                const double rate = std::abs(ga.g_solved - pt) / da;
                                 if (rate > worst) worst = rate;
-                                wr.note(3, rules.max_shift_per_m - rate, e.way_id, dd, 1);
+                                wr.note(3, i4_pair_margin(rules.max_shift_per_m, pf, pt, ga.g_free, ga.g_solved, da), e.way_id, dd, 1);
                             }
-                            if (!have || std::abs(ga.a_sol - pa) >= 0.5) { pt = ga.g_solved; pa = ga.a_sol; }
+                            if (!have || std::abs(ga.a_sol - pa) >= 0.5) { pt = ga.g_solved; pf = ga.g_free; pa = ga.a_sol; }
                             have = true;
                         }
                         for (auto& ss : cp.stretches)

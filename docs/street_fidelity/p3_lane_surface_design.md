@@ -363,7 +363,11 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   left: 14 design-rate ramps compressed below f 0.5 (too short), 10 with steep uncompressed data (Fp tail), 4 I4 (ii).
   (ii) Inside them (ROADS, binding, R3): the
   rate along the primary's station of (secondary facing edge - primary outer driving-lane edge), i.e. of the solved
-  gap, evaluated only between samples whose free gap g < 0 at both, is within `profile.max_shift_per_m` (0 by
+  gap, evaluated only between samples whose free gap g < 0 at both, is within max(`profile.max_shift_per_m`, the free
+  gap's own rate over the same pair) (ROADS ruling L2, 2026-11-23: where the free gap itself closes faster than the limit
+  the fallback serves that same free geometry, so failing gains nothing; the solve may not make the rate worse than free
+  and may not exceed the limit where free is under it; region: 507508, 463085, 61153424 pass I4 (ii), 507508 then fails
+  I5 (margin -1.75), 25675133 (solved 0.232 vs free 0.203) still fails; I4 39 -> 36, fm fallback 16.57 % -> 16.28 %) (0 by
   construction up to interpolation error; once g >= 0 the facing edge leaves at the link's divergence angle, which is
   no shift and is not bounded - beyond the last g < 0 sample only (i) applies, to the secondary's own ramp-out); the shear (|dc/ds| of the secondary's own sections) is within
   `profile.max_shared_shift_per_m`; beyond it the fallback reason is `shear`.

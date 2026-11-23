@@ -305,6 +305,9 @@ private:
 // component over component_max_ways / component_max_extent_m takes the fallback plan (over_ways / over_extent, as in the plan); a
 // component still conflicting after the cap takes the fallback plan. Both components of a conflict contain the way (parts are only
 // placed on a component's own ways), so every tile that holds the way discovers both.
+// I4 (ii) for one sample pair (ROADS ruling L2, 2026-11-23): the margin of the solved gap's rate |dg_solved| / da against
+// max(max_shift_per_m, the free gap's own rate |dg_free| / da over the same pair). da = |a_sol1 - a_sol0| > 0.
+double i4_pair_margin(double max_shift_per_m, double g_free0, double g_solved0, double g_free1, double g_solved1, double da) noexcept;
 struct MergedProfiles {
     std::vector<SurfaceComponent> components;   // the final partition, ascending id
     std::vector<ComponentProfile> profiles;     // parallel to components

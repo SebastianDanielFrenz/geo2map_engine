@@ -786,3 +786,21 @@ TEST_CASE("K1 lane profile: a compressed ramp fails I4 only above the class grou
         }
     }
 }
+
+// ROADS ruling L2 (2026-11-23): I4 (ii) per sample pair is bounded by max(max_shift_per_m, the free gap's own rate over the pair).
+// Where the free gap itself closes faster than the limit the fallback would serve that same geometry, so a solve that keeps the
+// free rate passes; a solve that adds rate on top of it fails, and where free is under the limit the limit holds. Sabotage (bound
+// max_shift_per_m only): the steep-free neutral pair fails.
+TEST_CASE("L2 lane profile: I4 (ii) bounds a pair by max(limit, free rate) (ROADS ruling L2)", "[layer][lane_profile][roads]") {
+    const double lim = 0.167;
+    // steep free pair: free gap -2.0 -> -1.5 over 1 m (0.5/m)
+    CHECK(std::abs(i4_pair_margin(lim, -2.0, -0.2, -1.5, 0.3, 1.0) - (0.0)) < 1e-12);    // neutral solve: shifted by a constant
+    CHECK(i4_pair_margin(lim, -2.0, -0.2, -1.5, 0.1, 1.0) > 0.0);                            // solve lowers the rate (0.3/m)
+    CHECK(std::abs(i4_pair_margin(lim, -2.0, -0.2, -1.5, 0.4, 1.0) - (-0.1)) < 1e-12);                  // solve adds 0.1/m on top of free
+    // free under the limit (0.1/m): the limit holds
+    CHECK(std::abs(i4_pair_margin(lim, -2.0, -0.2, -1.9, -0.05, 1.0) - (lim - 0.15)) < 1e-12);
+    CHECK(std::abs(i4_pair_margin(lim, -2.0, -0.2, -1.9, 0.0, 1.0) - (lim - 0.2)) < 1e-12);            // 0.2/m > 0.167 fails
+    CHECK(i4_pair_margin(lim, -2.0, -0.2, -1.9, 0.0, 1.0) < 0.0);
+    // the pair length scales both rates alike
+    CHECK(std::abs(i4_pair_margin(lim, -2.0, -0.2, -1.0, 0.8, 2.0) - (0.0)) < 1e-12);
+}
