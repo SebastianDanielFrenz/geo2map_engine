@@ -472,6 +472,12 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   (the L2 principle). Correction of the ruling's premise: the three joints it was aimed at (components 27240578,
   218483074, 544551) have a free step of 0; their step comes from profile parts that end at a non-zero value at the
   way end (P4b), so they still fail.
+  (Y0', ROADS ruling 2026-11-23) The integer-mm sum (`split_sum_exact`) is a bookkeeping check on `share()`: each pair
+  lane's realized width is taken back to the frame `share()` produced it in (times its I2 frame factor, cos(theta(0)) for
+  a Q-b scaled secondary end, else 1) and rounded to mm; it never sums the realized widths (a Q-b secondary is w/cos wide
+  at the node, which is geometrically right). The geometric side is the group edge check (tag 3, `continuity_tol_mm`) on
+  the realized edges in the primary frame. Region: fm I2 1 -> 0 (295710017: shares 2086 + 2564 = 4650 mm exact, realized
+  2168 + 2564; its tag-3 residual at the joint is below 0.1 mm), nothing else moves (`i2_split_sum_exact`).
 - I3 width (Q3): a lane the construction gives a width is inside [`min_lane_mm`, `max_lane_mm`], widened to include
   the lane's own free (tagged) width, except inside a taper. Lanes outside the band by their own tags are counted
   separately by the census, never as violations.

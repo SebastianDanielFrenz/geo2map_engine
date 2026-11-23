@@ -251,6 +251,12 @@ double i1_pair_margin(double overlap_tol, double free_overlap, double solved_ove
     return (shared_pair ? overlap_tol : std::max(overlap_tol, free_overlap)) - solved_overlap;
 }
 bool i1_station_in_reach(double chain_distance_m, double reach_m) noexcept { return chain_distance_m <= reach_m + 1e-9; }
+bool i2_split_sum_exact(std::int64_t single_mm, std::span<const double> pair_width_m, std::span<const double> pair_frame_k) noexcept {
+    if (pair_width_m.size() != pair_frame_k.size()) return false;
+    std::int64_t sum = 0;
+    for (std::size_t i = 0; i < pair_width_m.size(); ++i) sum += std::llround(pair_width_m[i] * pair_frame_k[i] * 1000.0);
+    return sum == single_mm;
+}
 double i5_station_margin(const SurfacePlanRules& rules, double tol, double g, double dd, double open, bool reached) noexcept {
     const bool near_nose = reached && dd >= open - static_cast<double>(rules.nose_step_m) - 1e-9;
     const double upper = rules.nose_gap_m + (near_nose ? rules.nose_gap_excess_max_m : tol);
@@ -2382,15 +2388,17 @@ struct LaneProfileSolver::Impl {
         r.free_overlap_pairs = static_cast<std::size_t>(std::unique(free_pairs.begin(), free_pairs.end()) - free_pairs.begin());
         // I2 at the component nodes. ROADS ruling Q-b: a lane of a secondary end with a shared interval (not a junction) carries its
         // node target in the primary frame, so its edges are projected by cos(theta(0)) before the comparison.
+        const auto i2_k = [&](std::int64_t n, const LaneAt& la) {
+            if (!la.end.end || la.end.end->role != CarriagewayRole::Secondary) return 1.0;
+            for (const auto& nt : cp.notes)
+                if (nt.node_id == n && nt.secondary_way == la.lane.way_id && !nt.junction && nt.cos_node_valid)
+                    return std::max(nt.cos_node, sr.shared_min_cos);
+            return 1.0;
+        };
         const auto i2_edges = [&](std::int64_t n, const LaneAt& la, const Profiles* prof) {
             Edges e = edges_of(la, prof);
-            if (!la.end.end || la.end.end->role != CarriagewayRole::Secondary) return e;
-            for (const auto& nt : cp.notes)
-                if (nt.node_id == n && nt.secondary_way == la.lane.way_id && !nt.junction && nt.cos_node_valid) {
-                    const double k = std::max(nt.cos_node, sr.shared_min_cos);
-                    e = {e.left * k, e.right * k};
-                    break;
-                }
+            const double k = i2_k(n, la);
+            if (k != 1.0) e = {e.left * k, e.right * k};
             return e;
         };
         for (const auto n : c.nodes) {
@@ -2416,11 +2424,13 @@ struct LaneProfileSolver::Impl {
             for (const auto& gr : nl.groups) {
                 const Edges es = i2_edges(n, gr.single, &pr);
                 std::vector<Edges> pe;
-                std::int64_t sum = 0;
-                for (const auto& p : gr.pair) { pe.push_back(i2_edges(n, p, &pr)); sum += std::llround(edges_of(p, &pr).width() * 1000.0); }
+                std::vector<double> pw, pk;
+                for (const auto& p : gr.pair) { pe.push_back(i2_edges(n, p, &pr)); pw.push_back(edges_of(p, &pr).width()); pk.push_back(i2_k(n, p)); }
                 const Edges eo = outer(pe);
                 wr.note(1, ctol - std::max(std::abs(es.left - eo.left), std::abs(es.right - eo.right)), gr.single.lane.way_id, station_of(gr.single), 3);
-                if (sum != std::llround(edges_of(gr.single, &pr).width() * 1000.0)) r.split_sum_exact = false;
+                // ROADS ruling Y0': the shares as share() produced them, before the Q-b frame scaling
+                const std::int64_t single_mm = std::llround(edges_of(gr.single, &pr).width() * i2_k(n, gr.single) * 1000.0);
+                if (!i2_split_sum_exact(single_mm, pw, pk)) r.split_sum_exact = false;
             }
         }
         // I5 and I1 (c) along every live interval; the landings (a junction interval is no shared interval)

@@ -344,6 +344,10 @@ double i1_pair_margin(double overlap_tol, double free_overlap, double solved_ove
 // distance from the interval's node is within the interval's reach (the node to the end of its last part on the secondary
 // chain, ramp-out included); a V2 shared pair has both stations in reach. Chain membership alone is not enough.
 bool i1_station_in_reach(double chain_distance_m, double reach_m) noexcept;
+// I2 split_sum_exact (ROADS ruling Y0', 2026-11-23): a bookkeeping check on share(). Each pair lane's realized width w is taken back
+// to the frame share() produced it in (w x k, k = the lane's I2 frame factor: cos(theta(0)) for a Q-b scaled secondary end, else 1) and
+// rounded to integer mm; the pair's shares must sum to the single lane's (single_mm, the same way). Never the realized widths themselves.
+bool i2_split_sum_exact(std::int64_t single_mm, std::span<const double> pair_width_m, std::span<const double> pair_frame_k) noexcept;
 // I5 at one station dd of a live landing (ROADS ruling M2, 2026-11-23): the margin of the solved facing gap g against
 // [-tol, upper]. upper = nose_gap_m + nose_gap_excess_max_m at a reached nose's located station `open` and at the stations within one
 // nose_step_m before it (open - nose_step_m <= dd <= open); further back, or with no reached nose, upper = nose_gap_m + tol.

@@ -29,6 +29,9 @@
 // ROADS ruling X2, 2026-11-23 (a shared pair = both stations inside the interval's reach):
 //   SA41 i1_station_in_reach always true (shared = chain membership, the V2 rule)   -> X2 fails (the free 0.6 m overlap at 40 m
 //        beyond the 30 m reach falls back)
+// ROADS ruling Y0', 2026-11-23 (split_sum_exact checks share()'s integer mm, before the Q-b frame scaling):
+//   SA42 i2_split_sum_exact sums the realized widths (frame factor ignored)   -> Y0' fails (a 2086 mm share scaled by 1/0.962 sums
+//        to 4732 mm against 4650)
 // ROADS ruling W1, 2026-11-23 (rule 2 measures c0 without the other end's compressible parts):
 //   SA39 the old c0 (every part of the current profile)   -> W1 fails (I2 -0.536 at the group joint, the far ramp's value)
 //   SA40 rule 2's width deltas against every part of the current profile   -> W1 width fails (I2 -0.302 at the group joint)
@@ -932,6 +935,19 @@ TEST_CASE("X2 lane profile: a chain pair is on a shared interval only at station
     CHECK(i1_station_in_reach(30.0, reach));                // the end of the ramp-out is still in reach
     CHECK(!i1_station_in_reach(30.001, reach));
     CHECK(!(i1_station_in_reach(40.0, reach) && i1_station_in_reach(5.0, reach)));   // one station out: not a shared pair
+}
+
+TEST_CASE("Y0' lane profile: split_sum_exact compares share()'s integer mm, not the frame-scaled widths (ROADS ruling Y0')", "[layer][lane_profile][roads]") {
+    // a 4650 mm single shared 2086 + 2564 mm; the 2086 mm lane is a Q-b secondary end (cos(theta(0)) 0.962), realized 2.086 / 0.962 wide
+    const double cos0 = 0.962;
+    const std::vector<double> k = {cos0, 1.0};
+    const std::vector<double> w = {2.086 / cos0, 2.564};
+    CHECK(i2_split_sum_exact(4650, w, k));                                   // the shares are exact
+    const std::vector<double> off = {2.085 / cos0, 2.564};
+    CHECK(!i2_split_sum_exact(4650, off, k));                                // unscaled shares 1 mm short: fails
+    const std::vector<double> one = {1.0, 1.0};
+    CHECK(!i2_split_sum_exact(4650, w, one));                                // the realized widths themselves do not sum to the single
+    CHECK(i2_split_sum_exact(4650, std::vector<double>{2.086, 2.564}, one)); // an unscaled pair
 }
 
 TEST_CASE("P2' lane profile: an interval the plan flagged by its node angle is a junction - nothing placed, no angle fallback", "[layer][lane_profile][roads]") {
