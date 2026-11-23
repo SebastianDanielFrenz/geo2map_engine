@@ -175,7 +175,14 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
 2. **Primary-primary node** (plain join, or the primary pair of a fork/merge): the world position of every linked
    lane boundary at the node is the mean of the two ways' free positions; each way reaches it with an offset knot at
    the node that decays over `relax_m_per_m * |offset|`, clamped to [`relax_min_m`, `relax_max_m`]. A `Begin`/`End`
-   lane has width 0 at the node and its class taper length. **Split/Join (R3 ruling Q1):** at the node the pair of lanes
+   lane has width 0 at the node and its class taper length, but only where the road continues through the node
+   (ROADS ruling Q1, 2026-11-23): (i) its way has a pair partner there (a rule-2 group, or a lane-count change along a
+   continuing road, at any node degree), or (ii) the end lies in a live shared interval (A2). Elsewhere the lane meets
+   the node at full width with no width part, and I2 asks no width-0 boundary of it. One predicate
+   (`begin_end_tapers`) serves placement and the I2 check. Region (home-2026-09r1): 1390 Begin/End ends dropped by the
+   earlier degree-two-only rule, 60 of them kept by (i) at degree >= 3, 1351 without a taper; shear unchanged (12),
+   12 components newly fail I1 closed-side abreast at s 0 where a ramp lane meets a junction-classed taper fork/merge
+   at full width (reported, not exempted). **Split/Join (R3 ruling Q1):** at the node the pair of lanes
    shares the single lane's width in proportion to the pair's own widths (integer mm, the remainder to the lane on the
    facing side of the pair), so the pair's outer boundaries are the single lane's; each lane of the pair then ramps to its
    own width over the class `width_change_m`.
@@ -319,6 +326,9 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   linearly in the bracketing pair where it reaches 0. A pair with no crossing within the way is abreast all the way
   and is checked from the node on. Pairs sharing no node are unchanged. The inner corner at a shared node is the
   node's surface (junction area or shared interval), not two carriageways abreast.
+  (d) The outer bands of a landing (ROADS ruling Q2, 2026-11-23) are counted, not checked: a landed stretch whose outer
+  non-counted band overlaps the through way's is reported (census `outer_overlap_landings`, region 54 landings in 50
+  components) and is no fallback. A cap on the landing walk was rejected (vault G2M-037).
 - I2 continuity: across every non-`Turn` link the two lane boundaries agree within `continuity_tol_mm` (a group's
   pair's outer boundaries - its hull - against the single lane's band edges; their widths sum to the single lane's
   exactly, in integer mm).

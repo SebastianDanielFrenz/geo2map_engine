@@ -422,12 +422,41 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
     LaneProfileSolver solver(*builder, rr, lg, sr, pr, plan);
     if (!g_dump_components.empty()) solver.set_trace(true);
     // ROADS V1: a way in two or more components - its solved boundaries every 5 m per component, compared after the loop
-    struct DupEntry { std::int64_t comp; ProfileFallback fb; double len; std::size_t nbd; std::vector<double> b; };
+    struct DupEntry { std::int64_t comp; ProfileFallback fb; double len; std::size_t nbd; std::vector<double> b; std::string parts; };
     std::map<std::int64_t, std::vector<DupEntry>> dup;
+    // ROADS ruling Q2 (census, report only): every constructed way's served boundaries at 1 m stations, summed over its components as
+    // the views draw them (F of the first component + sum_c (N_c - F_c)); BO / BOSUM lines after the loop
+    struct BoWay { std::size_t nb = 0; double len = 0; std::size_t fc = 0, lc = 0; std::vector<float> b; std::vector<char> ok; };
+    std::map<std::int64_t, BoWay> bo_ways;
+    std::set<std::pair<std::int64_t, std::int64_t>> bo_landed;
     for (std::size_t i = 0; i < plan.components.size(); ++i) {
         const auto& c = plan.components[i];
         const ComponentProfile cp = solver.solve(i);
         const auto& r = cp.report;
+        if (!cp.ways.empty()) {   // ROADS ruling Q2 (census): served boundaries for the band-overlap count
+            const std::vector<std::int64_t> closed_bo = solver.junction_nodes(cp);
+            for (const auto& ld : cp.landings)
+                if (ld.primary_way != 0) bo_landed.insert({std::min(ld.secondary_way, ld.primary_way), std::max(ld.secondary_way, ld.primary_way)});
+            for (const auto& p : cp.ways) {
+                const std::size_t nb = p.free.bands.size() + 1;
+                std::size_t fc = nb, lc = 0;
+                for (std::size_t k = 0; k < p.free.bands.size(); ++k)
+                    if (p.free.bands[k].counted) { fc = std::min(fc, k); lc = k; }
+                if (fc == nb) continue;
+                const std::size_t n = static_cast<std::size_t>(p.length_m) + 2;   // stations 0, 1, .., floor(len), len
+                auto& bw = bo_ways[p.way_id];
+                const bool first = bw.nb == 0;
+                if (first) { bw.nb = nb; bw.len = p.length_m; bw.fc = fc; bw.lc = lc; bw.b.assign(n * nb, 0.0f); bw.ok.assign(n, 1); }
+                if (bw.nb != nb || bw.ok.size() != n) continue;
+                std::vector<double> tn(nb), tf(nb);
+                for (std::size_t i = 0; i < n; ++i) {
+                    const double st = i + 1 < n ? std::min(static_cast<double>(i), p.length_m) : p.length_m;
+                    if (!solver.served_boundaries(p.way_id, &p, closed_bo, st, std::span<double>(tn)) ||
+                        !solver.served_boundaries(p.way_id, nullptr, closed_bo, st, std::span<double>(tf))) { bw.ok[i] = 0; continue; }
+                    for (std::size_t k = 0; k < nb; ++k) bw.b[i * nb + k] += static_cast<float>((first ? tf[k] : 0.0) + tn[k] - tf[k]);
+                }
+            }
+        }
         std::string m, w;
         for (int k = 0; k < 5; ++k) {
             char b[64];
@@ -439,10 +468,54 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         if (r.i6_measured) std::snprintf(i6m, sizeof i6m, "%.4f", r.i6_margin);
         char shear[32] = "-";
         if (r.shear_measured) std::snprintf(shear, sizeof shear, "%.4f", r.shear_margin);
-        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d %.1f %.1f %.1f %.1f %.1f %d %zu %zu %zu %s %d %lld %.1f %zu %zu\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
+        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d %.1f %.1f %.1f %.1f %.1f %d %zu %zu %zu %s %d %lld %.1f %zu %zu %zu\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
                     profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
                     r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions, cp.tangled, r.worst_tag[0], r.worst_tag[1], r.worst_tag[2], r.worst_tag[3], r.worst_tag[4],
-                    r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4], cp.order_cycle ? 1 : 0, cp.late_writes, cp.late_width_writes, cp.late_offset_writes, i6m, r.i6_worst_tag, static_cast<long long>(r.i6_worst_way), r.i6_worst_s, r.i6_negative, r.i6_folds);
+                    r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4], cp.order_cycle ? 1 : 0, cp.late_writes, cp.late_width_writes, cp.late_offset_writes, i6m, r.i6_worst_tag, static_cast<long long>(r.i6_worst_way), r.i6_worst_s, r.i6_negative, r.i6_folds, cp.outer_overlap_landings);
+        // ROADS ruling Q1 (census): BE comp way end band node degree via (0 shared, 1 continue, 2 group, -1 none: no taper)
+        for (const auto& x : cp.begin_ends)
+            std::printf("BE %lld %lld %d %d %lld %u %d\n", static_cast<long long>(c.id), static_cast<long long>(x.way_id), x.end, x.band,
+                        static_cast<long long>(x.node_id), x.degree, x.via);
+        // ROADS ruling R-4 (census, report only): the peak |d(width)/ds| of every counted lane with width parts in a fork / merge
+        // component, and the part that dominates there - WR comp way band peak s kind class_width_change_m
+        // (kind: group rule-2 group share, be Begin/End taper, a2 rule-3 Begin/End in a shared interval, r3w other rule-3 width, relax)
+        if (cp.fork_merge)
+            for (const auto& p : cp.ways) {
+                const auto* wy = way_at(p.way_id);
+                double wcm = -1;
+                if (wy)
+                    for (const auto& [k, v] : wy->tags)
+                        if (k == "highway")
+                            if (const auto* cl = rr.find_class(v)) wcm = static_cast<double>(cl->taper.width_change_m);
+                for (std::size_t b = 0; b < p.free.bands.size() && b < p.width.size(); ++b) {
+                    if (!p.free.bands[b].counted || p.width[b].empty()) continue;
+                    double peak = 0, ps = 0;
+                    for (double s = 0.0;; s += 0.5) {
+                        const double st = std::min(s, p.length_m);
+                        const double v = std::abs(p.band_width_slope(b, st));
+                        if (v > peak) { peak = v; ps = st; }
+                        if (st >= p.length_m) break;
+                    }
+                    const ProfilePart* dom = nullptr;
+                    double dv = 0;
+                    for (const auto& part : p.width[b]) {
+                        if (part.f.knots.empty()) continue;
+                        const double v = std::abs(part.f.slope(ps));
+                        if (!dom || v > dv) { dom = &part; dv = v; }
+                    }
+                    const char* kind = "none";
+                    if (dom) {
+                        const double fw = static_cast<double>(p.free.bands[b].width_mm) / 1000.0;
+                        const double at_node = dom->end == 1 ? dom->f.at(p.length_m) : dom->f.at(0.0);
+                        const bool from_zero = std::abs(at_node + fw) < 0.002;
+                        if (!dom->taper) kind = "relax";
+                        else if (from_zero) kind = dom->rule == ProfileRule::Secondary ? "a2" : "be";
+                        else kind = dom->rule == ProfileRule::Relax ? "group" : "r3w";
+                    }
+                    std::printf("WR %lld %lld %zu %.4f %.1f %s %.0f\n", static_cast<long long>(c.id), static_cast<long long>(p.way_id), b, peak,
+                                ps, kind, wcm);
+                }
+            }
         // census (ROADS, closed-side abreast I1): the pair, their shared nodes with R1 class and whether a non-Turn link joins them
         // there (n nonturn/turn), and each way's open-interval count in the surface plan
         if (r.worst_tag[0] == 2 && r.i1_partner_way != 0) {
@@ -566,7 +639,21 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                                 p.length_m, kn.c_str());
                 }
         for (const auto& p : cp.ways) {
-            DupEntry de{c.id, cp.fallback, p.length_m, p.free.bands.size() + 1, {}};
+            DupEntry de{c.id, cp.fallback, p.length_m, p.free.bands.size() + 1, {}, {}};
+            {   // ROADS R-5 (census): every part of this component on the way - o|w<band>:rule:node:end:taper:from-to:max|v|
+                const auto add = [&](const ProfilePart& part, const std::string& tag) {
+                    if (part.f.knots.empty()) return;
+                    double mx = 0;
+                    for (const auto& k : part.f.knots) mx = std::max(mx, std::fabs(k.v_m));
+                    char b[160];
+                    std::snprintf(b, sizeof b, " %s:%d:%lld:%d:%d:%.1f-%.1f:%.3f", tag.c_str(), static_cast<int>(part.rule),
+                                  static_cast<long long>(part.node_id), static_cast<int>(part.end), part.taper ? 1 : 0,
+                                  part.f.knots.front().s_m, part.f.knots.back().s_m, mx);
+                    de.parts += b;
+                };
+                for (const auto& part : p.offset) add(part, "o");
+                for (std::size_t bd = 0; bd < p.width.size(); ++bd) for (const auto& part : p.width[bd]) add(part, "w" + std::to_string(bd));
+            }
             std::vector<double> t(p.free.bands.size() + 1), f0(p.free.bands.size() + 1);
             for (double s = 0;; s += 1) {   // per station: the largest |solved - free| boundary move of this component
                 const double ss = s < p.length_m ? s : p.length_m;
@@ -709,8 +796,150 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             std::string cl;
             for (const auto& e : v) cl += " " + std::to_string(e.comp) + ":" + profile_fallback_name(e.fb);
             std::printf("DW %lld %zu %.4f %.1f%s\n", static_cast<long long>(way), v.size(), md, at, cl.c_str());
+            if (md > 0.001) {   // ROADS R-5: the way's claims and each component's parts
+                const auto it = std::lower_bound(plan.ways.begin(), plan.ways.end(), way, [](const SurfaceWay& a, std::int64_t x) { return a.way_id < x; });
+                if (it != plan.ways.end() && it->way_id == way)
+                    std::printf("DC %lld poly %.2f anchored %d group %d start relax %.2f nose %.2f taper %.2f claim %.2f end relax %.2f nose %.2f taper %.2f claim %.2f\n",
+                                static_cast<long long>(way), it->length_m, it->anchored ? 1 : 0, it->lane_group ? 1 : 0, it->start.relax_m, it->start.nose_m,
+                                it->start.taper_m, it->start.claim_m, it->end.relax_m, it->end.nose_m, it->end.taper_m, it->end.claim_m);
+                for (const auto& e : v) std::printf("DP %lld %lld %.2f%s\n", static_cast<long long>(way), static_cast<long long>(e.comp), e.len, e.parts.c_str());
+            }
         }
         std::printf("DWSUM ways_in_several_components %zu parts_overlap_over_1mm %zu worst %.4f way %lld\n", multi, differ, worst, static_cast<long long>(worst_way));
+    }
+    {   // ROADS ruling Q2 (census, report only): way pairs whose non-counted bands overlap. A way's outer edge point on a side with a
+        // non-counted strip (wider than overlap_tol) that lies inside another way's non-counted strip (between its counted edge and its
+        // outer edge, at the nearest station of the other way, |along| <= 0.6 m) counts with depth min(depth past the other's outer edge,
+        // own strip width). Skipped: the own counted edge on that side inside the other's counted lanes (a crossing or junction core),
+        // pairs on different layer / bridge / tunnel tags, and for pairs that share a node the points within the two ways' largest
+        // half widths of a shared node. Classes: landed (a landing's secondary / primary pair in any component), shared (a shared
+        // node), other.
+        //   BO a b class depth way s E N   (the pair's deepest point, depth > overlap_tol)
+        //   BOSUM class pairs_over_tol worst
+        struct Smp { float x, y, sn, cs, omin, omax, cmin, cmax; std::uint32_t w; };
+        std::vector<Smp> smp;
+        std::vector<std::int64_t> wid;
+        std::vector<float> whw;   // largest half width per way
+        std::vector<std::pair<std::size_t, std::size_t>> wrange;
+        for (const auto& [way, bw] : bo_ways) {
+            const auto ref = builder->fit(way, glim);
+            if (!ref) continue;
+            const std::uint32_t wi = static_cast<std::uint32_t>(wid.size());
+            wid.push_back(way);
+            float hw = 0;
+            const std::size_t begin = smp.size();
+            const std::size_t n = bw.ok.size();
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!bw.ok[i]) continue;
+                const double st = i + 1 < n ? std::min(static_cast<double>(i), bw.len) : bw.len;
+                const auto pose = ref->at(st);
+                if (!pose) continue;
+                double sn, cs; det::sincos(pose->heading, sn, cs);
+                const float* t = &bw.b[i * bw.nb];
+                float omin = t[0], omax = t[0];
+                for (std::size_t k = 1; k < bw.nb; ++k) { omin = std::min(omin, t[k]); omax = std::max(omax, t[k]); }
+                const float c0 = t[bw.fc], c1 = t[bw.lc + 1];
+                smp.push_back({static_cast<float>(pose->x), static_cast<float>(pose->y), static_cast<float>(sn), static_cast<float>(cs), omin, omax,
+                               std::min(c0, c1), std::max(c0, c1), wi});
+                hw = std::max(hw, std::max(std::abs(omin), std::abs(omax)));
+            }
+            whw.push_back(hw);
+            wrange.push_back({begin, smp.size()});
+        }
+        const double cell = 16.0;
+        std::unordered_map<std::int64_t, std::vector<std::uint32_t>> grid;
+        const auto key = [&](double x, double y) {
+            return (static_cast<std::int64_t>(std::floor(x / cell)) << 32) ^ (static_cast<std::int64_t>(std::floor(y / cell)) & 0xffffffffLL);
+        };
+        for (std::uint32_t i = 0; i < smp.size(); ++i) grid[key(smp[i].x, smp[i].y)].push_back(i);
+        const auto tag_or = [&](std::int64_t w, const char* k) { const auto* rw = way_at(w); return rw ? tag_of(*rw, k) : std::string(); };
+        const auto layer_of = [&](std::int64_t w) { return tag_or(w, "layer") + "|" + tag_or(w, "bridge") + "|" + tag_or(w, "tunnel"); };
+        std::vector<std::string> lay(wid.size());
+        std::vector<std::vector<std::int64_t>> nodes_of(wid.size());
+        for (std::size_t i = 0; i < wid.size(); ++i) {
+            lay[i] = layer_of(wid[i]);
+            if (const auto* rw = way_at(wid[i])) { nodes_of[i] = rw->node_ids; std::sort(nodes_of[i].begin(), nodes_of[i].end()); }
+        }
+        const double tol = static_cast<double>(pr.overlap_tol_mm) / 1000.0;
+        struct Hit { double depth = 0; std::int64_t way = 0; double s = 0, x = 0, y = 0; };
+        std::map<std::pair<std::int64_t, std::int64_t>, Hit> hits;
+        std::size_t layer_skipped = 0;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> best;   // per other way: (way, nearest sample)
+        std::vector<float> bestd;
+        for (std::uint32_t wa = 0; wa < wid.size(); ++wa) {
+            for (std::size_t ia = wrange[wa].first; ia < wrange[wa].second; ++ia) {
+                const Smp& A = smp[ia];
+                const double st = static_cast<double>(ia - wrange[wa].first);   // station index (approximate for skipped samples)
+                for (int side = 0; side < 2; ++side) {
+                    const double o = side ? A.omax : A.omin, c = side ? A.cmax : A.cmin;
+                    const double wa_strip = std::abs(o - c);
+                    if (wa_strip <= tol) continue;
+                    const double px = A.x - o * A.sn, py = A.y + o * A.cs;
+                    const double qx = A.x - c * A.sn, qy = A.y + c * A.cs;
+                    best.clear(); bestd.clear();
+                    const auto cx = static_cast<std::int64_t>(std::floor(px / cell)), cy = static_cast<std::int64_t>(std::floor(py / cell));
+                    for (std::int64_t dx = -2; dx <= 2; ++dx)
+                        for (std::int64_t dy = -2; dy <= 2; ++dy) {
+                            const auto it = grid.find(((cx + dx) << 32) ^ ((cy + dy) & 0xffffffffLL));
+                            if (it == grid.end()) continue;
+                            for (const auto j : it->second) {
+                                const Smp& Bs = smp[j];
+                                if (Bs.w == wa) continue;
+                                const float d2 = static_cast<float>((px - Bs.x) * (px - Bs.x) + (py - Bs.y) * (py - Bs.y));
+                                std::size_t k = 0;
+                                while (k < best.size() && best[k].first != Bs.w) ++k;
+                                if (k == best.size()) { best.push_back({Bs.w, j}); bestd.push_back(d2); }
+                                else if (d2 < bestd[k] || (d2 == bestd[k] && j < best[k].second)) { best[k].second = j; bestd[k] = d2; }
+                            }
+                        }
+                    for (const auto& [wb, j] : best) {
+                        const Smp& Bs = smp[j];
+                        const double along = (px - Bs.x) * Bs.cs + (py - Bs.y) * Bs.sn;
+                        if (std::abs(along) > 0.6) continue;
+                        const double lat = -(px - Bs.x) * Bs.sn + (py - Bs.y) * Bs.cs;
+                        if (lat < Bs.omin || lat > Bs.omax) continue;
+                        if (lat >= Bs.cmin - tol && lat <= Bs.cmax + tol) continue;
+                        const double qlat = -(qx - Bs.x) * Bs.sn + (qy - Bs.y) * Bs.cs;
+                        const double qalong = (qx - Bs.x) * Bs.cs + (qy - Bs.y) * Bs.sn;
+                        if (std::abs(qalong) < 2.0 && qlat > Bs.cmin && qlat < Bs.cmax) continue;   // crossing / junction core
+                        const double dB = lat > Bs.cmax ? Bs.omax - lat : lat - Bs.omin;
+                        const double depth = std::min(dB, wa_strip);
+                        if (depth <= tol) continue;
+                        if (lay[wa] != lay[wb]) { ++layer_skipped; continue; }
+                        // a shared node: skip points near it
+                        bool near_shared = false;
+                        for (const auto nd : nodes_of[wa]) {
+                            if (!std::binary_search(nodes_of[wb].begin(), nodes_of[wb].end(), nd)) continue;
+                            double nx = 0, ny = 0;
+                            if (!node_xy(nd, nx, ny)) continue;
+                            const double rr2 = static_cast<double>(whw[wa]) + static_cast<double>(whw[wb]);
+                            if ((px - nx) * (px - nx) + (py - ny) * (py - ny) < rr2 * rr2) { near_shared = true; break; }
+                        }
+                        if (near_shared) continue;
+                        const std::pair<std::int64_t, std::int64_t> pk{std::min(wid[wa], wid[wb]), std::max(wid[wa], wid[wb])};
+                        auto& h = hits[pk];
+                        if (depth > h.depth) h = {depth, wid[wa], st, px, py};
+                    }
+                }
+            }
+        }
+        std::map<std::string, std::pair<std::size_t, double>> sum;
+        for (const auto& [pk, h] : hits) {
+            bool shared = false;
+            std::size_t ia = 0, ib = 0;
+            while (ia < wid.size() && wid[ia] != pk.first) ++ia;
+            while (ib < wid.size() && wid[ib] != pk.second) ++ib;
+            if (ia < wid.size() && ib < wid.size())
+                for (const auto nd : nodes_of[ia]) if (std::binary_search(nodes_of[ib].begin(), nodes_of[ib].end(), nd)) { shared = true; break; }
+            const char* cl = bo_landed.count(pk) ? "landed" : shared ? "shared" : "other";
+            std::printf("BO %lld %lld %s %.3f %lld %.0f %.2f %.2f\n", static_cast<long long>(pk.first), static_cast<long long>(pk.second), cl, h.depth,
+                        static_cast<long long>(h.way), h.s, h.x, h.y);
+            auto& sm = sum[cl];
+            ++sm.first;
+            sm.second = std::max(sm.second, h.depth);
+        }
+        for (const auto& [cl, sm] : sum) std::printf("BOSUM %s %zu %.3f\n", cl.c_str(), sm.first, sm.second);
+        std::printf("BOSUM ways %zu samples %zu layer_skipped %zu\n", wid.size(), smp.size(), layer_skipped);
     }
     for (const auto& [nd, r] : s16) {
         // old: the ramp's stretch ending at the node, fitted with the served limits, resolved with the trace (as refusals.cpp)

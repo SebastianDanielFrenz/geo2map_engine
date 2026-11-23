@@ -619,6 +619,35 @@ struct LaneProfileSolver::Impl {
         }), nl.begin_end.end());
         return nl;
     }
+    // ROADS ruling Q1 (R-2): a Begin / End lane has a zero-width taper at a node only where the road continues through that node -
+    // its way end has a lane linked to another way there (a continue or a rule-2 group: a lane-count change along a continuing road,
+    // whatever the node degree), or the end lies in a live shared interval (ruling A2). Elsewhere the lane meets the node at full width
+    // and gets no width part. The one predicate of placement (rules 2 and 3) and of the I2 tag-2 check.
+    static int begin_end_continues(const NodeLinks& nl, const LaneAt& la) {   // 1 continue, 2 group, 0 neither
+        const auto same = [&](const LaneAt& o) { return o.lane.way_id == la.lane.way_id && o.end.which == la.end.which; };
+        for (const auto& gr : nl.groups) {
+            if (same(gr.single)) return 2;
+            for (const auto& p : gr.pair) if (same(p)) return 2;
+        }
+        for (const auto& [a, c] : nl.cont) if (same(a) || same(c)) return 1;
+        return 0;
+    }
+    static bool begin_end_tapers(const NodeLinks& nl, const LaneAt& la, bool shared) { return shared || begin_end_continues(nl, la) != 0; }
+    // census: one record per (way, end, band) per construct() call; the last placement wins (a junction's unscale redoes the
+    // shared targets with shared = false)
+    void note_begin_end(const NodeLinks& nl, const LaneAt& la, std::int64_t node, bool shared) const {
+        auto& v = tl_begin_ends();
+        ComponentProfile::BeginEndRecord* at = nullptr;
+        for (auto& x : v)
+            if (x.way_id == la.lane.way_id && x.end == la.end.which && x.band == la.lane.band) at = &x;
+        if (!at) { v.emplace_back(); at = &v.back(); }
+        auto& r = *at;
+        r.way_id = la.lane.way_id; r.end = static_cast<std::int8_t>(la.end.which); r.band = la.lane.band; r.node_id = node;
+        r.degree = b.degree(node);
+        const int cont = begin_end_continues(nl, la);
+        r.via = shared ? 0 : cont == 0 ? -1 : static_cast<std::int8_t>(cont);
+    }
+    static std::vector<ComponentProfile::BeginEndRecord>& tl_begin_ends() { thread_local std::vector<ComponentProfile::BeginEndRecord> v; return v; }
     double station_of(const LaneAt& la) const { return node_station(way(la.lane.way_id), la.end.end->ref); }
     Edges edges_of(const LaneAt& la, const Profiles* pr) const {
         const auto& d = way(la.lane.way_id);
@@ -775,6 +804,8 @@ struct LaneProfileSolver::Impl {
         }
         for (const auto& la : nl.begin_end) {
             if (!receives(la)) continue;
+            note_begin_end(nl, la, node, false);
+            if (!begin_end_tapers(nl, la, false)) continue;   // ROADS ruling Q1: full width at the node, no width part
             auto& t = tg[{la.lane.way_id, la.end.which}];
             t.width[la.lane.band] = {0.0, true};
             t.taper_len[la.lane.band] = static_cast<double>(way(la.lane.way_id).cls->taper.lane_add_m);
@@ -828,6 +859,8 @@ struct LaneProfileSolver::Impl {
         // width_change_m (rule 3 holds its facing edge, see hold_facing_edge); elsewhere over lane_add_m as before
         for (const auto& la : nl.begin_end)
             if (mine(la)) {
+                note_begin_end(nl, la, g.node_id, shared);
+                if (!begin_end_tapers(nl, la, shared)) continue;   // ROADS ruling Q1: full width at the node, no width part
                 sa.t.width[la.lane.band] = {0.0, true};
                 sa.t.taper_len[la.lane.band] = static_cast<double>(shared ? way(la.lane.way_id).cls->taper.width_change_m
                                                                           : way(la.lane.way_id).cls->taper.lane_add_m);
@@ -1377,6 +1410,7 @@ struct LaneProfileSolver::Impl {
         const SurfaceComponent& c = plan.components[index];
         ComponentProfile cp;
         cp.id = c.id;
+        tl_begin_ends().clear();
         // fork_merge: any secondary end of the component; ends whose interval turns out a junction are taken out after rule 3
         const auto secondary_ends = [&](const auto& skip) {
             bool any = false;
@@ -1527,6 +1561,7 @@ struct LaneProfileSolver::Impl {
         if (angle) cp.fallback = ProfileFallback::Angle;
         else if (length_fail) cp.fallback = ProfileFallback::Length;
         else if (cp.max_offset_knots > static_cast<std::size_t>(rules.max_knots)) cp.fallback = ProfileFallback::Knots;
+        cp.begin_ends = tl_begin_ends();
         return cp;
     }
 
@@ -1776,9 +1811,14 @@ struct LaneProfileSolver::Impl {
                 const double dv = std::max(std::abs(ea.left - ec.left), std::abs(ea.right - ec.right));
                 wr.note(1, ctol - dv, a.lane.way_id, station_of(a), 1);
             }
-            // a Begin / End at a pass-through end is the same band of the same way on its other arm: continuous by construction
-            for (const auto& la : nl.begin_end)
-                if (la.end.which >= 0) wr.note(1, ctol - std::abs(edges_of(la, &pr).width()), la.lane.way_id, station_of(la), 2);
+            // a Begin / End at a pass-through end is the same band of the same way on its other arm: continuous by construction.
+            // Width 0 at the node only where the taper exists (ROADS ruling Q1, begin_end_tapers; shared: a placed interval)
+            for (const auto& la : nl.begin_end) {
+                if (la.end.which < 0) continue;
+                bool shared = false;
+                for (const auto& nt : cp.notes) if (nt.node_id == n && nt.secondary_way == la.lane.way_id && !nt.junction) shared = true;
+                if (begin_end_tapers(nl, la, shared)) wr.note(1, ctol - std::abs(edges_of(la, &pr).width()), la.lane.way_id, station_of(la), 2);
+            }
             for (const auto& gr : nl.groups) {
                 const Edges es = i2_edges(n, gr.single);
                 std::vector<Edges> pe;
@@ -1955,6 +1995,9 @@ struct LaneProfileSolver::Impl {
                         }
                     }
                 }
+                if (ld.outer_overs > 0)
+                    for (const auto& nt : cp.notes)
+                        if (nt.node_id == n && nt.secondary_way == e.way_id && !nt.junction) { ++cp.outer_overlap_landings; break; }
                 cp.landings.push_back(ld);
             }
         // rate: the worst I1 lies on an open side of a rate-clamped construction

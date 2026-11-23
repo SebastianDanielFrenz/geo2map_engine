@@ -201,6 +201,11 @@ struct ComponentProfile {
     std::size_t late_offset_writes = 0; // offset parts changed after rule 3 read them on a secondary leg (census only, information)
     std::size_t tangled = 0;           // lanes linked to two or more lanes that are themselves such lanes (no group, design 2.4 rule 2)
     bool rate_clamped = false;
+    // census (ROADS ruling Q1): every Begin / End lane end rules 2 and 3 saw, once per (way, end, band); via: 0 a live shared interval,
+    // 1 the way end continues through the node by a continue link, 2 by a rule-2 group, -1 neither (no width part: full width at the node)
+    struct BeginEndRecord { std::int64_t way_id = 0; std::int8_t end = 0; std::uint8_t band = 0; std::int64_t node_id = 0; std::uint32_t degree = 0; std::int8_t via = -1; };
+    std::vector<BeginEndRecord> begin_ends;
+    std::size_t outer_overlap_landings = 0;   // census (ROADS ruling Q2, I1 (d) report only): placed landings with served outer overlap past the nose
     // one per live interval rule 3 placed, ascending (node, secondary way)
     struct IntervalNote {
         std::int64_t node_id = 0, secondary_way = 0;
