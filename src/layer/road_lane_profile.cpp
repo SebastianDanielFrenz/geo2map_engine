@@ -1532,9 +1532,63 @@ struct LaneProfileSolver::Impl {
             if (!r.shear_measured || m < r.shear_margin) r.shear_margin = m;
             r.shear_measured = true;
         }
-        // I1 (b) closed-side abreast overlap
+        // I1 (b) closed-side abreast overlap. ROADS ruling abreast I1 (2026-11-23): for a pair sharing a node the check starts at the
+        // pair's located L_ov from that node (free geometry, shared_knot_min_step_m samples, linear in the bracketing pair); a pair
+        // with no crossing within the way is abreast all the way and is checked from the node on. Pairs sharing no node: unchanged.
+        // The free overlap of way a at station s with way b (nearest sample, |along| <= 1 as below, no angle test: L_ov is the rule-3
+        // routine, pure geometry, so a ref line that leaves the node steeper than 45 deg still counts from the node); nullopt: b ends
+        const auto free_ov = [&](const WayData& da, double s, const WayData& db) -> std::optional<double> {
+            const RefSample& a = sample_at(da, s);
+            const auto ba = bounds(da, nullptr, s);
+            const double al = ba[da.first_band], ar = ba[da.last_band + 1];
+            double best = -1; std::size_t bk = 0;
+            for (std::size_t k = 0; k < db.samples.size(); ++k) {
+                const double qx = a.x - db.samples[k].x, qy = a.y - db.samples[k].y, dd = qx * qx + qy * qy;
+                if (best < 0 || dd < best) { best = dd; bk = k; }
+            }
+            if (best < 0) return std::nullopt;
+            const RefSample& q = db.samples[bk];
+            const double along = (a.x - q.x) * q.cs + (a.y - q.y) * q.sn;
+            if (std::abs(along) > 1.0) return std::nullopt;
+            const auto bb = bounds(db, nullptr, q.s);
+            const double bl = bb[db.first_band], br = bb[db.last_band + 1];
+            const double t1 = (a.x - al * a.sn - q.x) * -q.sn + (a.y + al * a.cs - q.y) * q.cs;
+            const double t2 = (a.x - ar * a.sn - q.x) * -q.sn + (a.y + ar * a.cs - q.y) * q.cs;
+            return std::min(std::max(t1, t2), bl) - std::max(std::min(t1, t2), br);
+        };
+        // [lo, hi) stations of way a left out of the abreast check against way b: from each shared node to the located L_ov
+        const auto shared_skip = [&](const WayData& da, const WayData& db, std::vector<std::pair<double, double>>& out) {
+            out.clear();
+            if (!da.way || !db.way) return;
+            const double hs = rules.shared_knot_min_step_m;
+            for (std::uint32_t ra = 0; ra < da.way->node_ids.size(); ++ra) {
+                const auto nid = da.way->node_ids[ra];
+                if (std::find(db.way->node_ids.begin(), db.way->node_ids.end(), nid) == db.way->node_ids.end()) continue;
+                const double sn = node_station(da, ra);
+                for (const double dir : {1.0, -1.0}) {
+                    const double room = dir > 0 ? da.length - sn : sn;
+                    if (room <= 0.0) continue;
+                    double prev_d = 0, prev_ov = 0, lov = 0;
+                    bool crossed = false;
+                    for (double d = 0.0; d <= room + 1e-9; d += hs) {
+                        const auto ov = free_ov(da, sn + dir * d, db);
+                        if (!ov || *ov <= 0.0) {
+                            crossed = true;
+                            if (d > 0.0) lov = ov ? prev_d + (d - prev_d) * prev_ov / (prev_ov - *ov) : prev_d;
+                            break;
+                        }
+                        prev_d = d; prev_ov = *ov;
+                    }
+                    if (!crossed || lov <= 0.0) continue;   // no crossing: abreast all the way, checked from the node on
+                    out.push_back(dir > 0 ? std::make_pair(sn, sn + lov) : std::make_pair(sn - lov, sn));
+                }
+            }
+        };
+        std::vector<std::vector<std::pair<double, double>>> skips(cp.ways.size());
+        std::vector<char> have_skip(cp.ways.size());
         for (const auto& pa : cp.ways) {
             const auto& da = way(pa.way_id);
+            std::fill(have_skip.begin(), have_skip.end(), 0);
             for (double s = 0.0; s <= da.length; s += step) {
                 if (open_at(pa.way_id, s, step, closed)) continue;
                 const RefSample& a = sample_at(da, s);
@@ -1545,6 +1599,11 @@ struct LaneProfileSolver::Impl {
                     if (pb.way_id == pa.way_id) continue;
                     const auto& db = way(pb.way_id);
                     if (a.x < db.min_x - 30 || a.x > db.max_x + 30 || a.y < db.min_y - 30 || a.y > db.max_y + 30) continue;
+                    const auto ib = static_cast<std::size_t>(&pb - cp.ways.data());
+                    if (!have_skip[ib]) { shared_skip(da, db, skips[ib]); have_skip[ib] = 1; }
+                    bool skipped = false;
+                    for (const auto& iv : skips[ib]) if (s > iv.first - 1e-9 && s < iv.second - 1e-9) skipped = true;
+                    if (skipped) continue;
                     double best = -1; std::size_t bk = 0;
                     for (std::size_t k = 0; k < db.samples.size(); ++k) {
                         const double qx = a.x - db.samples[k].x, qy = a.y - db.samples[k].y, dd = qx * qx + qy * qy;

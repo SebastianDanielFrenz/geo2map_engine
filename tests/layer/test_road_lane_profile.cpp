@@ -418,3 +418,23 @@ TEST_CASE("N1 lane profile: the overlap part's data stretch ends at the located 
         }
     }
 }
+
+TEST_CASE("A3 lane profile: the abreast I1 check of a pair sharing a node starts at the pair's located L_ov (ROADS ruling abreast I1)", "[layer][lane_profile][roads]") {
+    // a four-lane one-way link leaving a two-lane motorway at about 35 deg at a junction-classed fork (its open interval is closed),
+    // so the closed-side abreast check sees the inner corner at the shared node. The free overlap from the node ends after L_ov;
+    // the check starts there. Recorded sabotage (the abreast check from the node on, skip intervals cleared): fallback I1, margin
+    // -0.079 at way 12 s 5 against way 10 s 4.
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {5, {90, 0}}, {3, {900, 0}}, {20, {20, -14}}, {4, {45, -20}}, {21, {70, -14}}, {6, {45, -150}}},
+        {way(11, {1, 2}, oneway(2)), way(10, {2, 5}, oneway(2)), way(15, {5, 3}, oneway(2)), way(12, {2, 20, 4}, oneway(4, "trunk_link")),
+         way(13, {4, 21, 5}, oneway(4, "trunk_link")), way(14, {4, 6}, {{"highway", "residential"}})});
+    const auto s = solve_with(g, 12);
+    REQUIRE(s);
+    const auto* n = note_of(s->cp, 2, 12);
+    REQUIRE(n);
+    REQUIRE(n->junction);
+    const auto& r = s->cp.report;
+    CAPTURE(r.margin[0], r.worst_tag[0], r.worst_way[0], r.worst_s[0], r.i1_partner_way, s->cp.fallback);
+    REQUIRE(r.measured[0]);
+    CHECK(r.margin[0] >= 0.0);
+    CHECK(s->cp.fallback != ProfileFallback::I1);
+}

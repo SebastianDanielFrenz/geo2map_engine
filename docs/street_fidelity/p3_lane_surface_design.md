@@ -293,6 +293,12 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
 
 - I1 no overlap: lanes of one surface never overlap by more than `overlap_tol_mm`; on a closed side no other way of
   the component is abreast within `overlap_tol_mm`.
+  For a pair of ways sharing a node (ROADS ruling abreast I1, 2026-11-23) the abreast check starts at the pair's
+  located L_ov from that node: the free overlap of the two ways, walked from the node on `shared_knot_min_step_m`
+  samples (nearest sample within 1 m along, no angle test - the rule-3 L_ov routine is pure geometry), located
+  linearly in the bracketing pair where it reaches 0. A pair with no crossing within the way is abreast all the way
+  and is checked from the node on. Pairs sharing no node are unchanged. The inner corner at a shared node is the
+  node's surface (junction area or shared interval), not two carriageways abreast.
 - I2 continuity: across every non-`Turn` link the two lane boundaries agree within `continuity_tol_mm` (a group's
   pair's outer boundaries - its hull - against the single lane's band edges; their widths sum to the single lane's
   exactly, in integer mm).
