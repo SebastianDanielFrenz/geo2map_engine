@@ -927,6 +927,8 @@ struct LaneProfileSolver::Impl {
         bool junction = false;             // ROADS ruling 4b: nothing was placed
         double g_free0 = 0, open_m = -1, open_rate = 0;   // ROADS ruling (c), see IntervalNote
         double g_free_mean = 0;            // census: the mean free gap over the valid samples up to the open end
+        double d_last_coarse = -1, d_last_loc = -1;   // census: the last g_free < 0 nose_step_m sample and the located d_last'
+        double push_coarse = 0, push_loc = 0;          // census: the overlap part at those two stations (the ramp-out start)
         std::vector<ComponentProfile::SharedStretch> stretches;
     };
     // Rule 3 for one live interval (design 2.4, ruling A). At every sample d (nose_step_m apart, node to open end) with the free facing
@@ -1009,6 +1011,7 @@ struct LaneProfileSolver::Impl {
         bool crossed = !(ga0.valid && ga0.g_free < 0);
         double prev_d = 0, prev_g = out.g_free0;
         int n_free = 0;
+        const double hf = rules.shared_knot_min_step_m;
         // ROADS ruling I5 (ii): the open end is located, not quantised; when it lies between two nose_step_m samples it is a sample
         // (and a knot) of its own
         std::vector<double> stations;
@@ -1020,7 +1023,19 @@ struct LaneProfileSolver::Impl {
             if (!crossed && ga.valid && dd > 0.0) {
                 if (ga.g_free >= 0) {
                     crossed = true;
-                    out.open_m = prev_d + (dd - prev_d) * (-prev_g) / (ga.g_free - prev_g);
+                    // ROADS ruling d_last' (2026-11-23): L_ov is located like the nose, on the shared_knot_min_step_m samples inside
+                    // the bracketing segment and linear in the bracketing fine pair
+                    double lo_d = prev_d, lo_g = prev_g;
+                    out.open_m = -1;
+                    for (auto i = static_cast<std::int64_t>(std::floor(prev_d / hf + 1e-9)) + 1;; ++i) {
+                        const double x = static_cast<double>(i) * hf;
+                        if (x >= dd - 1e-9) break;
+                        const GapAt gf = gap_at(si, pc, x, pr);
+                        if (!gf.valid) continue;
+                        if (gf.g_free >= 0) { out.open_m = lo_d + (x - lo_d) * (-lo_g) / (gf.g_free - lo_g); break; }
+                        lo_d = x; lo_g = gf.g_free;
+                    }
+                    if (out.open_m < 0) out.open_m = lo_d + (dd - lo_d) * (-lo_g) / (ga.g_free - lo_g);
                 } else { prev_d = dd; prev_g = ga.g_free; }
             }
             double o = 0, p = last_p;
@@ -1048,6 +1063,25 @@ struct LaneProfileSolver::Impl {
         }
         if (n_free > 0) out.g_free_mean /= n_free;
         if (ds.empty()) return out;
+        // ROADS ruling d_last' (2026-11-23): the data stretch of the overlap part ends at the last shared_knot_min_step_m sample with
+        // g_free < 0 inside the nose_step_m segment after d_last (located, not quantised: on the 5 m sample the ramp-out started
+        // from a push the free geometry no longer needs). d_last itself when no sample follows it
+        double d_last_loc = d_last;
+        if (d_last >= 0) {
+            double next = -1;
+            for (const double x : ds) if (x > d_last + 1e-9) { next = x; break; }
+            if (next > 0)
+                for (auto i = static_cast<std::int64_t>(std::floor(d_last / hf + 1e-9)) + 1;; ++i) {
+                    const double x = static_cast<double>(i) * hf;
+                    if (x >= next - 1e-9) break;
+                    const GapAt gf = gap_at(si, pc, x, pr);
+                    if (!gf.valid) continue;
+                    if (gf.g_free >= 0) break;
+                    d_last_loc = x;
+                }
+        }
+        out.d_last_coarse = d_last; out.d_last_loc = d_last_loc;
+        for (std::size_t i = 0; i < ds.size(); ++i) if (ds[i] == d_last) out.push_coarse = vo[i];
         // ROADS ruling Q1 (replaces 4b): no overlap beyond the node sample (g >= 0 at every sample after d = 0) - a junction whatever
         // theta(0) and whatever the source of c(0); nothing placed, the plain end keeps its lane-linked c(0) (rule3_decay). 4c: overlap
         // beyond the node with the node sample failing shared_min_cos - the angle fallback
@@ -1066,7 +1100,7 @@ struct LaneProfileSolver::Impl {
         // ROADS ruling 3: monotone cubic Hermite (Fritsch-Carlson) through the samples. Node slope: the overlap part 0, the d_p part the
         // primary facing edge's own profile slope (so the total follows the linked lane; 0 when free). The last sample and the ramp-out
         // knot carry slope 0: the ramp-out is one cubic from the last sample to 0 over the class length (peak rate 0.75 / shift_m_per_m).
-        const double d1 = std::max(d_last, 0.0);
+        const double d1 = std::max(d_last_loc, 0.0);
         // ROADS ruling Q-a: the targets at shared_knot_min_step_m samples (same per-sample law as above, no test reads them); the knots
         // start at the nose_step_m samples and a segment whose Hermite misses a target sample by more than shared_fit_tol_mm is split at
         // its worst sample (tie: the smaller station), never closer than the min step, until every segment fits or the knot cap is hit
@@ -1100,10 +1134,19 @@ struct LaneProfileSolver::Impl {
                 fx.push_back(dd); fo.push_back(o); fp.push_back(p);
             }
         }
-        const auto build = [&](const std::vector<double>& v, const std::vector<double>& fv, double dmax, double node_slope) {
+        // located: the overlap part's data stretch ends at d_last' (a data knot from the fine targets when it is no nose_step_m
+        // sample) with the Hermite's own data slope there; the ramp-out joins it by value and decays to 0 (the slope at d_last' bounded
+        // so the ramp-out stays monotone - it never adds overlap)
+        const auto build = [&](const std::vector<double>& v, const std::vector<double>& fv, double dmax, double node_slope, bool located) {
             std::vector<ProfileKnot> kn;
             for (std::size_t i = 0; i < ds.size() && ds[i] <= dmax + 1e-9; ++i) kn.push_back({ds[i], v[i], 0.0});
-            KnotFunction F = monotone_hermite(kn, node_slope, 0.0);
+            if (located && dmax > 0.0 && (kn.empty() || dmax - kn.back().s_m > 1e-9))
+                for (std::size_t j = 0; j < fx.size(); ++j) if (fx[j] == dmax) { kn.push_back({dmax, fv[j], 0.0}); break; }
+            const auto end_slope = [&](const std::vector<ProfileKnot>& k) {
+                if (!located || k.size() < 2) return 0.0;
+                return (k.back().v_m - k[k.size() - 2].v_m) / (k.back().s_m - k[k.size() - 2].s_m);
+            };
+            KnotFunction F = monotone_hermite(kn, node_slope, end_slope(kn));
             while (kn.size() <= static_cast<std::size_t>(rules.max_knots)) {
                 std::vector<ProfileKnot> add;
                 std::size_t j = 0;
@@ -1120,14 +1163,22 @@ struct LaneProfileSolver::Impl {
                 if (add.empty()) break;
                 kn.insert(kn.end(), add.begin(), add.end());
                 std::sort(kn.begin(), kn.end(), [](const ProfileKnot& p, const ProfileKnot& q) { return p.s_m < q.s_m; });
-                F = monotone_hermite(kn, node_slope, 0.0);
+                F = monotone_hermite(kn, node_slope, end_slope(kn));
             }
             F.knots.push_back({F.knots.back().s_m + std::max(2.0 * std::abs(F.knots.back().v_m) * shift, step), 0.0, 0.0});
+            if (located && F.knots.size() >= 2) {
+                auto& a = F.knots[F.knots.size() - 2];
+                const auto& b = F.knots.back();
+                const double rs = (b.v_m - a.v_m) / (b.s_m - a.s_m);
+                if (!((a.d_m > 0.0 && rs > 0.0) || (a.d_m < 0.0 && rs < 0.0))) a.d_m = 0.0;
+                else a.d_m = std::trunc((rs > 0.0 ? std::min(a.d_m, 3.0 * rs) : std::max(a.d_m, 3.0 * rs)) * 1e9) / 1e9;
+            }
             return F;
         };
-        const KnotFunction Fo = build(vo, fo, d1, 0.0);
-        const KnotFunction Fp = build(vp, fp, ds.back(), p_slope0);
-        if (d_last >= 0) { out.d_lo = std::max(0.0, d_first - step); out.d_hi = d_last; }
+        const KnotFunction Fo = build(vo, fo, d1, 0.0, true);
+        const KnotFunction Fp = build(vp, fp, ds.back(), p_slope0, false);
+        if (Fo.knots.size() >= 2) out.push_loc = Fo.knots[Fo.knots.size() - 2].v_m;
+        if (d_last >= 0) { out.d_lo = std::max(0.0, d_first - step); out.d_hi = d_last_loc; }
         // distribute onto the legs
         const auto distribute = [&](const KnotFunction& F) {
             const double dend = F.knots.back().s_m;
@@ -1312,6 +1363,7 @@ struct LaneProfileSolver::Impl {
             nt.angle = o.angle;
             nt.junction = o.junction;
             nt.g_free0 = o.g_free0; nt.open_m = o.open_m; nt.open_rate = o.open_rate; nt.g_free_mean = o.g_free_mean;
+            nt.d_last_coarse = o.d_last_coarse; nt.d_last_loc = o.d_last_loc; nt.push_coarse = o.push_coarse; nt.push_loc = o.push_loc;
             if (o.angle) angle = true;
             cp.notes.push_back(nt);
             for (auto& x : o.stretches) cp.stretches.push_back(x);
@@ -1581,16 +1633,16 @@ struct LaneProfileSolver::Impl {
                     ld.open_m = si->secondary_open_m;
                     const auto pc = chain_samples(si->primary_legs);
                     bool first = true;
-                    // ruling I5 (ii): the nose_step_m samples before the located open end are checked; a reached nose's located station
-                    // itself is measured for the census (the residual, solved gap minus nose_gap_m) and not checked (ROADS to rule)
+                    // ruling I5 (ii) and d_last' (2026-11-23): the nose_step_m samples before the located open end and, for a reached
+                    // nose, the located station itself (dd <= open)
                     std::vector<double> at;
                     for (double dd = 0.0; dd < si->secondary_open_m - 1e-9; dd += step) at.push_back(dd);
                     if (si->reached && si->secondary_open_m > 0) at.push_back(si->secondary_open_m);
                     for (const double dd : at) {
                         const GapAt ga = gap_at(*si, pc, dd, pr);
-                        if (si->reached && dd == si->secondary_open_m) {
-                            if (ga.valid) { ld.nose_valid = true; ld.nose_residual_m = ga.g_solved - sr.nose_gap_m; ld.nose_free_m = ga.g_free; ld.nose_dshift_m = ga.d_shift; }
-                            continue;
+                        // ROADS ruling d_last' (2026-11-23): I5 includes the nose station (dd <= open)
+                        if (si->reached && dd == si->secondary_open_m && ga.valid) {
+                            ld.nose_valid = true; ld.nose_residual_m = ga.g_solved - sr.nose_gap_m; ld.nose_free_m = ga.g_free; ld.nose_dshift_m = ga.d_shift;
                         }
                         if (!ga.valid) { ++ld.invalid; wr.note(4, -static_cast<double>(sr.nose_gap_m) - 1.0, e.way_id, dd); continue; }
                         if (first || ga.g_solved < ld.min_gap_m) ld.min_gap_m = ga.g_solved;
@@ -1602,6 +1654,18 @@ struct LaneProfileSolver::Impl {
                         if (!r.measured[0] || m1 < r.margin[0]) i1_rate_worst = m1 < 0 && ld.rate_clamped;
                         wr.note(0, m1, e.way_id, dd, dd == 0.0 ? 3 : 4);
                         wr.note(4, std::min(ga.g_solved + otol, sr.nose_gap_m + otol - ga.g_solved), e.way_id, dd);
+                    }
+                    // census only: the last metre before L_ov (the ramp-out from d_last' joins the data there)
+                    for (const auto& nt : cp.notes) {
+                        if (nt.node_id != n || nt.secondary_way != e.way_id || nt.junction || nt.open_m <= 0.0) continue;
+                        for (int q = 0; q <= 10; ++q) {
+                            const double dd = std::max(0.0, nt.open_m - 1.0 + 0.1 * q);
+                            const GapAt ga = gap_at(*si, pc, dd, pr);
+                            if (!ga.valid) continue;
+                            const double m1 = otol + ga.g_solved;
+                            if (!ld.lov_valid || m1 < ld.lov_i1_margin_m) { ld.lov_i1_margin_m = m1; ld.lov_at_m = dd; }
+                            ld.lov_valid = true;
+                        }
                     }
                 }
                 cp.landings.push_back(ld);

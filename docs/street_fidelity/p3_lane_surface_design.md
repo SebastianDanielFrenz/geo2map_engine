@@ -205,15 +205,18 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    - c_s(s) = -g(s) / cos(theta(s)) + d_p(s') while g_free(s) < 0 (0 for the first term once g(s) >= 0), with **no rate limit**: inside the overlap the
      secondary's own centreline is a mapper's connector, so a rate in its frame has no physical meaning; the rate the
      driver sees is the facing edge's in the primary's frame (I4 ii);
-   - c_s(s) = d_p(s') while g_free(s) >= 0,
+   - c_s(s) = d_p(s') while g_free(s) >= 0, except the ramp-out of the residual at d_last' (below), which rounds the
+     tangent change at the gore tip outward and never adds overlap,
    d_p the primary facing edge's shift from its free position at the projected station s'.
    **Angle limit (ROADS ruling 4, 2026-11-22):**
    - (a) when c(0) comes from linked lanes, the node sample is left out of the angle test and of -g/cos (the link
      fixes c(0));
    - (b) (ROADS ruling (c), 2026-11-23, replaces Q1 of stop 4) an end is a **junction** when its free geometry opens
      faster than `profile.junction_open_rate` (0.5 [assumed], about 30 deg between the ways): with g_free(0) < 0 the
-     opening rate is r = |g_free(0)| / L_ov, L_ov the station of the first g_free >= 0, linearly interpolated between
-     the `nose_step_m` samples (a crossing inside the first step is fine); an end with g_free(0) >= 0 and no free
+     opening rate is r = |g_free(0)| / L_ov, L_ov the station of the first g_free >= 0, **located** like the nose
+     (ROADS ruling d_last', 2026-11-23): on the `shared_knot_min_step_m` samples inside the bracketing `nose_step_m`
+     segment, linear in the bracketing fine pair (a crossing inside the first step is fine; on the region 12 ends moved
+     junction -> shared and 5 shared -> junction of 2262 against the coarse interpolation); an end with g_free(0) >= 0 and no free
      overlap after the node (L_ov = 0) is a junction as before; an end whose free overlap never closes up to the open
      end has no rate and stays shared. Two straight ways leaving one node always overlap for
      d < (hw_p + hw_s) / sin(theta), so r is about sin(theta). A junction has no shared interval and no open sides: a
@@ -234,11 +237,21 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    when they have the same sign, else 0; per segment both slopes are limited to [0, 3] x the secant (the box inside
    the monotonicity region), so no segment overshoots its knot values - an overshoot would be an I1/I5 failure by
    construction (Catmull-Rom is rejected for that reason). End slopes: at the node the linked lane's own profile
-   slope (the primary facing edge's slope for the d_p part, 0 for the overlap part and when free), at the last
-   sample 0. Closed form, + - * / and min only, slopes truncated toward zero to 1e-9, so the same knots give the
+   slope (the primary facing edge's slope for the d_p part, 0 for the overlap part and when free); at the last
+   sample of the d_p part 0, at the overlap part's data end d_last' its own data slope (the secant of its last data
+   segment). Closed form, + - * / and min only, slopes truncated toward zero to 1e-9, so the same knots give the
    same bits from any tile context.
+   **Data end d_last' (ROADS ruling d_last', 2026-11-23):** the overlap part's data stretch ends at d_last', the last
+   `shared_knot_min_step_m` sample with g_free < 0 inside the `nose_step_m` segment that brackets the crossing (the Q-a
+   samples; a data knot like any other), not at the last 5 m sample d_last: stations are located, not quantised. On the
+   5 m sample the ramp-out started from a push the free geometry no longer needed (region p50 0.71 m, max 7.0 m; the
+   nose missed `nose_gap_m` by p50 0.40 m, max 3.0 m). The ramp-out joins at d_last' by value only: the Hermite keeps
+   its data slope there, bounded to 0 .. 3 x the ramp secant (0 when its sign differs) so the ramp-out stays monotone.
+   Rejected: (a) a zero-value knot at L_ov (the whole tangent change, 6-17 deg on links, in one metre); (b) clamping
+   the overlap part to 0 at L_ov (a kink); (c) keeping the 1-2 m outward displacement as a design choice (it is an
+   artefact of the sample step).
    **Ramp-out:** the class rate `1 / taper.shift_m_per_m` (de.json, read only) applies only to returning the remaining
-   overlap shift to 0 after the last sample with g < 0, and the d_p part to 0 after the open end, each by one cubic
+   overlap shift to 0 after d_last', and the d_p part to 0 after the open end, each by one cubic
    with zero end slopes (the last Hermite segment, length max(2 |v| x `taper.shift_m_per_m`, `nose_step_m`)). There is no iteration. Every sample is a knot; a function with more than `profile.max_knots` knots
    takes the fallback (reason `knots`).
    (Superseded: a forward pass rate-limited by the class rate. Measured on MTZ it lagged the OSM gap shape by 5-15x and
@@ -276,8 +289,8 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   `profile.max_shared_shift_per_m`; beyond it the fallback reason is `shear`.
 - I5 one edge (Q5): at every `nose_step_m` station of an open side before its located open end (ruling I5 (ii)) the
   partner way is abreast (a valid projection) with a facing gap in [-`overlap_tol_mm`, `nose_gap_m` +
-  `overlap_tol_mm`]; a closed side is I1's. The located nose station itself is measured (census: solved gap minus
-  `nose_gap_m`) and not checked; whether it should be is open (ROADS, 2026-11-23).
+  `overlap_tol_mm`]; a closed side is I1's. Since ROADS ruling d_last' (2026-11-23) the located nose station itself
+  is checked too (dd <= open); band unchanged.
 A component failing any invariant takes the fallback with the invariant id (`I1`..`I5`, or `angle`, `shear`, `knots`, `length`) as reason.
 
 **Fallback (the only one)**: a component (2.5) in which the construction cannot meet I1-I5, or that exceeds the

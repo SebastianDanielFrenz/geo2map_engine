@@ -14,6 +14,8 @@
 // ROADS ruling Q3b, 2026-11-23 (rule 4 scales only authored ramps):
 //   SA11 rule 4 scales the data knots too (no D)                                         -> Q3b fails (the data stretch moves)
 //   SA12 the ramp-out clamped at the end of the chain's last way (pre-Q3b distribute)     -> Q3b fails (f stays 1, the ramp is cut off)
+// ROADS ruling d_last', 2026-11-23 (the overlap part's data stretch ends at the located 1 m sample, the ramp-out starts there):
+//   SA13 d_last on the 5 m sample (d1 = d_last)   -> N1 fails: nose residual 1.227 m at 22 deg, 0.805 m at 16 deg, 0.418 m at 18 deg
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -216,10 +218,10 @@ TEST_CASE("Q3b lane profile: a short way scales its ramps, never the rule-3 data
         }
         return std::make_tuple(out, data_m, scale);
     };
-    // an 11.3 deg branch; short: the same branch ends 56 m out
+    // an 11.3 deg branch; short: the same branch ends 46 m out (the data stretch ends at 43.2 m, its ramp-out needs 5 m)
     const auto long_g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -80}}},
         {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
-    const auto short_g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {55, -11}}},
+    const auto short_g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {45, -9}}},
         {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link"))});
     const auto sl = solve_with(long_g, 12);
     const auto ss = solve_with(short_g, 12);
@@ -227,7 +229,7 @@ TEST_CASE("Q3b lane profile: a short way scales its ramps, never the rule-3 data
     REQUIRE(ss);
     const auto [kl, dl, fl] = data_knots(*sl);
     const auto [ks, ds, fs] = data_knots(*ss);
-    INFO("data stretch ends " << dl << " m; short factor " << fs);
+    INFO("data stretch ends " << dl << " m (short " << ds << "); short factor " << fs << " knots " << kl.size() << "/" << ks.size());
     CHECK(fl == 1.0);
     CHECK(fs < 1.0);           // the ramps did not fit and were scaled
     REQUIRE(dl > 0);
@@ -329,4 +331,30 @@ TEST_CASE("B1 lane profile: a Both band continued in one travel direction only k
         if (w.way_id == 10)
             for (std::size_t b = 0; b < w.free.bands.size(); ++b)
                 if (w.free.bands[b].width_mm == 4000) CHECK(w.band_width_m(b, w.length_m) > 3.0);
+}
+
+TEST_CASE("N1 lane profile: the overlap part's data stretch ends at the located d_last', so the nose lands on nose_gap_m (ROADS ruling d_last')", "[layer][lane_profile][roads]") {
+    // a motorway_link leaving a two-lane motorway at about 16 deg (the 382037 shape: cos theta about 0.96)
+    struct Case { const char* name; std::pair<int, int> end; };
+    const Case cases[] = {{"16 deg", {400, -115}}, {"14 deg", {400, -100}}, {"18 deg", {400, -130}}, {"20 deg", {400, -146}}, {"12 deg", {400, -85}}, {"22 deg", {400, -162}}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, c.end}},
+                {way(11, {1, 2}, oneway(2, "motorway")), way(10, {2, 3}, oneway(2, "motorway")), way(12, {2, 4}, oneway(1, "motorway_link"))});
+            const auto s = solve_with(g, 12);
+            REQUIRE(s);
+            const auto* n = note_of(s->cp, 2, 12);
+            REQUIRE(n);
+            const ProfileLanding* ld = nullptr;
+            for (const auto& l : s->cp.landings) if (l.node_id == 2 && l.secondary_way == 12) ld = &l;
+            REQUIRE(ld);
+            INFO("nose residual " << ld->nose_residual_m << " d_last " << n->d_last_coarse << " -> " << n->d_last_loc << " push "
+                 << n->push_coarse << " -> " << n->push_loc << " L_ov " << n->open_m << " junction " << n->junction);
+            CHECK_FALSE(n->junction);
+            REQUIRE(ld->nose_valid);
+            CHECK(std::abs(ld->nose_residual_m) <= 0.25);
+            CHECK(n->d_last_loc >= n->d_last_coarse);
+            CHECK(std::abs(n->push_loc) <= std::abs(n->push_coarse));
+        }
+    }
 }

@@ -144,6 +144,10 @@ struct ProfileLanding {
     double nose_residual_m = 0;
     double nose_free_m = 0, nose_dshift_m = 0;   // census: the free gap and the primary facing edge shift there
     double max_gap_at_m = 0, max_gap_free_m = 0, max_gap_dshift_m = 0;   // census: where max_gap_m is, its free gap and primary shift
+    // census (ROADS ruling d_last'): the I1 margin (overlap_tol + solved gap) at its worst on 0.1 m samples over the last metre
+    // before L_ov, and where; not checked
+    bool lov_valid = false;
+    double lov_i1_margin_m = 0, lov_at_m = 0;
     bool rate_clamped = false;
 };
 struct ComponentProfile {
@@ -175,6 +179,9 @@ struct ComponentProfile {
         // nose_step_m samples), open_rate = |g_free(0)| / L_ov (-1: no crossing up to the open end); g_free(0) >= 0: open_rate 0
         double g_free0 = 0, open_m = -1, open_rate = 0;
         double g_free_mean = 0;   // census only: the mean free gap over the valid rule-3 samples up to the open end
+        // census only: the last g_free < 0 nose_step_m sample, the located d_last' (the data end of the overlap part) and the overlap
+        // part's value at each (the ramp-out start on the coarse sample, and as built)
+        double d_last_coarse = -1, d_last_loc = -1, push_coarse = 0, push_loc = 0;
     };
     std::vector<IntervalNote> notes;
     // One per secondary way a shared-overlap stretch lies on (ascending node, interval way, way, s_lo). Shear figures filled by check.
