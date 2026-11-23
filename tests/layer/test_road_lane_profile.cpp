@@ -24,6 +24,8 @@
 //        -> P1 fails (the 65 deg arm takes the angle fallback)
 // ROADS ruling P4a, 2026-11-23 (I2 joint bound max(ctol, free step)):
 //   SA29 the bound back to ctol only   -> P4a fails (a free 0.5 m step with a neutral solve falls back)
+// ROADS ruling V2, 2026-11-23 (I1 off shared intervals bounded by max(overlap_tol, free overlap)):
+//   SA38 the bound back to overlap_tol for every pair   -> V2 fails (a free 0.95 m overlap with a neutral solve falls back)
 //   SA31 rule 3 ignores the plan's angle_junction flag (open rate only)   -> P2' lane profile fails (the collinear-opposite end
 //        is placed, an angle fallback)
 // ROADS ruling S1, 2026-11-23 (the shear on served stations):
@@ -895,6 +897,19 @@ TEST_CASE("P4a lane profile: an I2 joint is bounded by max(ctol, its free step) 
     CHECK(i2_joint_margin(ctol, 0.5, 0.5) >= 0.0);
     CHECK(i2_joint_margin(ctol, 0.5, 0.3) > 0.0);                            // the solve reduces the free step
     CHECK(std::abs(i2_joint_margin(ctol, 0.5, 0.8) - (-0.3)) < 1e-12);       // the solve adds 0.3 m: fails
+}
+
+TEST_CASE("V2 lane profile: an I1 pair off every shared interval is bounded by max(overlap_tol, its free overlap) (ROADS ruling V2)", "[layer][lane_profile][roads]") {
+    const double otol = 0.05;
+    CHECK(i1_pair_margin(otol, 0.0, 0.0, false) == otol);                         // no overlap anywhere
+    CHECK(i1_pair_margin(otol, -2.0, 0.4, false) < 0.0);                          // the solve creates an overlap free has not
+    CHECK(std::abs(i1_pair_margin(otol, 0.95, 0.95, false)) < 1e-12);             // a free 0.95 m overlap, neutral solve: passes
+    CHECK(i1_pair_margin(otol, 0.95, 0.95, false) >= 0.0);
+    CHECK(i1_pair_margin(otol, 0.95, 0.5, false) > 0.0);                          // the solve reduces the free overlap
+    CHECK(std::abs(i1_pair_margin(otol, 0.95, 1.25, false) - (-0.3)) < 1e-12);    // the solve adds 0.3 m: fails
+    // a pair on the chains of a live shared interval stays strict (ROADS: the strict path stays strict)
+    CHECK(std::abs(i1_pair_margin(otol, 2.3, 2.3, true) - (otol - 2.3)) < 1e-12);
+    CHECK(i1_pair_margin(otol, 2.3, 2.3, true) < 0.0);
 }
 
 TEST_CASE("P2' lane profile: an interval the plan flagged by its node angle is a junction - nothing placed, no angle fallback", "[layer][lane_profile][roads]") {

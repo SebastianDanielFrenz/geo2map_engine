@@ -166,6 +166,10 @@ struct InvariantReport {
     bool i1_rate = false;              // the worst I1 violation lies on an open side whose construction was rate-limited
     std::int64_t i1_partner_way = 0;   // census: the other way of a closed-side abreast I1 worst (worst_tag[0] 2), and its station
     double i1_partner_s = 0;
+    double i1_free_ov = 0;             // census: the free (served map) overlap of that pair at that sample
+    bool i1_shared_pair = false;       // census: that pair lies on the chains of a live shared interval (strict bound)
+    std::size_t free_overlap_pairs = 0;   // census (ROADS ruling V2): way pairs whose free geometry overlaps by more than overlap_tol
+                                          // on a closed side outside every shared interval (the R2 gap)
     double shear_margin = 0;           // max_shared_shift_per_m minus the largest shear
     bool shear_measured = false;
     ProfileFallback reason = ProfileFallback::None;   // the first failing invariant (I1 reported as Rate when i1_rate)
@@ -332,6 +336,10 @@ double i4_pair_margin(double max_shift_per_m, double g_free0, double g_solved0, 
 // I2 at one continuation joint (ROADS ruling P4a, 2026-11-23, the L2 principle): the margin of the solved cross-section step against
 // max(ctol, the free step at the same joint) - the fallback serves the free step, the solve may not add to it.
 double i2_joint_margin(double ctol, double free_step, double solved_step) noexcept;
+// I1 on a closed-side abreast pair (ROADS ruling V2, 2026-11-23, the L2 principle): the margin of the solved overlap against
+// max(overlap_tol, the free overlap of the same sample pair) for a pair off every shared interval - the fallback serves the free
+// overlap, the solve may not add to it. A pair on the chains of a live shared interval keeps the strict overlap_tol.
+double i1_pair_margin(double overlap_tol, double free_overlap, double solved_overlap, bool shared_pair) noexcept;
 // I5 at one station dd of a live landing (ROADS ruling M2, 2026-11-23): the margin of the solved facing gap g against
 // [-tol, upper]. upper = nose_gap_m + nose_gap_excess_max_m at a reached nose's located station `open` and at the stations within one
 // nose_step_m before it (open - nose_step_m <= dd <= open); further back, or with no reached nose, upper = nose_gap_m + tol.

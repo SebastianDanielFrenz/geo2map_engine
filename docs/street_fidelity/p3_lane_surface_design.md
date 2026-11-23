@@ -438,6 +438,13 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   (home-2026-09r1): I1 27 (base) -> 18 (J1) -> 15 (J1b). The three left (two pairs sharing no node; one pair of service
   ways that merge at one end and start abreast at the other, forking off a third way at two different nodes) are
   outside both rules.
+  (V2, ROADS ruling 2026-11-23, the L2 principle) A closed-side abreast pair off every shared interval (not on the chains
+  of a live interval) is bounded by max(`overlap_tol_mm`, its free overlap at the same sample pair): the fallback serves
+  the free overlap, the solve may not add to it (`i1_pair_margin`). A pair on the chains of a live interval keeps the
+  strict `overlap_tol_mm`. Census `free_overlap_pairs` counts the pairs off shared intervals whose free geometry already
+  overlaps beyond `overlap_tol_mm` (the map gap R2 leaves): region 12 pairs in 11 components. Region: fm I1 9 -> 8
+  (586611 cured; the other fm I1 are chain pairs, strict by the ruling, or overlaps the solve creates), 9 non-fm
+  components cured, nothing worse. Rejected: the same bound for chain pairs (fm I1 9 -> 6) - the strict path stays strict.
   (d) The outer bands of a landing (ROADS ruling Q2, 2026-11-23) are counted, not checked: a landed stretch whose outer
   non-counted band overlaps the through way's is reported (census `outer_overlap_landings`, region 54 landings in 50
   components) and is no fallback. A cap on the landing walk was rejected (vault G2M-037).

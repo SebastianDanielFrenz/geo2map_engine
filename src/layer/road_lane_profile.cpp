@@ -247,6 +247,9 @@ double i4_pair_margin(double max_shift_per_m, double g_free0, double g_solved0, 
     return std::max(max_shift_per_m, free_rate) - rate;
 }
 double i2_joint_margin(double ctol, double free_step, double solved_step) noexcept { return std::max(ctol, free_step) - solved_step; }
+double i1_pair_margin(double overlap_tol, double free_overlap, double solved_overlap, bool shared_pair) noexcept {
+    return (shared_pair ? overlap_tol : std::max(overlap_tol, free_overlap)) - solved_overlap;
+}
 double i5_station_margin(const SurfacePlanRules& rules, double tol, double g, double dd, double open, bool reached) noexcept {
     const bool near_nose = reached && dd >= open - static_cast<double>(rules.nose_step_m) - 1e-9;
     const double upper = rules.nose_gap_m + (near_nose ? rules.nose_gap_excess_max_m : tol);
@@ -2249,6 +2252,7 @@ struct LaneProfileSolver::Impl {
         }
         std::vector<std::vector<std::pair<double, double>>> skips(cp.ways.size());
         std::vector<char> have_skip(cp.ways.size());
+        std::vector<std::pair<std::int64_t, std::int64_t>> free_pairs;
         for (const auto& pa : cp.ways) {
             const auto& da = way(pa.way_id);
             std::fill(have_skip.begin(), have_skip.end(), 0);
@@ -2287,13 +2291,26 @@ struct LaneProfileSolver::Impl {
                     const double bl = bb[db.first_band], br = bb[db.last_band + 1];
                     const double t1 = (alx - q.x) * -q.sn + (aly - q.y) * q.cs, t2 = (arx - q.x) * -q.sn + (ary - q.y) * q.cs;
                     const double ov = std::min(std::max(t1, t2), bl) - std::max(std::min(t1, t2), br);
-                    wr.note(0, otol - ov, pa.way_id, s, 2);
-                    if (r.worst_tag[0] == 2 && r.worst_way[0] == pa.way_id && r.worst_s[0] == s && r.margin[0] == otol - ov) {
-                        r.i1_partner_way = pb.way_id; r.i1_partner_s = q.s;
+                    // the same sample pair on the free (served map) geometry
+                    const auto fa = bounds(da, nullptr, s);
+                    const auto fb = bounds(db, nullptr, q.s);
+                    const double fal = fa[da.first_band], far = fa[da.last_band + 1], fbl = fb[db.first_band], fbr = fb[db.last_band + 1];
+                    const double f1 = (a.x - fal * a.sn - q.x) * -q.sn + (a.y + fal * a.cs - q.y) * q.cs;
+                    const double f2 = (a.x - far * a.sn - q.x) * -q.sn + (a.y + far * a.cs - q.y) * q.cs;
+                    const double ov_free = std::min(std::max(f1, f2), fbl) - std::max(std::min(f1, f2), fbr);
+                    const bool shared_pair = chain_skip.count({pa.way_id, pb.way_id}) > 0 || chain_skip.count({pb.way_id, pa.way_id}) > 0;
+                    if (!shared_pair && ov_free > otol)
+                        free_pairs.emplace_back(std::min(pa.way_id, pb.way_id), std::max(pa.way_id, pb.way_id));
+                    const double i1m = i1_pair_margin(otol, ov_free, ov, shared_pair);
+                    wr.note(0, i1m, pa.way_id, s, 2);
+                    if (r.worst_tag[0] == 2 && r.worst_way[0] == pa.way_id && r.worst_s[0] == s && r.margin[0] == i1m) {
+                        r.i1_partner_way = pb.way_id; r.i1_partner_s = q.s; r.i1_free_ov = ov_free; r.i1_shared_pair = shared_pair;
                     }
                 }
             }
         }
+        std::sort(free_pairs.begin(), free_pairs.end());
+        r.free_overlap_pairs = static_cast<std::size_t>(std::unique(free_pairs.begin(), free_pairs.end()) - free_pairs.begin());
         // I2 at the component nodes. ROADS ruling Q-b: a lane of a secondary end with a shared interval (not a junction) carries its
         // node target in the primary frame, so its edges are projected by cos(theta(0)) before the comparison.
         const auto i2_edges = [&](std::int64_t n, const LaneAt& la, const Profiles* prof) {
