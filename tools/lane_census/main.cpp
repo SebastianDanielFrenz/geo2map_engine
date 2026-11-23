@@ -41,6 +41,7 @@
 //      order_cycle (the interval dependency order has a cycle) late_writes (parts placed on a way already read as a primary)
 //      late_width_writes late_offset_writes (width / offset parts changed after rule 3 read them on a secondary leg)
 //      i6_margin i6_tag (1 negative width, 2 fold) i6_way i6_s i6_negative i6_folds   (I6, ROADS V3: the drawn mesh)
+//      outer_overlap_landings order_sweeps order_change_m (ROADS ruling V1: sweeps of an interval-order cycle, its last knot change)
 //   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
 //   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length
 //      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
@@ -495,10 +496,10 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         if (r.i6_measured) std::snprintf(i6m, sizeof i6m, "%.4f", r.i6_margin);
         char shear[32] = "-";
         if (r.shear_measured) std::snprintf(shear, sizeof shear, "%.4f", r.shear_margin);
-        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d %.1f %.1f %.1f %.1f %.1f %d %zu %zu %zu %s %d %lld %.1f %zu %zu %zu\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
+        std::printf("PC %lld %zu %zu %s %d %zu %d %zu %d %d%s%s %s %zu %zu %d %d %d %d %d %.1f %.1f %.1f %.1f %.1f %d %zu %zu %zu %s %d %lld %.1f %zu %zu %zu %zu %.6g\n", static_cast<long long>(c.id), c.ways.size(), c.nodes.size(),
                     profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
                     r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions, cp.tangled, r.worst_tag[0], r.worst_tag[1], r.worst_tag[2], r.worst_tag[3], r.worst_tag[4],
-                    r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4], cp.order_cycle ? 1 : 0, cp.late_writes, cp.late_width_writes, cp.late_offset_writes, i6m, r.i6_worst_tag, static_cast<long long>(r.i6_worst_way), r.i6_worst_s, r.i6_negative, r.i6_folds, cp.outer_overlap_landings);
+                    r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4], cp.order_cycle ? 1 : 0, cp.late_writes, cp.late_width_writes, cp.late_offset_writes, i6m, r.i6_worst_tag, static_cast<long long>(r.i6_worst_way), r.i6_worst_s, r.i6_negative, r.i6_folds, cp.outer_overlap_landings, cp.order_sweeps, cp.order_change_m);
         // ROADS ruling Q1 (census): BE comp way end band node degree via (0 shared, 1 continue, 2 group, -1 none: no taper)
         for (const auto& x : cp.begin_ends)
             std::printf("BE %lld %lld %d %d %lld %u %d\n", static_cast<long long>(c.id), static_cast<long long>(x.way_id), x.end, x.band,

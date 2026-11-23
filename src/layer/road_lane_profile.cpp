@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -94,7 +95,8 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
     const auto* p = rd.field(j, "root", "profile"); if (!p) return fail();
     if (!rd.keys(*p, "profile", {"max_shift_per_m", "min_lane_mm", "max_lane_mm", "overlap_tol_mm", "continuity_tol_mm", "max_knots",
                                     "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm",
-                                    "junction_open_rate", "max_merge_rounds", "shift_max_m_per_m"})) return fail();
+                                    "junction_open_rate", "max_merge_rounds", "order_converge_m", "order_max_sweeps",
+                                    "shift_max_m_per_m"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
@@ -104,7 +106,9 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
         !real_entry(rd, *p, "shared_knot_min_step_m", 0.05, 100.0, r.shared_knot_min_step_m) ||
         !int_entry(rd, *p, "shared_fit_tol_mm", 1, 5000, r.shared_fit_tol_mm) ||
         !real_entry(rd, *p, "junction_open_rate", 0.001, 100.0, r.junction_open_rate) ||
-        !int_entry(rd, *p, "max_merge_rounds", 0, 100, r.max_merge_rounds))
+        !int_entry(rd, *p, "max_merge_rounds", 0, 100, r.max_merge_rounds) ||
+        !real_entry(rd, *p, "order_converge_m", 0.0001, 10.0, r.order_converge_m) ||
+        !int_entry(rd, *p, "order_max_sweeps", 1, 100, r.order_max_sweeps))
         return fail();
     if (r.min_lane_mm > r.max_lane_mm) { rd.fail("profile: min_lane_mm <= max_lane_mm required"); return fail(); }
     if (!shift_max_entry(rd, *p, r)) return fail();
@@ -1629,7 +1633,113 @@ struct LaneProfileSolver::Impl {
         return out;
     }
 
+    // ROADS ruling V1: the order with cycles. The intervals that reach each other through the dependencies form one cycle set
+    // (strongly connected); the sets are taken in dependency order, ties by their first member in plan order, and inside a set by
+    // ascending node id (then secondary way id, then plan order). `member` marks the intervals of a set with two or more.
+    std::vector<const SharedInterval*> cycle_order(const std::vector<const SharedInterval*>& v, std::vector<char>& member) const {
+        const std::size_t n = v.size();
+        std::vector<std::vector<std::int64_t>> sec(n), prim(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            for (const auto& l : v[i]->secondary_legs) sec[i].push_back(l.way_id);
+            for (const auto& l : v[i]->primary_legs) prim[i].push_back(l.way_id);
+            std::sort(sec[i].begin(), sec[i].end());
+            std::sort(prim[i].begin(), prim[i].end());
+        }
+        // reach[i][j]: i comes after j (directly or through others)
+        std::vector<std::vector<char>> reach(n, std::vector<char>(n, 0));
+        for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t j = 0; j < n; ++j) {
+                if (i == j) continue;
+                for (const auto w : prim[i]) if (std::binary_search(sec[j].begin(), sec[j].end(), w)) { reach[i][j] = 1; break; }
+            }
+        for (std::size_t k = 0; k < n; ++k)
+            for (std::size_t i = 0; i < n; ++i)
+                if (reach[i][k]) for (std::size_t j = 0; j < n; ++j) if (reach[k][j]) reach[i][j] = 1;
+        std::vector<std::size_t> set(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            set[i] = i;
+            for (std::size_t j = 0; j < i; ++j) if (reach[i][j] && reach[j][i]) { set[i] = set[j]; break; }
+        }
+        std::vector<char> is_member(n, 0);
+        for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t j = 0; j < n; ++j) if (i != j && set[i] == set[j]) is_member[i] = 1;
+        std::vector<char> done(n, 0);
+        std::vector<const SharedInterval*> out;
+        member.clear();
+        while (out.size() < n) {
+            std::size_t pick = n;
+            for (std::size_t i = 0; i < n && pick == n; ++i) {
+                if (done[i] || set[i] != i) continue;
+                bool ready = true;
+                for (std::size_t j = 0; j < n && ready; ++j)
+                    if (set[j] == i)
+                        for (std::size_t k = 0; k < n; ++k) if (reach[j][k] && set[k] != i && !done[k]) { ready = false; break; }
+                if (ready) pick = i;
+            }
+            if (pick == n) break;   // cannot happen: the sets form an acyclic order
+            std::vector<std::size_t> mem;
+            for (std::size_t j = 0; j < n; ++j) if (set[j] == pick) mem.push_back(j);
+            std::sort(mem.begin(), mem.end(), [&](std::size_t a, std::size_t b) {
+                if (v[a]->node_id != v[b]->node_id) return v[a]->node_id < v[b]->node_id;
+                if (v[a]->secondary.way_id != v[b]->secondary.way_id) return v[a]->secondary.way_id < v[b]->secondary.way_id;
+                return a < b;
+            });
+            for (const auto j : mem) { done[j] = 1; out.push_back(v[j]); member.push_back(is_member[j]); }
+        }
+        return out;
+    }
+    // ROADS ruling V1: the parts each cycle member's rule 3 appended in the previous sweep. In the next sweep a member reads, before its
+    // rule 3, the parts of the members after it from the previous sweep (the ones before it have written theirs already); they are
+    // taken out again right after its rule 3.
+    struct CarryPart { std::size_t pos = 0; std::int64_t way = 0; std::int64_t band = -1; ProfilePart part; };
+    struct Sweep { const std::vector<CarryPart>* in = nullptr; std::vector<CarryPart> out; };
+
     ComponentProfile construct(const SurfaceComponent& c) const {
+        ComponentProfile cp = construct_pass(c, nullptr);
+        if (!cp.order_cycle || rules.order_max_sweeps < 1) return cp;
+        // ROADS ruling V1: whole sweeps until no knot value moves by order_converge_m between two sweeps
+        std::vector<CarryPart> carry;
+        ComponentProfile prev;
+        double change = std::numeric_limits<double>::infinity();
+        for (std::int32_t k = 1; k <= rules.order_max_sweeps; ++k) {
+            Sweep sw;
+            sw.in = &carry;
+            ComponentProfile now = construct_pass(c, &sw);
+            if (k > 1) change = profile_change(prev, now);
+            carry = std::move(sw.out);
+            prev = std::move(now);
+            prev.order_sweeps = static_cast<std::size_t>(k);
+            prev.order_change_m = k > 1 ? change : -1.0;
+            if (k > 1 && change < rules.order_converge_m) return prev;
+        }
+        cp.order_sweeps = prev.order_sweeps;
+        cp.order_change_m = prev.order_change_m;
+        return cp;   // not converged: fallback plan as before
+    }
+    // the largest change between two solves of one component: per part, |f_a - f_b| at every knot station of either (with equal knot
+    // stations, the largest knot value change); inf when the fallback, the ways or the part counts differ
+    static double profile_change(const ComponentProfile& a, const ComponentProfile& b) {
+        constexpr double inf = std::numeric_limits<double>::infinity();
+        if (a.fallback != b.fallback || a.ways.size() != b.ways.size()) return inf;
+        double m = 0;
+        const auto parts = [&](const std::vector<ProfilePart>& x, const std::vector<ProfilePart>& y) {
+            if (x.size() != y.size()) return false;
+            for (std::size_t i = 0; i < x.size(); ++i) {
+                for (const auto& k : x[i].f.knots) m = std::max(m, std::abs(k.v_m - y[i].f.at(k.s_m)));
+                for (const auto& k : y[i].f.knots) m = std::max(m, std::abs(x[i].f.at(k.s_m) - k.v_m));
+            }
+            return true;
+        };
+        for (std::size_t i = 0; i < a.ways.size(); ++i) {
+            const auto& wa = a.ways[i];
+            const auto& wb = b.ways[i];
+            if (wa.way_id != wb.way_id || wa.width.size() != wb.width.size() || !parts(wa.offset, wb.offset)) return inf;
+            for (std::size_t q = 0; q < wa.width.size(); ++q) if (!parts(wa.width[q], wb.width[q])) return inf;
+        }
+        return m;
+    }
+
+    ComponentProfile construct_pass(const SurfaceComponent& c, Sweep* sweep) const {
         ComponentProfile cp;
         cp.id = c.id;
         tl_begin_ends().clear();
@@ -1668,8 +1778,13 @@ struct LaneProfileSolver::Impl {
         // before the first read and is frozen from then on: no later rule 4, no later rule-3 part. A cycle in the order is fallback
         // `plan`.
         bool cycle = false;
-        const auto iv = order(intervals_of(c), &cycle);
-        if (cycle) { cp.order_cycle = true; cp.fallback = ProfileFallback::Plan; return cp; }
+        std::vector<char> member;
+        auto iv = order(intervals_of(c), &cycle);
+        if (cycle) {
+            cp.order_cycle = true;
+            if (!sweep) { cp.fallback = ProfileFallback::Plan; return cp; }
+            iv = cycle_order(intervals_of(c), member);
+        }
         std::vector<std::int64_t> frozen;
         const auto is_frozen = [&](std::int64_t w) { return std::binary_search(frozen.begin(), frozen.end(), w); };
         bool angle = false;
@@ -1695,7 +1810,7 @@ struct LaneProfileSolver::Impl {
                 }
             }
         };
-        for (const auto* si : iv) {
+        for (const auto* const& si : iv) {
             for (const auto& leg : si->primary_legs) {
                 if (is_frozen(leg.way_id)) continue;
                 const auto it = pr.find(leg.way_id);
@@ -1718,7 +1833,44 @@ struct LaneProfileSolver::Impl {
                     }
                 for (std::size_t i = 0; i < wp.offset.size(); ++i) read_snap.push_back({leg.way_id, -1, i, wp.offset[i].f});
             }
+            // ROADS ruling V1: a cycle member reads the later members' parts of the previous sweep, and its own appended parts are kept
+            // for the next sweep
+            const std::size_t pos = static_cast<std::size_t>(&si - iv.data());
+            const bool carried = sweep && pos < member.size() && member[pos];
+            std::vector<std::tuple<std::int64_t, std::int64_t, std::size_t>> injected;
+            std::map<std::int64_t, std::vector<std::size_t>> before;   // way -> part counts (offset, then each band)
+            if (carried) {
+                for (const auto& cpart : *sweep->in) {
+                    if (cpart.pos <= pos) continue;
+                    auto& wp = pr[cpart.way];
+                    if (cpart.band >= 0 && wp.width.size() <= static_cast<std::size_t>(cpart.band)) wp.width.resize(static_cast<std::size_t>(cpart.band) + 1);
+                    auto& vec = cpart.band < 0 ? wp.offset : wp.width[static_cast<std::size_t>(cpart.band)];
+                    injected.emplace_back(cpart.way, cpart.band, vec.size());
+                    vec.push_back(cpart.part);
+                }
+                for (const auto& [w, wp] : pr) {
+                    auto& cnt = before[w];
+                    cnt.push_back(wp.offset.size());
+                    for (const auto& b : wp.width) cnt.push_back(b.size());
+                }
+            }
             Rule3Out o = rule3(*si, c.ways, pr);
+            if (carried) {
+                for (auto& [w, wp] : pr) {
+                    const auto it = before.find(w);
+                    const std::vector<std::size_t> none;
+                    const auto& cnt = it == before.end() ? none : it->second;
+                    for (std::size_t i = cnt.empty() ? 0 : cnt[0]; i < wp.offset.size(); ++i) sweep->out.push_back({pos, w, -1, wp.offset[i]});
+                    for (std::size_t b = 0; b < wp.width.size(); ++b)
+                        for (std::size_t i = b + 1 < cnt.size() ? cnt[b + 1] : 0; i < wp.width[b].size(); ++i)
+                            sweep->out.push_back({pos, w, static_cast<std::int64_t>(b), wp.width[b][i]});
+                }
+                for (auto it = injected.rbegin(); it != injected.rend(); ++it) {
+                    auto& wp = pr[std::get<0>(*it)];
+                    auto& vec = std::get<1>(*it) < 0 ? wp.offset : wp.width[static_cast<std::size_t>(std::get<1>(*it))];
+                    vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(std::get<2>(*it)));
+                }
+            }
             (o.junction ? junction : placed).push_back(si);
             const double sh = static_cast<double>(way(si->secondary.way_id).cls->taper.shift_m_per_m);
             ComponentProfile::IntervalNote nt;

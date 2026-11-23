@@ -48,6 +48,7 @@
 #include "road_fixture.h"
 #include "g2m/layer/road_lane_profile.h"
 #include "g2m/layer/road_surface_plan.h"
+#include <sstream>
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
 #include <cmath>
@@ -73,6 +74,16 @@ RoadGraph graph_of(std::vector<std::pair<std::int64_t, std::pair<int, int>>> pts
         g.edges.push_back({w.osm_id, static_cast<std::uint32_t>(i - 1), w.node_ids[i - 1], w.node_ids[i]});
     return g;
 }
+RoadGraph graph_mm(std::vector<std::pair<std::int64_t, std::pair<int, int>>> pts, std::vector<RoadGraphWay> ways) {   // coordinates in mm
+    RoadGraph g;
+    for (const auto& [id, p] : pts) g.nodes.push_back({id, {p.first, p.second}});
+    std::sort(g.nodes.begin(), g.nodes.end(), [](const auto& a, const auto& b) { return a.osm_id < b.osm_id; });
+    std::sort(ways.begin(), ways.end(), [](const auto& a, const auto& b) { return a.osm_id < b.osm_id; });
+    g.ways = std::move(ways);
+    for (const auto& w : g.ways) for (std::size_t i = 1; i < w.node_ids.size(); ++i)
+        g.edges.push_back({w.osm_id, static_cast<std::uint32_t>(i - 1), w.node_ids[i - 1], w.node_ids[i]});
+    return g;
+}
 Tags oneway(int lanes, const char* hw = "trunk") { return {{"highway", hw}, {"oneway", "yes"}, {"lanes", std::to_string(lanes)}}; }
 
 // The profile of the component holding `way_id` (solve = construct + check).
@@ -80,12 +91,12 @@ struct Solved {
     ComponentProfile cp;
     std::vector<WayProfile> ways;
 };
-std::optional<Solved> solve_with(const RoadGraph& g, std::int64_t way_id) {
+std::optional<Solved> solve_with(const RoadGraph& g, std::int64_t way_id, const LaneProfileRules& rules = builtin_lane_profile_rules_de()) {
     const auto b = RoadReferenceBuilder::make(g);
     REQUIRE(b);
     const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
     const LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
-                                   builtin_lane_profile_rules_de(), plan);
+                                   rules, plan);
     for (std::size_t i = 0; i < plan.components.size(); ++i)
         if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), way_id)) {
             Solved s{solver.solve(i), {}};
@@ -1179,4 +1190,79 @@ TEST_CASE("U1 lane profile: facing ramps on one way join into one transition", "
     CHECK_FALSE(one.offset[0].transition);
     CHECK(one.scale_start < 1.0);
     CHECK(std::abs(one.offset[0].f.knots.back().s_m - (4.0 + 60.0 * one.scale_start)) < 1e-9);   // scaled as before
+}
+
+// ROADS ruling V1: two short links between two one-way carriageways, each leaving one and joining the other upstream of where the
+// other leaves - each merge interval's secondary walk runs back over its link onto the other carriageway, which is the other
+// interval's primary. A real layout (renumbered, local mm coordinates, layout tags only).
+namespace {
+RoadGraph v1_cycle_graph() {
+    return graph_mm({{1, {212650, -85996}}, {2, {209634, -84455}}, {3, {205606, -82508}}, {4, {141250, -55464}}, {5, {85782, -32387}}, {6, {47956, -16741}}, {7, {-82722, -46141}}, {8, {-79706, -51029}}, {9, {-60998, -81273}}, {10, {-63000, -108925}}, {11, {-63866, -122252}}, {12, {-63670, -142245}}, {13, {88076, -27630}}, {14, {143924, 45036}}, {15, {-29458, -19973}}, {16, {-20386, -18125}}, {17, {-11366, -17590}}, {18, {-3684, -17735}}, {19, {-862, -17941}}, {20, {10784, -18866}}, {21, {18236, -19822}}, {22, {27278, -21855}}, {23, {35608, -24673}}, {24, {54256, -32556}}, {25, {80530, -43664}}, {26, {129740, -64458}}, {27, {153802, -74630}}, {28, {206508, -96956}}, {29, {209790, -98299}}, {30, {-10784, 18866}}, {31, {-39024, 45608}}, {32, {-45604, 50151}}, {33, {-51596, 52966}}, {34, {-58270, 54985}}, {35, {-66624, 55991}}, {36, {-157010, 59087}}, {37, {-188132, 60473}}, {38, {-23478, -16005}}, {39, {-15114, -9295}}, {40, {-10738, -4706}}, {41, {-8416, -1396}}, {42, {-7668, 1524}}, {43, {-6804, 7312}}, {44, {-7042, 9593}}, {45, {-7926, 12523}}, {46, {-216496, -114493}}, {47, {-212012, -112251}}, {48, {-177220, -94424}}, {49, {-142428, -76663}}, {50, {-136582, -73685}}, {51, {-130140, -70387}}, {52, {-93454, -51626}}, {53, {44588, 49593}}, {54, {132986, 49170}}, {55, {166440, 45392}}, {56, {178314, 118651}}, {57, {56394, 108487}}, {58, {56124, 106587}}, {59, {55638, 84886}}, {60, {170678, 87230}}, {61, {15594, 83178}}, {62, {15564, 104726}}, {63, {107016, 113024}}, {64, {24496, -75054}}, {65, {-11378, -61799}}, {66, {-14674, -60589}}, {67, {-18472, -59588}}, {68, {-22670, -60508}}, {69, {-8574, -55755}}, {70, {14982, -63456}}, {71, {-78874, -133637}}, {72, {-71524, -88305}}, {73, {-70728, -86953}}, {74, {-67338, -84382}}, {75, {16682, -1000}}, {76, {10858, -1288}}, {77, {7858, -3238}}, {78, {6494, -5376}}, {79, {6038, -7452}}, {80, {5962, -10665}}, {81, {6852, -13561}}, {82, {-40988, -24808}}, {83, {-35408, -22239}}, {84, {12472, 1638}}, {85, {10546, 2750}}, {86, {6654, 5887}}, {87, {33282, -10594}}, {88, {23502, -5043}}, {89, {54278, -36070}}, {90, {54362, -48568}}, {91, {74354, -57481}}, {92, {79304, -46403}}},
+    {way(100, {1, 2, 3, 4, 5, 6}, {{"highway", "secondary"}, {"lanes", "1"}, {"oneway", "yes"}}),
+     way(101, {7, 8, 9, 10, 11, 12}, {{"highway", "residential"}}),
+     way(102, {5, 13, 14}, {{"highway", "residential"}}),
+     way(103, {15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29}, {{"highway", "secondary"}, {"lanes", "1"}, {"oneway", "yes"}}),
+     way(104, {30, 31, 32, 33, 34, 35, 36, 37}, {{"highway", "secondary"}, {"lanes", "2"}, {"oneway", "yes"}}),
+     way(105, {15, 38, 39, 40, 41, 42, 43, 44, 45, 30}, {{"highway", "secondary_link"}, {"lanes", "1"}, {"oneway", "yes"}}),
+     way(106, {46, 47, 48, 49, 50, 51, 52}, {{"embedded_rails:lanes", "tram|"}, {"highway", "secondary"}, {"lanes", "2"}, {"oneway", "yes"}}),
+     way(107, {53, 54, 14, 55}, {{"highway", "residential"}}),
+     way(108, {57, 58, 59, 60}, {{"access", "no"}, {"highway", "service"}}),
+     way(109, {61, 62, 57, 63, 56}, {{"access", "no"}, {"highway", "service"}}),
+     way(110, {64, 65, 66, 67, 68, 9}, {{"highway", "residential"}}),
+     way(111, {65, 69, 70}, {{"highway", "service"}, {"service", "parking_aisle"}}),
+     way(112, {71, 72, 73, 74, 9}, {{"highway", "service"}, {"service", "parking_aisle"}}),
+     way(113, {75, 76, 77, 78, 79, 80, 81, 20}, {{"highway", "secondary_link"}, {"lanes", "1"}, {"oneway", "yes"}}),
+     way(114, {7, 82, 83, 15}, {{"embedded_rails:lanes", "tram|"}, {"highway", "secondary"}, {"lanes", "2"}, {"oneway", "yes"}, {"turn:lanes", "left|through"}}),
+     way(115, {75, 84, 85, 86, 30}, {{"highway", "secondary"}, {"lanes", "1"}, {"oneway", "yes"}}),
+     way(116, {6, 87, 88, 75}, {{"highway", "secondary"}, {"lanes", "2"}, {"oneway", "yes"}, {"placement", "middle_of:2"}, {"turn:lanes", "reverse|through"}}),
+     way(117, {52, 7}, {{"highway", "secondary"}, {"lanes", "2"}, {"oneway", "yes"}}),
+     way(118, {24, 89, 90, 91, 92, 25}, {{"highway", "service"}})});
+}
+std::optional<Solved> v1_cycle_component(const LaneProfileRules& rules) {
+    const auto g = v1_cycle_graph();
+    for (const auto& w : g.ways)
+        if (auto s = solve_with(g, w.osm_id, rules); s && s->cp.order_cycle) return s;
+    return std::nullopt;
+}
+}  // namespace
+
+// Recorded sabotage (the first sweep accepted without the convergence test): 5 failures - sweeps 1 (needs 2..3), the one-sweep
+// case keeps fallback none, the zero-tolerance case stops at sweep 1 with fallback none.
+TEST_CASE("V1 lane profile: an interval-order cycle is solved by sweeps", "[layer][lane_profile][roads]") {
+    const auto& base = builtin_lane_profile_rules_de();
+    CHECK(base.order_converge_m == 0.005);
+    CHECK(base.order_max_sweeps == 4);
+    const auto s = v1_cycle_component(base);
+    REQUIRE(s);
+    CHECK(s->cp.fallback == ProfileFallback::None);
+    CHECK(s->cp.order_sweeps >= 2);
+    CHECK(s->cp.order_sweeps <= 3);
+    CHECK(s->cp.order_change_m >= 0.0);
+    CHECK(s->cp.order_change_m < base.order_converge_m);
+    const auto again = v1_cycle_component(base);   // determinism
+    REQUIRE(again);
+    CHECK(again->cp.order_sweeps == s->cp.order_sweeps);
+    REQUIRE(again->cp.ways.size() == s->cp.ways.size());
+    for (std::size_t i = 0; i < s->cp.ways.size(); ++i) CHECK(again->cp.ways[i].offset.size() == s->cp.ways[i].offset.size());
+
+    auto one = base;   // one sweep cannot show convergence: fallback plan
+    one.order_max_sweeps = 1;
+    const auto s1 = v1_cycle_component(one);
+    REQUIRE(s1);
+    CHECK(s1->cp.fallback == ProfileFallback::Plan);
+    CHECK(s1->cp.order_sweeps == 1);
+
+    auto never = base;   // a tolerance no change meets: every sweep runs, then fallback plan
+    never.order_converge_m = 0.0;
+    const auto sn = v1_cycle_component(never);
+    REQUIRE(sn);
+    CHECK(sn->cp.fallback == ProfileFallback::Plan);
+    CHECK(sn->cp.order_sweeps == static_cast<std::size_t>(never.order_max_sweeps));
+
+    auto off = base;   // no sweeps at all: the old fallback
+    off.order_max_sweeps = 0;
+    const auto s0 = v1_cycle_component(off);
+    REQUIRE(s0);
+    CHECK(s0->cp.fallback == ProfileFallback::Plan);
+    CHECK(s0->cp.order_sweeps == 0);
 }

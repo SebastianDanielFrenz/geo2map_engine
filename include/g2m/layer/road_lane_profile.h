@@ -50,6 +50,10 @@ struct LaneProfileRules {
     std::int32_t shared_fit_tol_mm = 0;  // rule 3 knot refinement: max |Hermite - target| a segment may keep (ruling Q-a)
     double junction_open_rate = 0;       // rule 3: an end whose free overlap opens faster than this (|g(0)| / L_ov) is a junction (ruling c)
     std::int32_t max_merge_rounds = 0;   // ROADS ruling J2b: merge-and-re-solve rounds of conflicting components before fallback plan
+    // ROADS ruling V1: a cycle in the interval order is solved by whole sweeps until no knot value moves by order_converge_m or more
+    // between two sweeps, at most order_max_sweeps sweeps; not converged -> fallback plan
+    double order_converge_m = 0;
+    std::int32_t order_max_sweeps = 0;
     ContentHash content_sha256{};
     friend bool operator==(const LaneProfileRules&, const LaneProfileRules&) = default;
 };
@@ -217,7 +221,9 @@ struct ComponentProfile {
     std::size_t intervals = 0;         // live shared intervals placed by rule 3
     bool fork_merge = false;           // the component holds a secondary end that is not a junction (ROADS ruling 4b)
     std::size_t junctions = 0;         // intervals whose outcome is junction
-    bool order_cycle = false;          // the interval dependency order has a cycle (fallback plan; ROADS ruling stale d_p)
+    bool order_cycle = false;          // the interval dependency order has a cycle (ROADS ruling stale d_p; solved by sweeps, ruling V1)
+    std::size_t order_sweeps = 0;      // ROADS ruling V1: sweeps run for a cycle (0: no cycle)
+    double order_change_m = -1;        // ROADS ruling V1: the largest knot value change of the last sweep (-1: none; inf: parts differ)
     std::size_t late_writes = 0;       // rule-3 / decay parts placed on a way already read as a primary (census only)
     std::size_t late_width_writes = 0;  // width parts changed after rule 3 read them on a secondary leg (census only; ROADS item 3)
     std::size_t late_offset_writes = 0; // offset parts changed after rule 3 read them on a secondary leg (census only, information)

@@ -47,6 +47,8 @@
     "shared_fit_tol_mm": { "value": 20, "source": "[assumed] ROADS R3 ruling Q-a, 2026-11-22: a rule-3 Hermite segment is split at its worst sample while it misses the target by more than this" },
     "junction_open_rate": { "value": 0.5, "source": "[assumed] ROADS R3 ruling (c), 2026-11-23: an end is a junction when its free facing overlap at the node closes faster than this, |g_free(0)| / L_ov (about 30 deg between the ways); slower ends are shared intervals" },
     "max_merge_rounds": { "value": 4, "source": "[assumed] ROADS ruling J2b, 2026-11-23: rounds of merging components whose live parts share stations of one way and re-solving them; still conflicting after this many rounds -> fallback plan" },
+    "order_converge_m": { "value": 0.005, "source": "[assumed] ROADS ruling V1, 2026-11-23: a cycle in the interval order is solved by whole sweeps; converged when no knot value moved by this much between two sweeps" },
+    "order_max_sweeps": { "value": 4, "source": "[assumed] ROADS ruling V1, 2026-11-23: sweeps of an interval-order cycle before fallback plan" },
     "shift_max_m_per_m": { "groups": [ { "highway": ["motorway", "trunk"], "value": 0.25 } ], "default": 0.333, "source": "[assumed] ROADS ruling K1, 2026-11-23: the I4 (i) hard limit on the offset-part slope outside shared-overlap stretches, 1:4 (motorway, trunk) / 1:3 (every other class incl. all *_link), a compressed-ramp tolerance pending a cited value; parts are still built at the class shift_m_per_m and rule 4 still compresses them" }
   }
 }

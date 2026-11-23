@@ -354,7 +354,8 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    is not compressed - I4 (i) against the K1 limit judges it - and the remaining ramps take the budget again without it.
    A rule-3 end ramp without data (smooth-step kind) joins as the Hermite of the same curve: road_smooth_step is quadratic
    on each half of a segment, so knots at its ends (slope 0) and its midpoint (half the rise, slope 2 x the secant)
-   reproduce it exactly. D0 >= L - D1 cannot occur here (rule 4 fails `length` first); one-ended ways and width parts are
+   reproduce it exactly (ROADS confirmed this reading of "an offset ramp part": the end ramps without data belong in; a
+   Hermite-only join cured none of the region cases). D0 >= L - D1 cannot occur here (rule 4 fails `length` first); one-ended ways and width parts are
    unchanged. Dependency: the two ends of a way are solved together only when they are in one component. J2b merges two
    components whose live part supports overlap on a way and solves them again, so facing ramps whose reaches overlap are
    always in one solve; ramps of two components that stay separate do not overlap and U1 does not apply to them.
@@ -376,8 +377,23 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    live intervals in dependency order: a primary before its secondaries, so a way that is secondary in one interval and
    primary in another comes after its own primary (its own interval first). A way's second rule 4 runs right before
    the first interval that reads it as a primary; from then on the way is frozen - no further rule 4 and, in a
-   well-ordered component, no further rule-3 part. Ways never read get their second rule 4 after rule 3. A cycle in
-   the order is the fallback `plan` (counted with the census field `order_cycle`; region box: 4 components). There is
+   well-ordered component, no further rule-3 part. Ways never read get their second rule 4 after rule 3.
+   **A cycle in the order is solved by sweeps (ROADS ruling V1, 2026-11-23).** The intervals that reach each other
+   through the dependencies form one cycle set (strongly connected, from the transitive closure of "primary legs of i
+   meet secondary legs of j"); sets run in dependency order, ties by their first member in plan order, and inside a set
+   by ascending node id (then secondary way id, then plan order) - a pure function of the plan, so deterministic. A
+   sweep is a whole construct pass in that order: the first member reads the free primary (no part of a later member
+   yet), each later one the fresh parts of the earlier ones; from sweep 2 on, a member also reads the parts the members
+   after it wrote in the previous sweep (taken out again right after its rule 3). Sweeps repeat until the largest change
+   of any knot value between two sweeps (every part, at the knot stations of both; a different fallback, way set or
+   part count counts as infinite) is below `order_converge_m` (0.005 m [assumed]), at most `order_max_sweeps` (4
+   [assumed]); not converged is the fallback `plan` as before. A component without a cycle runs one pass, bit-identical
+   to the order without sweeps. Census fields `order_cycle`, `order_sweeps`, `order_change_m`; region box: 5 cycle
+   components - four converge in 2 sweeps with change exactly 0: these cycles are nominal (the later member writes
+   nothing the earlier one reads); one is a real cycle, it drifts (2.54, 2.20, 1.95 m between sweeps, still 1.6 m after
+   12, no convergence with a higher cap) and stays `plan`. Cost: only cycle components run more than one pass (here 5
+   components, 2-4 passes); whole region census 135.9 / 144.6 s without, 145.9 / 144.5 s with sweeps - inside the run-to-run
+   noise. There is
    no second rule-4 pass over a primary after a secondary's d_p part has copied it. (The old order ran rule 4 once
    more over every way after all of rule 3: a primary's Relax ramp, squeezed by its own later data stretch, moved
    after the secondary's d_p part had copied the unsqueezed one - measured v_dp -1.28 against d_shift / cos -0.12.) (Stage 16's bug was the absence of this rule. Rejected: scaling every part by f - it steepens the
