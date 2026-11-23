@@ -324,7 +324,14 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    ramp-out after the last data knot and the rule-3 width tapers - share what is left of the way with one factor f per
    way: a knot at distance x from its end beyond that end's data stretch D moves to D + (x - D) f (slopes / f, so a
    Hermite keeps its curve); node values stay exact. Where the secondary chain ends, its last way carries the whole
-   ramp-out (never cut off at the way end) and rule 4 compresses it. The data stretches of the two ends overlapping, or
+   ramp-out (never cut off at the way end) and rule 4 compresses it. A chain stop ends the DATA, not the part (ROADS ruling
+   S2, 2026-11-23): when the overlap data reaches the chain end and the chain's last way continues beyond that station
+   (an at-grade or partner node mid-way; more than 1 m left, the chain samples being whole metres), the ramp-out is
+   placed on that way from there, rule 4 and K1 as above. When the way itself ends at the stop the ramp-out is dropped
+   as before (I2 fallback) at a node of degree >= 3; a plain two-way joint never stops the walk but by its limit or a
+   lane-link end and is only counted (census PN ramp_o / ramp_p). Region home-r1: 7 intervals placed on the same way,
+   2 components to none (the two I2 joints of ruling P4a), no other fallback moved; the stop node is no component node,
+   so no I2 joint reads the offset there. The data stretches of the two ends overlapping, or
    nothing left for a ramp with a nonzero amount, is the fallback `length` (counted separately); I4 (i) judges the
    scaled ramps. Called after rule 2 and once more per way when its profile is final (below). Every probe that reads
    a neighbour's boundary uses the served lengths.

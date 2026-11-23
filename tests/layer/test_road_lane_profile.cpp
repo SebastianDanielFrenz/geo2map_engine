@@ -29,6 +29,9 @@
 // ROADS ruling S1, 2026-11-23 (the shear on served stations):
 //   SA32 the shear sampled at the part-knot midpoints again (analytic Hermite slope)   -> SH1 fails (the 0.95 m secant step with a
 //        1.4 midpoint slope falls back)
+// ROADS ruling S2, 2026-11-23 (a chain stop ends the data, not the part):
+//   SA33 the old overrun condition (ddata < leg.to_m) - no ramp-out when the data reaches a chain stop mid-way along the way
+//                                                                                    -> S2 fails (the value is held to the way end)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -943,4 +946,32 @@ TEST_CASE("SH1 lane profile: the shear is measured on the served stations (ROADS
     CAPTURE(fail_shear, fail_peak);
     CHECK(std::abs(fail_shear - 1.1) < 1e-9);
     CHECK(fail_shear > limit);
+}
+
+// ROADS ruling S2 (2026-11-23): a chain stop ends the DATA, not the part. The branch way 12 passes an at-grade crossing (ways 17/18)
+// 20 m out, where the plan's secondary chain stops while the shared overlap still runs: the overlap data ends at the chain end. The
+// ramp-out is placed on way 12 beyond the crossing and the offset returns to 0 before the way end (before: it was dropped and the
+// rule-3 value held to the way end).
+TEST_CASE("S2 lane profile: the ramp-out continues on the same way beyond an at-grade chain stop", "[layer][lane_profile][roads]") {
+    const Tags cross{{"highway", "primary"}, {"lanes", "2"}};
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -80}}, {5, {20, -4}}, {7, {20, -100}}, {8, {20, 100}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5, 4}, oneway(1, "trunk_link")),
+         way(17, {7, 5}, cross), way(18, {5, 8}, cross)});
+    const auto s = solve_with(g, 12);
+    REQUIRE(s);
+    const auto* n = note_of(s->cp, 2, 12);
+    REQUIRE(n);
+    CAPTURE(n->ramp_o, n->ramp_p, n->d_last_loc, n->push_loc, n->junction);
+    CHECK_FALSE(n->junction);
+    CHECK((n->ramp_o == 1 || n->ramp_p == 1));
+    const WayProfile* w = nullptr;
+    for (const auto& x : s->cp.ways) if (x.way_id == 12) w = &x;
+    REQUIRE(w);
+    double v_stop = 0, v_end = w->offset_m(w->length_m), beyond = -1;
+    for (double st = 0; st <= w->length_m; st += 0.5) if (st <= 20.5) v_stop = w->offset_m(st);
+    for (const auto& p : w->offset) if (p.rule == ProfileRule::Secondary) for (const auto& k : p.f.knots) beyond = std::max(beyond, k.s_m);
+    CAPTURE(v_stop, v_end, beyond, w->length_m, profile_fallback_name(s->cp.fallback));
+    CHECK(std::abs(v_stop) > 0.01);     // the data reaches the crossing with a nonzero shift
+    CHECK(beyond > 21.0);               // a knot beyond the chain stop on the same way
+    CHECK(std::abs(v_end) < 1e-9);      // the ramp-out returns to 0 before the way end
 }
