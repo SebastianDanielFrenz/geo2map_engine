@@ -219,6 +219,13 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    - c_s(s) = d_p(s') while g_free(s) >= 0, except the ramp-out of the residual at d_last' (below), which rounds the
      tangent change at the gore tip outward and never adds overlap,
    d_p the primary facing edge's shift from its free position at the projected station s'.
+   Why the d_p tail runs past the overlap (ROADS ruling L3, 2026-11-23): g_free is measured against the FREE primary edge, so
+   g_free >= 0 does not mean the solved surfaces are apart while d_p != 0; the tail keeps the facing gap (I1) and the nose gap
+   (I5) at their free values. Rejected (L3): end the d_p data at d_last' like the overlap part and ramp out from there. On the
+   region (home-2026-09r1, against 67b7f86) it passed all 19 I4 tail cases and removed the 1 m sampling stairs, but 7 components
+   paid for it: where d_p moves the primary edge toward the secondary the surfaces overlap (I1: 2), where it moves it away the nose
+   gap becomes 3 - d_shift (I5: 3), one ramp-out was cut by the way end (I4), one new merge failed I2; fm I4 25 -> 14, I1 7 -> 9,
+   I5 24 -> 28, I2 15 -> 16, fm fallback 16.28 % -> 15.75 %.
    **Angle limit (ROADS ruling 4, 2026-11-22):**
    - (a) when c(0) comes from linked lanes, the node sample is left out of the angle test and of -g/cos (the link
      fixes c(0));
