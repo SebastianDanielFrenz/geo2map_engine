@@ -587,3 +587,72 @@ TEST_CASE("S1 lane profile: a secondary's width ramp read by rule 3 is not squee
     CHECK(std::abs(before) <= tol + 1e-9);
     CHECK(std::abs(after) <= tol + 1e-9);
 }
+
+TEST_CASE("J2b lane profile: a part's live support is its knot span, widened to the way end on a side holding a value (ROADS ruling J2b)", "[layer][lane_profile][roads]") {
+    const auto part = [](std::vector<std::pair<double, double>> sv) {
+        ProfilePart p;
+        for (const auto& [s, v] : sv) p.f.knots.push_back({s, v, 0});
+        return p;
+    };
+    double lo = -1, hi = -1;
+    CHECK_FALSE(profile_part_support(part({{0, 0}, {30, 0}}), 100, lo, hi));        // all zero: not live
+    REQUIRE(profile_part_support(part({{10, 0}, {40, 1.5}, {60, 0}}), 100, lo, hi));  // inner bump: the knot span
+    CHECK(lo == 10);
+    CHECK(hi == 60);
+    REQUIRE(profile_part_support(part({{0, 2}, {25, 0}}), 100, lo, hi));              // a ramp-out from station 0
+    CHECK(lo == 0);
+    CHECK(hi == 25);
+    REQUIRE(profile_part_support(part({{70, 0}, {90, -1}}), 100, lo, hi));            // holds a value at its far end: to the way end
+    CHECK(lo == 70);
+    CHECK(hi == 100);
+    REQUIRE(profile_part_support(part({{-5, 0}, {120, 0.4}}), 100, lo, hi));          // stations clamped to the way
+    CHECK(lo == 0);
+    CHECK(hi == 100);
+}
+
+TEST_CASE("J2b lane profile: a partition without conflicts solves each component once, unchanged (ROADS ruling J2b)", "[layer][lane_profile][roads]") {
+    // a fork (trunk_link off a 3 -> 2 trunk) and, L m on, a merge (trunk_link onto a 2 -> 3 trunk): one plan component per junction
+    // area plus the two link tails; the parts on the shared trunk way stay within each component's claim
+    for (const int L : {30, 100, 250}) {
+        DYNAMIC_SECTION("L " << L) {
+            const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {5, {L, 0}}, {3, {L + 900, 0}}, {20, {20, -14}}, {4, {45, -40}}, {6, {45, -150}},
+                                     {30, {L - 20, -14}}, {31, {L - 45, -40}}, {32, {L - 45, -150}}},
+                {way(11, {1, 2}, oneway(3)), way(10, {2, 5}, oneway(2)), way(15, {5, 3}, oneway(3)), way(12, {2, 20, 4}, oneway(1, "trunk_link")),
+                 way(14, {4, 6}, oneway(1, "trunk_link")), way(16, {31, 30, 5}, oneway(1, "trunk_link")), way(17, {32, 31}, oneway(1, "trunk_link"))});
+            const auto b = RoadReferenceBuilder::make(g);
+            REQUIRE(b);
+            const auto sr = builtin_surface_plan_rules_de();
+            const auto lr = builtin_lane_profile_rules_de();
+            const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), sr);
+            const LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), sr, lr, plan);
+            const auto mp = solve_components(solver, plan, sr, lr);
+            CHECK(mp.rounds == 0);
+            CHECK(mp.unresolved == 0);
+            CHECK(mp.parts_overlap_across_components == 0);
+            REQUIRE(mp.components.size() == plan.components.size());
+            REQUIRE(mp.profiles.size() == plan.components.size());
+            for (std::size_t i = 0; i < plan.components.size(); ++i) {
+                INFO("component " << i);
+                CHECK(mp.components[i].ways == plan.components[i].ways);
+                CHECK(mp.merge_round[i] == 0);
+                const auto one = solver.solve(i);
+                CHECK(mp.profiles[i].fallback == one.fallback);
+                CHECK(mp.profiles[i].ways == one.ways);
+            }
+            if (L == 100) {   // the shared trunk way 10 holds live parts of two components, apart
+                std::size_t holders = 0;
+                for (const auto& p : mp.profiles)
+                    for (const auto& w : p.ways)
+                        if (w.way_id == 10) {
+                            double lo = 0, hi = 0;
+                            bool live = false;
+                            for (const auto& part : w.offset) live = live || profile_part_support(part, w.length_m, lo, hi);
+                            for (const auto& band : w.width) for (const auto& part : band) live = live || profile_part_support(part, w.length_m, lo, hi);
+                            if (live) ++holders;
+                        }
+                CHECK(holders == 2);
+            }
+        }
+    }
+}
+

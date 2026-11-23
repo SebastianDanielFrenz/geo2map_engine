@@ -34,6 +34,7 @@ struct LaneProfileRules {
     double shared_knot_min_step_m = 0;   // rule 3 knot refinement: the target sample step and the smallest knot spacing (ruling Q-a)
     std::int32_t shared_fit_tol_mm = 0;  // rule 3 knot refinement: max |Hermite - target| a segment may keep (ruling Q-a)
     double junction_open_rate = 0;       // rule 3: an end whose free overlap opens faster than this (|g(0)| / L_ov) is a junction (ruling c)
+    std::int32_t max_merge_rounds = 0;   // ROADS ruling J2b: merge-and-re-solve rounds of conflicting components before fallback plan
     ContentHash content_sha256{};
     friend bool operator==(const LaneProfileRules&, const LaneProfileRules&) = default;
 };
@@ -230,6 +231,9 @@ struct ComponentProfile {
         // census only: the last g_free < 0 nose_step_m sample, the located d_last' (the data end of the overlap part) and the overlap
         // part's value at each (the ramp-out start on the coarse sample, and as built)
         double d_last_coarse = -1, d_last_loc = -1, push_coarse = 0, push_loc = 0;
+        // census only (ROADS J2): the largest free overlap -g_free over the valid nose_step_m samples with g_free < 0, the chain
+        // distance where the overlap part's ramp-out ends and where the d_p part's ends, that part's last data value
+        double g_max = 0, fo_end = 0, fp_end = 0, fp_v = 0;
     };
     std::vector<IntervalNote> notes;
     // One per secondary way a shared-overlap stretch lies on (ascending node, interval way, way, s_lo). Shear figures filled by check.
@@ -262,6 +266,8 @@ public:
     InvariantReport check(std::size_t index, ComponentProfile& profile) const;
     // construct + check; a failing invariant sets fallback to its reason.
     ComponentProfile solve(std::size_t index) const;
+    // the same for any component of the plan's graph (ROADS ruling J2b: a merged component)
+    ComponentProfile solve(const SurfaceComponent& component) const;
     // census only: fill ProfileLanding::trace (costly; off by default)
     void set_trace(bool on);
     // R5 serving (design 2.3 / 2.7): the way's boundaries from `p` (the free cross-section when null) with the facing non-counted
@@ -274,4 +280,26 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// ROADS ruling J2b (design 2.5): the claims are a free estimate that decides the first partition. After placement, two components
+// conflict when parts of both are live on the same way over overlapping station intervals (a part's support: its knot span, widened
+// to the way end on a side where it holds a nonzero value). The conflicting components of a round are merged (union-find over the
+// round: the result does not depend on order; a merged component is the union of ways and nodes, its id the smallest member id,
+// its extent the union bbox's diagonal) and re-solved; repeated to a fixed point, at most max_merge_rounds rounds. A merged
+// component over component_max_ways / component_max_extent_m takes the fallback plan (over_ways / over_extent, as in the plan); a
+// component still conflicting after the cap takes the fallback plan. Both components of a conflict contain the way (parts are only
+// placed on a component's own ways), so every tile that holds the way discovers both.
+struct MergedProfiles {
+    std::vector<SurfaceComponent> components;   // the final partition, ascending id
+    std::vector<ComponentProfile> profiles;     // parallel to components
+    std::vector<std::int32_t> merge_round;      // parallel: 0 an original component, k the round it was merged in
+    std::vector<std::size_t> merged_per_round;  // per round: the number of components merged away (members of a merge)
+    std::int32_t rounds = 0;                    // rounds that found a conflict
+    std::size_t unresolved = 0;                 // components still conflicting after the cap (fallback plan)
+    std::size_t parts_overlap_across_components = 0;   // after the fixed point: way stretches live in two components (must be 0)
+};
+// The live support [lo, hi] of a profile part on a way of length `len`; false when every knot is 0.
+bool profile_part_support(const ProfilePart& part, double len, double& lo, double& hi);
+MergedProfiles solve_components(const LaneProfileSolver& solver, const SurfacePlan& plan, const SurfacePlanRules& surface_rules,
+                                const LaneProfileRules& rules);
 } // namespace g2m

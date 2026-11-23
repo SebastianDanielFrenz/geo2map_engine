@@ -394,6 +394,26 @@ dependency must have a bounded, tile-independent extent.
   census window, takes the fallback as a whole and is counted (`over_ways`, `over_extent`, `truncated`); the bounds are
   not changed to fit it. Because the component is a property of the graph, every tile that touches it computes the same
   component and the same result, provided its dependency ring covers `component_max_extent_m` plus the profile margins.
+- **Merge rounds (ROADS ruling J2b, 2026-11-23).** The claims (2.4) are a free estimate that decides the first
+  partition; a rule-3 ramp-out or d_p part can reach past them. After placement two components conflict when live
+  parts of both (a part is live where its knot span holds a nonzero value, widened to the way end on such a side)
+  overlap in station on one way; only components without a fallback count (a failed component is built from plain
+  ribbons, its parts are never served). The conflicting components of a round are merged by union-find (the result
+  does not depend on order; the merged component is the union of ways and nodes, its id the smallest member id, its
+  extent the union bounding box's diagonal) and re-solved, to a fixed point, at most `profile.max_merge_rounds`
+  (4) rounds. A merged component over `component_max_ways` / `component_max_extent_m` takes the fallback (`over_ways` /
+  `over_extent`); a component still conflicting after the cap takes the fallback `plan`. Census:
+  `parts_overlap_across_components` must be 0. Tile determinism: parts are placed only on a component's own ways, so
+  every tile holding the way holds both components; the ring has to reach the merged component (R5: one more walk
+  per round). Region (home-2026-09r1): 16 components merged into 8 in round 1, fixed point after one round, none
+  unresolved, largest component 55 ways before and after, components with >= 10 ways 50 before and after, plan 6,
+  I2 69 -> 70, I4 108 -> 109, largest merged extent 547 m.
+  Rejected (ruling J2b): a rule-3 claim bound from free geometry, (d_last coarse + 5) + max(2 G shift_m_per_m, 5)
+  with G the largest free overlap: it held the overlap part in 841 of 842 intervals but was 21x the real ramp-out at
+  the median (p90 69.5x), took the largest component from 55 to 128 ways, components with >= 10 ways from 50 to 98,
+  plan from 6 to 16 and I1 from 27 to 32; the d_p part has no free bound. Also rejected: the tighter bound from the
+  push at the last overlapping sample (3.7x at the median, but it reads the solve, so it is no claim, and missed 2
+  intervals by 1.77 m).
 - **Ring discovery is R5 work.** A tile finds its components by walking the surface graph from the ways it holds,
   through nodes and unanchored ways, out to `component_max_extent_m`, as extra discovery stages of the same form as the
   tunnel walk. R3 solves components on a whole-region graph (census) and does not need the walk; R5 adds it with the

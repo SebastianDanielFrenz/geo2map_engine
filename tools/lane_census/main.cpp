@@ -429,9 +429,33 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
     struct BoWay { std::size_t nb = 0; double len = 0; std::size_t fc = 0, lc = 0; std::vector<float> b; std::vector<char> ok; };
     std::map<std::int64_t, BoWay> bo_ways;
     std::set<std::pair<std::int64_t, std::int64_t>> bo_landed;
-    for (std::size_t i = 0; i < plan.components.size(); ++i) {
-        const auto& c = plan.components[i];
-        const ComponentProfile cp = solver.solve(i);
+    // ROADS ruling J2b: the final partition after merging conflicting components
+    const MergedProfiles mp = solve_components(solver, plan, sr, pr);
+    {
+        std::map<std::int32_t, std::size_t> hist;
+        std::size_t largest = 0, ge10 = 0;
+        for (std::size_t i = 0; i < mp.components.size(); ++i) {
+            ++hist[mp.merge_round[i]];
+            largest = std::max(largest, mp.components[i].ways.size());
+            if (mp.components[i].ways.size() >= 10) ++ge10;
+        }
+        std::printf("MRG components %zu rounds %d unresolved %zu parts_overlap_across_components %zu largest %zu ge10 %zu merged_per_round",
+                    mp.components.size(), mp.rounds, mp.unresolved, mp.parts_overlap_across_components, largest, ge10);
+        for (const auto n : mp.merged_per_round) std::printf(" %zu", n);
+        std::printf(" final_by_round");
+        for (const auto& [r, n] : hist) std::printf(" %d:%zu", r, n);
+        std::printf("\n");
+        for (std::size_t i = 0; i < mp.components.size(); ++i)
+            if (mp.merge_round[i] > 0) {
+                std::printf("MRC %lld round %d ways %zu extent %.1f fallback %s nodes", static_cast<long long>(mp.components[i].id), mp.merge_round[i],
+                            mp.components[i].ways.size(), mp.components[i].extent_m, profile_fallback_name(mp.profiles[i].fallback));
+                for (const auto n : mp.components[i].nodes) std::printf(" %lld", static_cast<long long>(n));
+                std::printf("\n");
+            }
+    }
+    for (std::size_t i = 0; i < mp.components.size(); ++i) {
+        const auto& c = mp.components[i];
+        const ComponentProfile& cp = mp.profiles[i];
         const auto& r = cp.report;
         if (!cp.ways.empty()) {   // ROADS ruling Q2 (census): served boundaries for the band-overlap count
             const std::vector<std::int64_t> closed_bo = solver.junction_nodes(cp);
@@ -628,6 +652,11 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     std::printf("PT2 %lld %lld %lld %.2f %.2f %d %.4f %.4f %.4f %.4f %.3f %.4f %d %.4f %.4f %.4f %.4f %.1f %.1f\n", static_cast<long long>(c.id),
                                 static_cast<long long>(l.node_id), static_cast<long long>(l.secondary_way), ts.dd, ts.s, ts.valid ? 1 : 0, ts.g_free, ts.g_cur,
                                 ts.g_solved, ts.d_shift, ts.a_sol, ts.cos_theta, ts.parts, ts.v[0], ts.dv[0], ts.v[1], ts.dv[1], l.trace_d_last_m, l.trace_d_lo_m);
+        if (g_dump_components.count(c.id))   // PE component way length start_node end_node (I4 census: the chain room)
+            for (const auto& p : cp.ways)
+                if (const auto* rw = way_at(p.way_id); rw && !rw->node_ids.empty())
+                    std::printf("PE %lld %lld %.2f %lld %lld\n", static_cast<long long>(c.id), static_cast<long long>(p.way_id), p.length_m,
+                                static_cast<long long>(rw->node_ids.front()), static_cast<long long>(rw->node_ids.back()));
         if (g_dump_components.count(c.id))
             for (const auto& p : cp.ways)
                 for (std::size_t q = 0; q < p.offset.size(); ++q) {
@@ -686,11 +715,11 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             const std::string r1 = lane_graph_class_name(match_node_lanes(*builder, nt.node_id, rr, lg));
             int sec_dir = 9, n_arms = 0, single = -1;
             arm_info(nt.node_id, nt.secondary_way, sec_dir, n_arms, single);
-            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f %.4f %.1f %.1f %.4f %.4f %d %d %d\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
+            std::printf("PN %lld %lld %lld %d %.5f %.5f %d %.1f %d %.5f %d %.5f %.5f %d %d %s %s %.4f %.3f %.5f %.4f %.1f %.1f %.4f %.4f %d %d %d %.4f %.2f %.2f %.4f\n", static_cast<long long>(c.id), static_cast<long long>(nt.node_id),
                         static_cast<long long>(nt.secondary_way), nt.clamped ? 1 : 0, nt.need_rate, nt.class_rate, nt.node_target ? 1 : 0,
                         nt.overlap_m, nt.cos_node_valid ? 1 : 0, nt.cos_node, nt.cos_last_valid ? 1 : 0, nt.cos_last, nt.min_cos, nt.angle ? 1 : 0,
                         nt.junction ? 1 : 0, r1.c_str(), sw ? tag_of(*sw, "highway").c_str() : "?", nt.g_free0, nt.open_m, nt.open_rate, nt.g_free_mean,
-                        nt.d_last_coarse, nt.d_last_loc, nt.push_coarse, nt.push_loc, sec_dir, n_arms, single);
+                        nt.d_last_coarse, nt.d_last_loc, nt.push_coarse, nt.push_loc, sec_dir, n_arms, single, nt.g_max, nt.fo_end, nt.fp_end, nt.fp_v);
         }
         for (const auto& ss : cp.stretches) {
             const auto* sw = way_at(ss.way_id);

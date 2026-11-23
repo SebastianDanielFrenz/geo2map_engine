@@ -56,7 +56,7 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
     const auto* p = rd.field(j, "root", "profile"); if (!p) return fail();
     if (!rd.keys(*p, "profile", {"max_shift_per_m", "min_lane_mm", "max_lane_mm", "overlap_tol_mm", "continuity_tol_mm", "max_knots",
                                     "shared_min_cos", "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm",
-                                    "junction_open_rate"})) return fail();
+                                    "junction_open_rate", "max_merge_rounds"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
@@ -66,7 +66,8 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
         !real_entry(rd, *p, "max_shared_shift_per_m", 0.001, 100.0, r.max_shared_shift_per_m) ||
         !real_entry(rd, *p, "shared_knot_min_step_m", 0.05, 100.0, r.shared_knot_min_step_m) ||
         !int_entry(rd, *p, "shared_fit_tol_mm", 1, 5000, r.shared_fit_tol_mm) ||
-        !real_entry(rd, *p, "junction_open_rate", 0.001, 100.0, r.junction_open_rate))
+        !real_entry(rd, *p, "junction_open_rate", 0.001, 100.0, r.junction_open_rate) ||
+        !int_entry(rd, *p, "max_merge_rounds", 0, 100, r.max_merge_rounds))
         return fail();
     if (r.min_lane_mm > r.max_lane_mm) { rd.fail("profile: min_lane_mm <= max_lane_mm required"); return fail(); }
     r.content_sha256 = Sha256::of(bytes);
@@ -1006,6 +1007,7 @@ struct LaneProfileSolver::Impl {
         double g_free_mean = 0;            // census: the mean free gap over the valid samples up to the open end
         double d_last_coarse = -1, d_last_loc = -1;   // census: the last g_free < 0 nose_step_m sample and the located d_last'
         double push_coarse = 0, push_loc = 0;          // census: the overlap part at those two stations (the ramp-out start)
+        double g_max = 0, fo_end = 0, fp_end = 0, fp_v = 0;   // census (ROADS J2), see IntervalNote
         std::vector<ComponentProfile::SharedStretch> stretches;
     };
     // Rule 3 for one live interval (design 2.4, ruling A). At every sample d (nose_step_m apart, node to open end) with the free facing
@@ -1126,6 +1128,7 @@ struct LaneProfileSolver::Impl {
                     if (dd == 0.0) node_angle = ga.cos_theta < min_cos;
                     if (d_first < 0) d_first = dd;
                     d_last = dd;
+                    out.g_max = std::max(out.g_max, -ga.g_free);
                     out.cos_last = ga.cos_theta;
                     out.cos_last_valid = true;
                     out.min_cos = std::min(out.min_cos, ga.cos_theta);
@@ -1268,6 +1271,9 @@ struct LaneProfileSolver::Impl {
         const KnotFunction Fo = build(vo, fo, d1, 0.0, true);
         const KnotFunction Fp = build(vp, fp, ds.back(), p_slope0, false);
         if (Fo.knots.size() >= 2) out.push_loc = Fo.knots[Fo.knots.size() - 2].v_m;
+        if (!Fo.knots.empty()) out.fo_end = Fo.knots.back().s_m;
+        if (!Fp.knots.empty()) out.fp_end = Fp.knots.back().s_m;
+        if (Fp.knots.size() >= 2) out.fp_v = Fp.knots[Fp.knots.size() - 2].v_m;
         if (d_last >= 0) { out.d_lo = std::max(0.0, d_first - step); out.d_hi = d_last_loc; }
         // distribute onto the legs
         const auto distribute = [&](const KnotFunction& F) {
@@ -1406,8 +1412,7 @@ struct LaneProfileSolver::Impl {
         return out;
     }
 
-    ComponentProfile construct(std::size_t index) const {
-        const SurfaceComponent& c = plan.components[index];
+    ComponentProfile construct(const SurfaceComponent& c) const {
         ComponentProfile cp;
         cp.id = c.id;
         tl_begin_ends().clear();
@@ -1517,6 +1522,7 @@ struct LaneProfileSolver::Impl {
             nt.junction = o.junction;
             nt.g_free0 = o.g_free0; nt.open_m = o.open_m; nt.open_rate = o.open_rate; nt.g_free_mean = o.g_free_mean;
             nt.d_last_coarse = o.d_last_coarse; nt.d_last_loc = o.d_last_loc; nt.push_coarse = o.push_coarse; nt.push_loc = o.push_loc;
+            nt.g_max = o.g_max; nt.fo_end = o.fo_end; nt.fp_end = o.fp_end; nt.fp_v = o.fp_v;
             if (o.angle) angle = true;
             cp.notes.push_back(nt);
             for (auto& x : o.stretches) cp.stretches.push_back(x);
@@ -1632,11 +1638,10 @@ struct LaneProfileSolver::Impl {
         return true;
     }
 
-    InvariantReport check(std::size_t index, ComponentProfile& cp) const {
+    InvariantReport check(const SurfaceComponent& c, ComponentProfile& cp) const {
         InvariantReport r;
         cp.landings.clear();
         if (cp.fallback == ProfileFallback::Plan || cp.fallback == ProfileFallback::Geometry) { r.reason = cp.fallback; return r; }
-        const SurfaceComponent& c = plan.components[index];
         Profiles pr;
         for (const auto& p : cp.ways) pr.emplace(p.way_id, p);
         Worst wr{r};
@@ -2166,18 +2171,134 @@ LaneProfileSolver::LaneProfileSolver(const RoadReferenceBuilder& builder, const 
                                      const SurfacePlanRules& surface_rules, const LaneProfileRules& rules, const SurfacePlan& plan)
     : impl_(std::make_unique<Impl>(builder, road_rules, lg_rules, surface_rules, rules, plan)) {}
 LaneProfileSolver::~LaneProfileSolver() = default;
-ComponentProfile LaneProfileSolver::construct(std::size_t index) const { return impl_->construct(index); }
+ComponentProfile LaneProfileSolver::construct(std::size_t index) const { return impl_->construct(impl_->plan.components[index]); }
 bool LaneProfileSolver::served_boundaries(std::int64_t way_id, const WayProfile* p, const std::vector<std::int64_t>& closed, double s,
                                           std::span<double> out) const {
     return impl_->served(way_id, p, closed, s, out);
 }
 std::vector<std::int64_t> LaneProfileSolver::junction_nodes(const ComponentProfile& profile) const { return impl_->junction_nodes(profile); }
 void LaneProfileSolver::set_trace(bool on) { impl_->trace = on; }
-InvariantReport LaneProfileSolver::check(std::size_t index, ComponentProfile& profile) const { return impl_->check(index, profile); }
-ComponentProfile LaneProfileSolver::solve(std::size_t index) const {
-    ComponentProfile cp = impl_->construct(index);
-    cp.report = impl_->check(index, cp);
+InvariantReport LaneProfileSolver::check(std::size_t index, ComponentProfile& profile) const {
+    return impl_->check(impl_->plan.components[index], profile);
+}
+ComponentProfile LaneProfileSolver::solve(std::size_t index) const { return solve(impl_->plan.components[index]); }
+ComponentProfile LaneProfileSolver::solve(const SurfaceComponent& c) const {
+    ComponentProfile cp = impl_->construct(c);
+    cp.report = impl_->check(c, cp);
     if (cp.fallback == ProfileFallback::None) cp.fallback = cp.report.reason;
     return cp;
+}
+bool profile_part_support(const ProfilePart& part, double len, double& lo, double& hi) {
+    const auto& k = part.f.knots;
+    bool any = false;
+    for (const auto& x : k) if (x.v_m != 0.0) any = true;
+    if (!any) return false;
+    lo = k.front().v_m != 0.0 ? 0.0 : std::clamp(k.front().s_m, 0.0, len);
+    hi = k.back().v_m != 0.0 ? len : std::clamp(k.back().s_m, 0.0, len);
+    return hi > lo;
+}
+
+namespace {
+struct Live { std::size_t comp; double lo, hi; };
+// way id -> the live supports of every component without a fallback, ascending (comp, lo)
+std::map<std::int64_t, std::vector<Live>> live_supports(const std::vector<ComponentProfile>& profiles) {
+    std::map<std::int64_t, std::vector<Live>> m;
+    for (std::size_t i = 0; i < profiles.size(); ++i) {
+        if (profiles[i].fallback != ProfileFallback::None) continue;
+        for (const auto& w : profiles[i].ways) {
+            double lo = 0, hi = 0;
+            for (const auto& part : w.offset) if (profile_part_support(part, w.length_m, lo, hi)) m[w.way_id].push_back({i, lo, hi});
+            for (const auto& band : w.width)
+                for (const auto& part : band) if (profile_part_support(part, w.length_m, lo, hi)) m[w.way_id].push_back({i, lo, hi});
+        }
+    }
+    return m;
+}
+std::size_t uf_find(std::vector<std::size_t>& p, std::size_t x) {
+    while (p[x] != x) { p[x] = p[p[x]]; x = p[x]; }
+    return x;
+}
+} // namespace
+
+MergedProfiles solve_components(const LaneProfileSolver& solver, const SurfacePlan& plan, const SurfacePlanRules& sr, const LaneProfileRules& rules) {
+    MergedProfiles out;
+    out.components = plan.components;
+    out.profiles.reserve(plan.components.size());
+    for (std::size_t i = 0; i < plan.components.size(); ++i) out.profiles.push_back(solver.solve(i));
+    out.merge_round.assign(out.components.size(), 0);
+    for (std::int32_t round = 1;; ++round) {
+        // conflicts: two components live over overlapping stations of one way
+        std::vector<std::size_t> par(out.components.size());
+        for (std::size_t i = 0; i < par.size(); ++i) par[i] = i;
+        bool any = false;
+        for (const auto& [way, v] : live_supports(out.profiles))
+            for (std::size_t a = 0; a < v.size(); ++a)
+                for (std::size_t b = a + 1; b < v.size(); ++b)
+                    if (v[a].comp != v[b].comp && v[a].lo < v[b].hi && v[b].lo < v[a].hi) {
+                        any = true;
+                        const std::size_t ra = uf_find(par, v[a].comp), rb = uf_find(par, v[b].comp);
+                        if (ra != rb) par[std::max(ra, rb)] = std::min(ra, rb);
+                    }
+        if (!any) break;
+        ++out.rounds;
+        std::map<std::size_t, std::vector<std::size_t>> groups;
+        for (std::size_t i = 0; i < par.size(); ++i) groups[uf_find(par, i)].push_back(i);
+        if (round > rules.max_merge_rounds) {   // still conflicting after the cap: every conflicting component takes the plan fallback
+            for (const auto& [root, mem] : groups) {
+                if (mem.size() < 2) continue;
+                for (const auto i : mem) { out.profiles[i].fallback = ProfileFallback::Plan; ++out.unresolved; }
+            }
+            --out.rounds;
+            break;
+        }
+        std::vector<SurfaceComponent> nc;
+        std::vector<ComponentProfile> np;
+        std::vector<std::int32_t> nr;
+        std::size_t merged = 0;
+        for (const auto& [root, mem] : groups) {
+            if (mem.size() < 2) {
+                nc.push_back(std::move(out.components[mem[0]])); np.push_back(std::move(out.profiles[mem[0]])); nr.push_back(out.merge_round[mem[0]]);
+                continue;
+            }
+            merged += mem.size();
+            SurfaceComponent m;
+            m.id = out.components[mem[0]].id;
+            m.min_x = out.components[mem[0]].min_x; m.min_y = out.components[mem[0]].min_y;
+            m.max_x = out.components[mem[0]].max_x; m.max_y = out.components[mem[0]].max_y;
+            for (const auto i : mem) {
+                const auto& c = out.components[i];
+                m.id = std::min(m.id, c.id);
+                m.ways.insert(m.ways.end(), c.ways.begin(), c.ways.end());
+                m.nodes.insert(m.nodes.end(), c.nodes.begin(), c.nodes.end());
+                m.min_x = std::min(m.min_x, c.min_x); m.min_y = std::min(m.min_y, c.min_y);
+                m.max_x = std::max(m.max_x, c.max_x); m.max_y = std::max(m.max_y, c.max_y);
+                m.truncated = m.truncated || c.truncated;
+            }
+            for (auto* v : {&m.ways, &m.nodes}) { std::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
+            const double dx = m.max_x - m.min_x, dy = m.max_y - m.min_y;
+            m.extent_m = std::sqrt(dx * dx + dy * dy);
+            if (m.truncated) m.fallback = SurfaceFallback::Truncated;
+            else if (static_cast<std::int64_t>(m.ways.size()) > sr.component_max_ways) m.fallback = SurfaceFallback::OverWays;
+            else if (m.extent_m > static_cast<double>(sr.component_max_extent_m)) m.fallback = SurfaceFallback::OverExtent;
+            np.push_back(solver.solve(m));
+            nc.push_back(std::move(m));
+            nr.push_back(round);
+        }
+        out.merged_per_round.push_back(merged);
+        // ascending id
+        std::vector<std::size_t> ord(nc.size());
+        for (std::size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+        std::sort(ord.begin(), ord.end(), [&](std::size_t a, std::size_t b) { return nc[a].id < nc[b].id; });
+        out.components.clear(); out.profiles.clear(); out.merge_round.clear();
+        for (const auto i : ord) { out.components.push_back(std::move(nc[i])); out.profiles.push_back(std::move(np[i])); out.merge_round.push_back(nr[i]); }
+    }
+    for (const auto& [way, v] : live_supports(out.profiles)) {
+        bool hit = false;
+        for (std::size_t a = 0; a < v.size() && !hit; ++a)
+            for (std::size_t b = a + 1; b < v.size() && !hit; ++b)
+                if (v[a].comp != v[b].comp && v[a].lo < v[b].hi && v[b].lo < v[a].hi) hit = true;
+        if (hit) ++out.parts_overlap_across_components;
+    }
+    return out;
 }
 } // namespace g2m

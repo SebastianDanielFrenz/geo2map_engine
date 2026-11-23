@@ -44,6 +44,7 @@
     "max_shared_shift_per_m": { "value": 1.0, "source": "[assumed] ROADS R3 ruling A, 2026-11-22: the shear bound, |dc/ds| of the secondary's own sections inside a shared-overlap stretch (fallback reason shear)" },
     "shared_knot_min_step_m": { "value": 1.0, "source": "[assumed] ROADS R3 ruling Q-a, 2026-11-22: rule-3 targets are sampled at this step and a refined knot segment is never shorter" },
     "shared_fit_tol_mm": { "value": 20, "source": "[assumed] ROADS R3 ruling Q-a, 2026-11-22: a rule-3 Hermite segment is split at its worst sample while it misses the target by more than this" },
-    "junction_open_rate": { "value": 0.5, "source": "[assumed] ROADS R3 ruling (c), 2026-11-23: an end is a junction when its free facing overlap at the node closes faster than this, |g_free(0)| / L_ov (about 30 deg between the ways); slower ends are shared intervals" }
+    "junction_open_rate": { "value": 0.5, "source": "[assumed] ROADS R3 ruling (c), 2026-11-23: an end is a junction when its free facing overlap at the node closes faster than this, |g_free(0)| / L_ov (about 30 deg between the ways); slower ends are shared intervals" },
+    "max_merge_rounds": { "value": 4, "source": "[assumed] ROADS ruling J2b, 2026-11-23: rounds of merging components whose live parts share stations of one way and re-solving them; still conflicting after this many rounds -> fallback plan" }
   }
 }
