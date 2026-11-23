@@ -378,6 +378,35 @@ bool apply_length_budget(WayProfile& p) {
     if (!ramp_amount) return true;
     if (!(avail > 1e-9)) return false;
     const double f = avail / (r0 + r1);
+    // ROADS ruling T3 (2026-11-23): pointwise data is never compressed. A rule-3 offset part whose data tail reaches beyond D (its
+    // last data knot farther from its end than D) has the knots beyond D replaced by its class ramp-out from v(D) - one Hermite
+    // to 0 over max(2 |v| shift, step), its slope at D the part's own, bounded 0..3 x the ramp secant (0 on a sign mismatch) -
+    // and the budget is taken again; that ramp-out is then scaled like every authored ramp.
+    bool replaced = false;
+    for (auto& q : p.offset) {
+        if (!anchored(q) || q.read || !(q.ramp_shift > 0.0) || q.f.knots.size() < 2) continue;
+        const double D = data[q.end];
+        const std::size_t nk = q.f.knots.size();
+        const auto& k2 = q.f.knots[q.end == 0 ? nk - 2 : 1];   // the last data knot (the farthest knot is the ramp-out end)
+        if (!(dist(q, k2.s_m) > D + 1e-12)) continue;
+        const double sD = q.end == 0 ? D : L - D;
+        const double v = q.f.at(sD);
+        const double sgn = q.end == 0 ? 1.0 : -1.0;
+        double dsl = q.f.slope_at_or_knot(sD) * sgn;   // dv / d(distance from the end)
+        const double R = std::max(2.0 * std::abs(v) * q.ramp_shift, q.ramp_step);
+        const double rs = -v / R;
+        if (!((dsl > 0.0 && rs > 0.0) || (dsl < 0.0 && rs < 0.0))) dsl = 0.0;
+        else dsl = std::trunc((rs > 0.0 ? std::min(dsl, 3.0 * rs) : std::max(dsl, 3.0 * rs)) * 1e9) / 1e9;
+        std::vector<ProfileKnot> kn;
+        for (const auto& k : q.f.knots) if (dist(q, k.s_m) < D - 1e-12) kn.push_back(k);
+        kn.push_back({sD, v, dsl * sgn});
+        kn.push_back({q.end == 0 ? D + R : L - (D + R), 0.0, 0.0});
+        std::sort(kn.begin(), kn.end(), [](const ProfileKnot& a, const ProfileKnot& b) { return a.s_m < b.s_m; });
+        q.f.knots = std::move(kn);
+        q.ramp_shift = 0;
+        replaced = true;
+    }
+    if (replaced) return apply_length_budget(p);
     const auto scale = [&](ProfilePart& q) {
         if (!anchored(q) || q.read) return;
         const double D = data[q.end];
@@ -1418,6 +1447,7 @@ struct LaneProfileSolver::Impl {
                 part.rule = ProfileRule::Secondary;
                 part.node_id = si.node_id;
                 part.f.kind = F.kind;
+                part.ramp_shift = shift; part.ramp_step = step;
                 part.end = static_cast<std::int8_t>(leg0.ref == 0 ? 0 : (d.way && leg0.ref + 1 == d.way->node_ids.size() ? 1 : -1));
                 for (std::size_t k = i0; k < j; ++k) {
                     const ChainLeg& leg = L[k];

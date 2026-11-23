@@ -98,6 +98,9 @@ struct ProfilePart {
     double data_m = -1;                // rule 3: the station where its data stretch (geometry, never scaled) ends; -1: no data stretch
     double block_m = -1;               // rule 3: the farthest station from its end where the data stretch blocks (g_free < 0, padded by
                                        // shared_knot_min_step_m); rule 4 keeps the other end's ramps out of [end, block_m]; -1: none
+    // rule 3 offset parts: the ramp-out's class shift (taper.shift_m_per_m) and nose_step_m; rule 4 replaces a data tail it would
+    // compress by that ramp-out (ROADS ruling T3) and then clears ramp_shift (0: nothing to replace)
+    double ramp_shift = 0, ramp_step = 0;
     bool read = false;                 // a width part rule 3 has read on a secondary leg: rule 4 never moves it again (ROADS item 3)
     friend bool operator==(const ProfilePart&, const ProfilePart&) = default;
 };

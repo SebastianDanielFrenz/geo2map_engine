@@ -36,6 +36,8 @@
 //   SA34 no cap at a chain leg's degree >= 3 start node (crossing allowed)           -> S3 fails (the ramp-out runs on past the fork node)
 // ROADS ruling T1, 2026-11-23 (consecutive chain legs on one way make one part):
 //   SA35 one part per leg                                                              -> T1 fails (the held end values double-count)
+// ROADS ruling T3, 2026-11-23 (pointwise data is never compressed):
+//   SA36 rule 4 compresses the data tail beyond D (no ramp-out replacement)           -> T3 fails (data knots beyond D, scaled)
 // Both band continued in one travel direction only:
 //   SA9 a Begin / End on a continued band kept (width 0 at the node)                -> B1 fails
 // ROADS stop 3 option a (same-band groups):
@@ -1056,4 +1058,43 @@ TEST_CASE("T1 lane profile: two chain legs on one way make one part", "[layer][l
     CHECK(n->fp_end > 13.0);
     CHECK(ps.size() == pr.size());      // one part per function, as with one leg
     CHECK(worst < 1e-6);
+}
+
+// ROADS ruling T3 (2026-11-23): pointwise data is never compressed. A rule-3 offset part at end 0 blocks to 10 m but its data runs
+// to 25 m; a Relax ramp at end 1 needs 30 m of a 40 m way, so f < 1. The tail beyond D = 10 m is replaced by the class ramp-out
+// from v(10) = 1.5 (max(2 x 1.5 x 20, 5) = 60 m), which rule 4 then scales with the Relax ramp: f = 30 / 90, the ramp-out ends at
+// 10 + 60 / 3 = 30 m. The knots up to D keep station and value; nothing beyond D is data.
+TEST_CASE("T3 lane profile: rule 4 replaces a data tail beyond D by the class ramp-out", "[layer][lane_profile][roads]") {
+    WayProfile w;
+    w.way_id = 1;
+    w.length_m = 40.0;
+    ProfilePart sec;
+    sec.rule = ProfileRule::Secondary; sec.end = 0; sec.data_m = 25.0; sec.block_m = 10.0;
+    sec.ramp_shift = 20.0; sec.ramp_step = 5.0;
+    sec.f = monotone_hermite({{0.0, 2.0, 0.0}, {5.0, 1.8, 0.0}, {10.0, 1.5, 0.0}, {15.0, 1.2, 0.0}, {20.0, 0.8, 0.0}, {25.0, 0.5, 0.0},
+                              {45.0, 0.0, 0.0}}, 0.0, 0.0);
+    ProfilePart relax;
+    relax.rule = ProfileRule::Relax; relax.end = 1;
+    relax.f = monotone_hermite({{10.0, 0.0, 0.0}, {40.0, 1.0, 0.0}}, 0.0, 0.0);
+    w.offset = {sec, relax};
+    const auto before = w;
+    REQUIRE(apply_length_budget(w));
+    const auto& k = w.offset[0].f.knots;
+    CAPTURE(k.size(), w.scale_start, w.scale_end);
+    CHECK(std::abs(w.scale_start - 1.0 / 3.0) < 1e-12);
+    REQUIRE(k.size() == 4);                                // 0, 5, 10 and the ramp-out end: no data knot beyond D
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK(k[i].s_m == before.offset[0].f.knots[i].s_m);
+        CHECK(k[i].v_m == before.offset[0].f.knots[i].v_m);
+    }
+    CHECK(std::abs(k[3].s_m - 30.0) < 1e-9);
+    CHECK(k[3].v_m == 0.0);
+    CHECK(std::abs(w.offset[1].f.knots.front().s_m - 30.0) < 1e-9);   // the Relax ramp: 30 m scaled into 10 m
+    double prev = w.offset[0].f.at(10.0);
+    for (double s = 10.25; s <= 30.0; s += 0.25) {          // the ramp-out is monotone toward 0
+        const double v = w.offset[0].f.at(s);
+        CHECK(v <= prev + 1e-12);
+        CHECK(v >= -1e-12);
+        prev = v;
+    }
 }

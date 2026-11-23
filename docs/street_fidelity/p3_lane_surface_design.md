@@ -336,7 +336,22 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    with value 0 there; the ramp-out being one segment, only its end knot moves (rule 4's D + (x - D) f), and I4 (i)
    against the K1 limit judges it (census PN cap_o / cap_p). Region home-r1: 18 crossings in 13 intervals before
    (|value at the node| p50 0.007, p90 0.72, max 2.24 m); I2 10 -> 9, one conflict merge less (a component split
-   in two passing ones). The data stretches of the two ends overlapping, or
+   in two passing ones). **Pointwise data is never compressed (ROADS ruling T3, 2026-11-23).** On a way where rule 4
+   gives f < 1, a rule-3 offset part whose data tail reaches beyond D (its last data knot farther from its end than the
+   blocking extent) has that tail replaced by its class ramp-out from v(D) - one Hermite to 0 over
+   max(2 |v| x `taper.shift_m_per_m`, `nose_step_m`), its slope at D the part's own bounded 0..3 x the ramp secant
+   (0 on a sign mismatch) - and the budget is taken again; that ramp-out is then scaled like every authored ramp.
+   Ways where rule 4 compresses nothing keep their pointwise tail. Region home-r1: 96 parts on 80 ways replaced,
+   failing 61 -> 55 of 679 (8.98 % -> 8.11 %); I4 -> none for 2630538876, 30433025, 41819026, 507713, 557971,
+   392776649, 60296132, 612414630 (24639450 stays I4, -3.29 -> -0.006). Known cost: 36687472 none -> I4 (-0.036) and
+   61153424 none -> I1 (-0.024) - the uncompressed ramp-out reaches farther than the compressed tail did and leaves
+   the other end's ramp less room. (Rejected, ROADS ruling T2: ending the d_p data before the primary chain crosses a
+   node of degree >= 3. Region: 10 intervals capped, failing 61 -> 60, one component net; 557971 I4 -> shear (I1/I5
+   -5.62): the overlap part carries a step mirroring the d_p step at the same station (-6.04 against +5.90), which
+   cancel in the sum - capping only d_p leaves the overlap step standing, so it would have to cap both; 471124
+   I4 -> I1 (-0.044). 286895830 and 471124 stay fallbacks.) Consecutive chain legs on one way make one part with one
+   knot list, the boundary knot taken once at the next leg's node station (ROADS ruling T1, 2026-11-23; one part per
+   leg double-counted the held end value of the leg before). The data stretches of the two ends overlapping, or
    nothing left for a ramp with a nonzero amount, is the fallback `length` (counted separately); I4 (i) judges the
    scaled ramps. Called after rule 2 and once more per way when its profile is final (below). Every probe that reads
    a neighbour's boundary uses the served lengths.
