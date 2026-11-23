@@ -80,6 +80,8 @@ struct ProfilePart {
     bool taper = false;                // a width ramp of a lane that begins / ends / splits (I3 is not checked over it)
     std::int8_t end = -1;              // 0: anchored at station 0, 1: at the way's end, -1: at an inner station (never scaled)
     double data_m = -1;                // rule 3: the station where its data stretch (geometry, never scaled) ends; -1: no data stretch
+    double block_m = -1;               // rule 3: the farthest station from its end where the data stretch blocks (g_free < 0, padded by
+                                       // shared_knot_min_step_m); rule 4 keeps the other end's ramps out of [end, block_m]; -1: none
     friend bool operator==(const ProfilePart&, const ProfilePart&) = default;
 };
 struct WayProfile {
@@ -103,6 +105,8 @@ struct WayProfile {
     double max_offset_slope() const noexcept;
     friend bool operator==(const WayProfile&, const WayProfile&) = default;
 };
+// Rule 4: a way's length budget over its anchored parts (see road_lane_profile.cpp). False: fallback `length`. Exposed for tests.
+bool apply_length_budget(WayProfile& p);
 
 enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11, Length = 12 };
 const char* profile_fallback_name(ProfileFallback f);

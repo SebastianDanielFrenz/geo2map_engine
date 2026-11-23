@@ -202,7 +202,8 @@ TEST_CASE("J3 lane profile: an end is a junction when its free overlap opens fas
 
 // ROADS ruling Q3b, 2026-11-23: rule 4 scales only authored ramps. The rule-3 data knots (the shared stretch, -g / cos per sample)
 // are geometry: a branch way too short for its ramps keeps them at the same stations and values as the same branch on a long way.
-TEST_CASE("Q3b lane profile: a short way scales its ramps, never the rule-3 data stretch", "[layer][lane_profile][roads]") {
+// Ruling rule-2 I4 (option a): the protected stretch is the blocking one (block_m: g_free < 0 padded by 1 m), not the zero tail.
+TEST_CASE("Q3b lane profile: a short way keeps the rule-3 blocking stretch at the long way's stations", "[layer][lane_profile][roads]") {
     const auto data_knots = [](const Solved& s) {
         std::vector<ProfileKnot> out;
         double data_m = -1;
@@ -211,14 +212,17 @@ TEST_CASE("Q3b lane profile: a short way scales its ramps, never the rule-3 data
             if (w.way_id != 12) continue;
             scale = std::min(w.scale_start, w.scale_end);
             for (const auto& p : w.offset) {
-                if (p.rule != ProfileRule::Secondary || p.data_m < 0) continue;
-                data_m = p.data_m;
-                for (const auto& k : p.f.knots) if (k.s_m <= p.data_m + 1e-9) out.push_back(k);
+                if (p.rule != ProfileRule::Secondary || p.block_m < 0) continue;
+                data_m = std::max(data_m, p.block_m);
+                for (const auto& k : p.f.knots) if (k.s_m <= p.block_m + 1e-9) out.push_back(k);
             }
         }
         return std::make_tuple(out, data_m, scale);
     };
-    // an 11.3 deg branch; short: the same branch ends 46 m out (the data stretch ends at 43.2 m, its ramp-out needs 5 m)
+    // an 11.3 deg branch; short: the same branch ends 46 m out, just past its open interval (43.2 m). The d_p part's knots are zero
+    // from 30 m on; before ruling rule-2 I4 that zero tail was data and its ramp-out (to 48.2 m) forced a factor < 1. Now the
+    // blocking stretch ends at 28 m and the overlap part's ramp-out at 37.65 m: nothing to scale. The scaling case is R4b's second
+    // half.
     const auto long_g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -80}}},
         {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
     const auto short_g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {45, -9}}},
@@ -231,7 +235,7 @@ TEST_CASE("Q3b lane profile: a short way scales its ramps, never the rule-3 data
     const auto [ks, ds, fs] = data_knots(*ss);
     INFO("data stretch ends " << dl << " m (short " << ds << "); short factor " << fs << " knots " << kl.size() << "/" << ks.size());
     CHECK(fl == 1.0);
-    CHECK(fs < 1.0);           // the ramps did not fit and were scaled
+    CHECK(fs == 1.0);          // ruling rule-2 I4: the zero tail is free, the ramps fit
     REQUIRE(dl > 0);
     CHECK(std::abs(ds - dl) < 1e-9);   // the data stretch ends at the same (located) station
     REQUIRE(ks.size() == kl.size());
@@ -241,6 +245,62 @@ TEST_CASE("Q3b lane profile: a short way scales its ramps, never the rule-3 data
         CHECK(std::abs(ks[i].v_m - kl[i].v_m) < 1e-9);
         CHECK(std::abs(ks[i].d_m - kl[i].d_m) < 1e-9);   // same slope: dc/ds of the data stretch unchanged by the factor
     }
+}
+
+// ROADS ruling rule-2 I4 (2026-11-23, option a): a rule-3 data stretch blocks the other end's ramps only up to its blocking
+// stretch. A way with a blocking run at each end and a free middle (zero knots over it) keeps the full 0.875 m Relax ramp; the
+// sabotage - the whole data stretch blocks (the pre-ruling rule) - squeezes it to the residue.
+TEST_CASE("R4b lane profile: the free runs of a rule-3 data stretch are open to the other end's ramps", "[layer][lane_profile][roads]") {
+    const auto build = [](bool whole_blocks) {
+        WayProfile w;
+        w.way_id = 1;
+        w.length_m = 81.0;
+        ProfilePart relax;   // rule 2 at end 0: 0.875 m over 30 m
+        relax.rule = ProfileRule::Relax; relax.end = 0;
+        relax.f = monotone_hermite({{0.0, 0.875, 0.0}, {30.0, 0.0, 0.0}}, 0.0, 0.0);
+        ProfilePart near0;   // rule 3 anchored at end 0: overlap over the first 8 m, zero knots to 75 m
+        near0.rule = ProfileRule::Secondary; near0.end = 0; near0.data_m = 75.0; near0.block_m = 9.0;
+        near0.f = monotone_hermite({{0.0, 0.6, 0.0}, {4.0, 0.3, 0.0}, {8.0, 0.0, 0.0}, {40.0, 0.0, 0.0}, {75.0, 0.0, 0.0}, {80.0, 0.0, 0.0}}, 0.0, 0.0);
+        ProfilePart near1;   // rule 3 anchored at end 1: overlap over the last 30 m, zero knots back to 0.04 m
+        near1.rule = ProfileRule::Secondary; near1.end = 1; near1.data_m = 0.04; near1.block_m = 50.0;
+        near1.f = monotone_hermite({{0.04, 0.0, 0.0}, {21.0, 0.0, 0.0}, {51.0, 0.0, 0.0}, {66.0, 1.4, 0.0}, {81.0, 2.8, 0.0}}, 0.0, 0.0);
+        if (whole_blocks) { near0.block_m = near0.data_m; near1.block_m = near1.data_m; }
+        w.offset = {relax, near0, near1};
+        return w;
+    };
+    auto w = build(false);
+    const auto before = w;
+    REQUIRE(apply_length_budget(w));
+    CHECK(w.scale_start == 1.0);
+    CHECK(w.offset == before.offset);                       // nothing moved: the Relax ramp keeps its 30 m
+    CHECK(w.offset[0].f.knots.back().s_m == 30.0);
+    auto sab = build(true);
+    const bool ok = apply_length_budget(sab);
+    CHECK((!ok || sab.offset[0].f.knots.back().s_m < 1.0));   // the sabotage: no room, or the ramp squeezed below 1 m
+
+    // a way too short for the ramps: the Relax ramp is scaled into what the two blocking stretches leave (45 - 9 - 30 = 6 m for
+    // 30 - 9 = 21 m beyond D0), every knot inside a blocking stretch keeps its station and value
+    auto sh = build(false);
+    sh.length_m = 45.0;
+    for (auto& k : sh.offset[2].f.knots) k.s_m -= 36.0;   // the end-1 part moved with the way end (stations 0.04 - 36 < 0 clamp)
+    for (auto& k : sh.offset[2].f.knots) k.s_m = std::max(k.s_m, 0.0);
+    sh.offset[2].f.knots.erase(sh.offset[2].f.knots.begin());   // the two clamped zero knots collapse to one at 0
+    sh.offset[2].data_m = 0.0; sh.offset[2].block_m = 15.0;
+    sh.offset[1].data_m = 40.0;
+    sh.offset[1].f.knots.resize(4);                       // 0, 4, 8, 40
+    const auto sh0 = sh;
+    REQUIRE(apply_length_budget(sh));
+    CHECK(std::abs(sh.scale_start - 6.0 / 21.0) < 1e-12);
+    CHECK(std::abs(sh.offset[0].f.knots.back().s_m - 15.0) < 1e-9);   // 9 + 21 * 6 / 21
+    for (std::size_t q = 1; q < 3; ++q)
+        for (std::size_t i = 0; i < sh.offset[q].f.knots.size(); ++i) {
+            const auto& k0 = sh0.offset[q].f.knots[i];
+            const double dist = q == 1 ? k0.s_m : 45.0 - k0.s_m;
+            const double D = q == 1 ? 9.0 : 30.0;
+            if (dist > D) continue;
+            CHECK(sh.offset[q].f.knots[i].s_m == k0.s_m);
+            CHECK(sh.offset[q].f.knots[i].v_m == k0.v_m);
+        }
 }
 
 TEST_CASE("J2 lane profile: rule-3 offset parts are monotone Hermite without overshoot", "[layer][lane_profile][roads]") {

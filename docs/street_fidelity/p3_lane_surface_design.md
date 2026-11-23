@@ -276,6 +276,16 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    scaled ramps. Called after rule 2 and again after rule 3. Every probe that reads a neighbour's boundary uses the
    served lengths. (Stage 16's bug was the absence of this rule. Rejected: scaling every part by f - it steepens the
    data stretch by 1/f, measured dc/ds 0.478 -> 1.030 at f 0.32.)
+   **Blocking stretch (ROADS ruling rule-2 I4, 2026-11-23, option a).** A data stretch blocks authored ramps only
+   where it constrains the secondary: the stations with g_free < 0, padded by one `shared_knot_min_step_m` on each
+   side (`ProfilePart::block_m`, never beyond the data stretch). D above is that blocking extent. The runs where
+   g_free >= 0 - the zero knots between two overlap runs, or before the first one seen from the other end - are free:
+   a ramp from the other end may use the way from its node up to the first blocking station. A part's reach ends at
+   the zero knot that closes its last nonzero one (a tail of zero knots takes nothing out). Inside a blocking run the
+   parts still add to the target, so no ramp reaches into one. `length` stays for no room at all, or the blocking
+   stretches of both ends colliding; a ramp that still gets too little shows as I4. (Rejected: (b) reporting
+   `length` for a squeezed ramp - the end still fails. Measured, region box: I4 at a rule-2 part 26 -> 17, fallback
+   32.1 -> 30.9 %; the three worked Relax ramps got 0.037-0.053 m of their 30 m and now keep all of it.)
 
 Invariants, checked by the census on every surface and asserted in tests:
 

@@ -41,7 +41,7 @@
 //   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length
 //      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
 //      (the closed-side abreast I1 worst pair)
-//   PK component way part rule node end taper data_m way_length s:v:d...   (--dump-component ID: every offset part's knots)
+//   PK component way part rule node end taper data_m block_m way_length s:v:d...   (--dump-component ID: every offset part's knots)
 //   PT2 component node secondary dd s valid g_free g_cur g_solved d_shift a_sol cos parts v0 dv0 v1 dv1 d_last' d_lo   (--dump-component: the
 //      landing trace every 0.25 m from min(d_lo, d_last' - 3) to L_ov + 1, census)
 //   PL component node secondary primary fork|merge live node_valid gap_node centre gap_valid min_gap open max_gap invalid rate_clamped
@@ -444,8 +444,8 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     const auto& part = p.offset[q];
                     std::string kn;
                     for (const auto& k : part.f.knots) { char b[96]; std::snprintf(b, sizeof b, " %.3f:%.4f:%.4f", k.s_m, k.v_m, k.d_m); kn += b; }
-                    std::printf("PK %lld %lld %zu %d %lld %d %d %.2f %.2f %s\n", static_cast<long long>(c.id), static_cast<long long>(p.way_id), q,
-                                static_cast<int>(part.rule), static_cast<long long>(part.node_id), static_cast<int>(part.end), part.taper ? 1 : 0, part.data_m,
+                    std::printf("PK %lld %lld %zu %d %lld %d %d %.2f %.2f %.2f %s\n", static_cast<long long>(c.id), static_cast<long long>(p.way_id), q,
+                                static_cast<int>(part.rule), static_cast<long long>(part.node_id), static_cast<int>(part.end), part.taper ? 1 : 0, part.data_m, part.block_m,
                                 p.length_m, kn.c_str());
                 }
         for (const auto& p : cp.ways) {
