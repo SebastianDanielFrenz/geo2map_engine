@@ -1528,6 +1528,9 @@ struct LaneProfileSolver::Impl {
                     const double t1 = (alx - q.x) * -q.sn + (aly - q.y) * q.cs, t2 = (arx - q.x) * -q.sn + (ary - q.y) * q.cs;
                     const double ov = std::min(std::max(t1, t2), bl) - std::max(std::min(t1, t2), br);
                     wr.note(0, otol - ov, pa.way_id, s, 2);
+                    if (r.worst_tag[0] == 2 && r.worst_way[0] == pa.way_id && r.worst_s[0] == s && r.margin[0] == otol - ov) {
+                        r.i1_partner_way = pb.way_id; r.i1_partner_s = q.s;
+                    }
                 }
             }
         }

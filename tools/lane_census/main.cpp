@@ -38,6 +38,10 @@
 //      w1..w5 (worst way per invariant) shear (shear margin, "-" no shared-overlap stretch) junctions (intervals with outcome junction)
 //      tangled (lanes in no group, rule 2) t1..t5 (where the worst value came from, InvariantReport::worst_tag) s1..s5 (station of it on the worst way)
 //   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
+//   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length
+//      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
+//      (the closed-side abreast I1 worst pair)
+//   PK component way part rule node end taper data_m way_length s:v:d...   (--dump-component ID: every offset part's knots)
 //   PL component node secondary primary fork|merge live node_valid gap_node centre gap_valid min_gap open max_gap invalid rate_clamped
 //      nose_valid nose_residual nose_free nose_dshift max_gap_at max_gap_free max_gap_dshift lov_valid lov_i1_margin lov_at
 //      (lov: the worst I1 margin over the last metre before L_ov, ruling d_last')   (ruling I5 (ii): a reached nose's
@@ -81,6 +85,7 @@ namespace {
 // census only: --profile-rules FILE replaces the builtin lane profile rules (a sensitivity run reads its own copy of the rules file)
 LaneProfileRules g_profile_rules;
 bool g_profile_rules_set = false;
+std::set<std::int64_t> g_dump_components;   // --dump-component: PK knot lines for these components
 Result<RoadGraph> derive_graph(TileStore& store, const char* scope, const TileKey& key) {
     RoadGraphDeriver deriver;
     std::vector<InputTile> inputs;
@@ -391,6 +396,49 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
                     r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions, cp.tangled, r.worst_tag[0], r.worst_tag[1], r.worst_tag[2], r.worst_tag[3], r.worst_tag[4],
                     r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4]);
+        // census (ROADS, closed-side abreast I1): the pair, their shared nodes with R1 class and whether a non-Turn link joins them
+        // there (n nonturn/turn), and each way's open-interval count in the surface plan
+        if (r.worst_tag[0] == 2 && r.i1_partner_way != 0) {
+            const auto* wa = way_at(r.worst_way[0]);
+            const auto* wb = way_at(r.i1_partner_way);
+            std::string shared;
+            if (wa && wb)
+                for (const auto na : wa->node_ids) {
+                    if (std::find(wb->node_ids.begin(), wb->node_ids.end(), na) == wb->node_ids.end()) continue;
+                    const auto lgn = match_node_lanes(*builder, na, rr, lg);
+                    int nt = 0, tu = 0;
+                    for (const auto& lk : lgn.links) {
+                        const bool ab = (lk.from.way_id == wa->osm_id && lk.to.way_id == wb->osm_id) || (lk.from.way_id == wb->osm_id && lk.to.way_id == wa->osm_id);
+                        if (!ab) continue;
+                        if (lk.kind == LaneLinkKind::Turn) ++tu; else ++nt;
+                    }
+                    const auto role = [&](const auto& wy) {
+                        return na == wy->node_ids.front() ? std::string("s") : na == wy->node_ids.back() ? std::string("e") : std::string("m");
+                    };
+                    shared += " " + std::to_string(na) + ":" + lane_graph_class_name(lgn) + ":" + std::to_string(nt) + "/" + std::to_string(tu) + ":" + role(wa) + role(wb);
+                }
+            const auto open_n = [&](std::int64_t id) {
+                const auto it = std::lower_bound(plan.ways.begin(), plan.ways.end(), id, [](const SurfaceWay& a, std::int64_t v) { return a.way_id < v; });
+                return it != plan.ways.end() && it->way_id == id ? static_cast<int>(it->open.size()) : -1;
+            };
+            const auto len_of = [&](std::int64_t id) {
+                for (const auto& p : cp.ways) if (p.way_id == id) return p.length_m;
+                return -1.0;
+            };
+            std::printf("PI %lld %lld %lld %.1f %.1f %.4f %s %s %d %d %.1f %.1f%s\n", static_cast<long long>(c.id), static_cast<long long>(r.worst_way[0]),
+                        static_cast<long long>(r.i1_partner_way), r.worst_s[0], r.i1_partner_s, r.margin[0], wa ? tag_of(*wa, "highway").c_str() : "?",
+                        wb ? tag_of(*wb, "highway").c_str() : "?", open_n(r.worst_way[0]), open_n(r.i1_partner_way), len_of(r.worst_way[0]), len_of(r.i1_partner_way), shared.empty() ? " -" : shared.c_str());
+        }
+        if (g_dump_components.count(c.id))
+            for (const auto& p : cp.ways)
+                for (std::size_t q = 0; q < p.offset.size(); ++q) {
+                    const auto& part = p.offset[q];
+                    std::string kn;
+                    for (const auto& k : part.f.knots) { char b[96]; std::snprintf(b, sizeof b, " %.3f:%.4f:%.4f", k.s_m, k.v_m, k.d_m); kn += b; }
+                    std::printf("PK %lld %lld %zu %d %lld %d %d %.2f %.2f %s\n", static_cast<long long>(c.id), static_cast<long long>(p.way_id), q,
+                                static_cast<int>(part.rule), static_cast<long long>(part.node_id), static_cast<int>(part.end), part.taper ? 1 : 0, part.data_m,
+                                p.length_m, kn.c_str());
+                }
         for (const auto& p : cp.ways) {
             const auto* rw = way_at(p.way_id);
             std::printf("PW %lld %s %lld %.5f %zu %.4f %.4f\n", static_cast<long long>(p.way_id), rw ? tag_of(*rw, "highway").c_str() : "?",
@@ -453,6 +501,7 @@ int main(int argc, char** argv) {
         else if (a == "--wide-lanes") wide = true;
         else if (a == "--surfaces") surfaces = true;
         else if (a == "--profiles") profiles = true;
+        else if (a == "--dump-component" && i + 1 < argc) g_dump_components.insert(std::atoll(argv[++i]));
         else if (a == "--profile-rules" && i + 1 < argc) {
             std::ifstream in(argv[++i], std::ios::binary);
             const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());

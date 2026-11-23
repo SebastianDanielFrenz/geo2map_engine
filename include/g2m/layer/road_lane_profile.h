@@ -123,6 +123,8 @@ struct InvariantReport {
     int worst_tag[5] = {0, 0, 0, 0, 0};
     bool split_sum_exact = true;       // I2: every Split / Join pair sums to the single lane's width in integer mm
     bool i1_rate = false;              // the worst I1 violation lies on an open side whose construction was rate-limited
+    std::int64_t i1_partner_way = 0;   // census: the other way of a closed-side abreast I1 worst (worst_tag[0] 2), and its station
+    double i1_partner_s = 0;
     double shear_margin = 0;           // max_shared_shift_per_m minus the largest shear
     bool shear_measured = false;
     ProfileFallback reason = ProfileFallback::None;   // the first failing invariant (I1 reported as Rate when i1_rate)
