@@ -151,6 +151,16 @@ struct ProfileLanding {
     bool lov_valid = false;
     double lov_i1_margin_m = 0, lov_at_m = 0;
     bool rate_clamped = false;
+    // census trace (LaneProfileSolver::set_trace): the gap samples every 0.25 m from min(d_lo, d_last' - 3 m) to L_ov + 1 m, with the
+    // secondary's rule-3 parts at this node (value and slope at the sample's way station, up to two parts); not checked
+    struct TraceSample {
+        double dd = 0, s = 0, g_free = 0, g_cur = 0, g_solved = 0, d_shift = 0, a_sol = 0, cos_theta = 1;
+        bool valid = false;
+        int parts = 0;
+        double v[2] = {0, 0}, dv[2] = {0, 0};
+    };
+    std::vector<TraceSample> trace;
+    double trace_d_last_m = -1, trace_d_lo_m = -1;
 };
 struct ComponentProfile {
     std::int64_t id = 0;
@@ -216,6 +226,8 @@ public:
     InvariantReport check(std::size_t index, ComponentProfile& profile) const;
     // construct + check; a failing invariant sets fallback to its reason.
     ComponentProfile solve(std::size_t index) const;
+    // census only: fill ProfileLanding::trace (costly; off by default)
+    void set_trace(bool on);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

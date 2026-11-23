@@ -42,6 +42,8 @@
 //      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
 //      (the closed-side abreast I1 worst pair)
 //   PK component way part rule node end taper data_m way_length s:v:d...   (--dump-component ID: every offset part's knots)
+//   PT2 component node secondary dd s valid g_free g_cur g_solved d_shift a_sol cos parts v0 dv0 v1 dv1 d_last' d_lo   (--dump-component: the
+//      landing trace every 0.25 m from min(d_lo, d_last' - 3) to L_ov + 1, census)
 //   PL component node secondary primary fork|merge live node_valid gap_node centre gap_valid min_gap open max_gap invalid rate_clamped
 //      nose_valid nose_residual nose_free nose_dshift max_gap_at max_gap_free max_gap_dshift lov_valid lov_i1_margin lov_at
 //      (lov: the worst I1 margin over the last metre before L_ov, ruling d_last')   (ruling I5 (ii): a reached nose's
@@ -378,7 +380,8 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             }
         }
     };
-    const LaneProfileSolver solver(*builder, rr, lg, sr, pr, plan);
+    LaneProfileSolver solver(*builder, rr, lg, sr, pr, plan);
+    if (!g_dump_components.empty()) solver.set_trace(true);
     for (std::size_t i = 0; i < plan.components.size(); ++i) {
         const auto& c = plan.components[i];
         const ComponentProfile cp = solver.solve(i);
@@ -429,6 +432,12 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                         static_cast<long long>(r.i1_partner_way), r.worst_s[0], r.i1_partner_s, r.margin[0], wa ? tag_of(*wa, "highway").c_str() : "?",
                         wb ? tag_of(*wb, "highway").c_str() : "?", open_n(r.worst_way[0]), open_n(r.i1_partner_way), len_of(r.worst_way[0]), len_of(r.i1_partner_way), shared.empty() ? " -" : shared.c_str());
         }
+        if (g_dump_components.count(c.id))
+            for (const auto& l : cp.landings)
+                for (const auto& ts : l.trace)
+                    std::printf("PT2 %lld %lld %lld %.2f %.2f %d %.4f %.4f %.4f %.4f %.3f %.4f %d %.4f %.4f %.4f %.4f %.1f %.1f\n", static_cast<long long>(c.id),
+                                static_cast<long long>(l.node_id), static_cast<long long>(l.secondary_way), ts.dd, ts.s, ts.valid ? 1 : 0, ts.g_free, ts.g_cur,
+                                ts.g_solved, ts.d_shift, ts.a_sol, ts.cos_theta, ts.parts, ts.v[0], ts.dv[0], ts.v[1], ts.dv[1], l.trace_d_last_m, l.trace_d_lo_m);
         if (g_dump_components.count(c.id))
             for (const auto& p : cp.ways)
                 for (std::size_t q = 0; q < p.offset.size(); ++q) {

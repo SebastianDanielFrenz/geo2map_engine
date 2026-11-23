@@ -327,6 +327,7 @@ struct LaneProfileSolver::Impl {
     mutable std::map<std::int64_t, WayData> ways;
     mutable std::map<std::int64_t, NodeLaneGraph> graphs;
     std::vector<std::int64_t> fb_nodes;
+    bool trace = false;   // census only
 
     using Profiles = std::map<std::int64_t, WayProfile>;
 
@@ -1669,6 +1670,27 @@ struct LaneProfileSolver::Impl {
                             if (!ld.lov_valid || m1 < ld.lov_i1_margin_m) { ld.lov_i1_margin_m = m1; ld.lov_at_m = dd; }
                             ld.lov_valid = true;
                         }
+                        if (trace) {
+                            ld.trace_d_last_m = nt.d_last_loc; ld.trace_d_lo_m = nt.d_lo;
+                            const double t0 = std::max(0.0, std::min(nt.d_lo >= 0 ? nt.d_lo : 1e300, std::floor(std::max(nt.d_last_loc, 0.0)) - 3.0));
+                            for (double dd = t0; dd <= nt.open_m + 1.0 + 1e-9; dd += 0.25) {
+                                ProfileLanding::TraceSample ts;
+                                ts.dd = dd;
+                                const GapAt ga = gap_at(*si, pc, dd, pr);
+                                ts.valid = ga.valid; ts.g_free = ga.g_free; ts.g_cur = ga.g_cur; ts.g_solved = ga.g_solved;
+                                ts.d_shift = ga.d_shift; ts.a_sol = ga.a_sol; ts.cos_theta = ga.cos_theta;
+                                const LegPos lp = leg_at(si->secondary_legs, dd);
+                                if (lp.leg) {
+                                    ts.s = lp.s;
+                                    if (const WayProfile* sp = find_profile(pr, lp.leg->way_id))
+                                        for (const auto& part : sp->offset)
+                                            if (part.rule == ProfileRule::Secondary && part.node_id == n && ts.parts < 2 && !part.f.knots.empty()) {
+                                                ts.v[ts.parts] = part.f.at(lp.s); ts.dv[ts.parts] = part.f.slope(lp.s); ++ts.parts;
+                                            }
+                                }
+                                ld.trace.push_back(ts);
+                            }
+                        }
                     }
                 }
                 cp.landings.push_back(ld);
@@ -1691,6 +1713,7 @@ LaneProfileSolver::LaneProfileSolver(const RoadReferenceBuilder& builder, const 
     : impl_(std::make_unique<Impl>(builder, road_rules, lg_rules, surface_rules, rules, plan)) {}
 LaneProfileSolver::~LaneProfileSolver() = default;
 ComponentProfile LaneProfileSolver::construct(std::size_t index) const { return impl_->construct(index); }
+void LaneProfileSolver::set_trace(bool on) { impl_->trace = on; }
 InvariantReport LaneProfileSolver::check(std::size_t index, ComponentProfile& profile) const { return impl_->check(index, profile); }
 ComponentProfile LaneProfileSolver::solve(std::size_t index) const {
     ComponentProfile cp = impl_->construct(index);

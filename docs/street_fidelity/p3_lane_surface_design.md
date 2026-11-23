@@ -228,7 +228,16 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
      (a) keep Q1 on free geometry and let shear judge the steep stubs (a 47 deg stub is a junction; a shear fallback
      is the wrong outcome); (b) count R1's `Begin`/`End` width-0 taper as free geometry (a width target is placement).
      The first form (free c(0), g < 0 only at the node, theta(0) failing `shared_min_cos`) left lane-linked
-     right-angle branches placed with open sides;
+     right-angle branches placed with open sides.
+     **Known limitation** (ROADS, 2026-11-23): one-way links whose OSM line starts with a steep stub across the
+     primary's lanes (DOP20 shows real shallow forks at r 0.50-0.54) are built as junction arms with the lane link kept
+     at the node and no gore. Making them shared does not give good shared stretches (region census: of the 183
+     link/ref ends with r 0.5-0.8 made shared, 38 pass; shear and I4 take most of the rest). The cure is reshaping the
+     stub, which is geometry repair, not placement; candidate for R5 (the overlap hosted as lanes of the primary's
+     ribbon), not R3. Rejected: a oneway rule (R1 already makes every node with a two-way arm at_grade, so every
+     fork/merge-linked end is one-way and the rule separates nothing); every fork/merge-linked end shared whatever r
+     (fallback 32.1 -> 63.3 %, 712 of the 778 non-link ends with r >= 0.8 become angle fallbacks); lowering the rate
+     to cut fallback (tuning to the metric). The criterion stays r against `junction_open_rate` 0.5 [assumed];
    - (c) a sample after the node with g < 0 and cos(theta) < `profile.shared_min_cos`, or the node sample failing it
      with overlap beyond the node: the component takes the fallback with reason `angle`. `shared_min_cos` is used
      only here.
