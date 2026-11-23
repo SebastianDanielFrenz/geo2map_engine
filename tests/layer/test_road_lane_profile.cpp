@@ -32,6 +32,8 @@
 // ROADS ruling Y0', 2026-11-23 (split_sum_exact checks share()'s integer mm, before the Q-b frame scaling):
 //   SA42 i2_split_sum_exact sums the realized widths (frame factor ignored)   -> Y0' fails (a 2086 mm share scaled by 1/0.962 sums
 //        to 4732 mm against 4650)
+// ROADS ruling Y2b, 2026-11-23 (offset ramps continue across plain degree-2 joints):
+//   SA43 no continuation (continue_ramps never called)   -> Y2b fails (the ramp is squeezed into the 13 m way)
 // ROADS ruling W1, 2026-11-23 (rule 2 measures c0 without the other end's compressible parts):
 //   SA39 the old c0 (every part of the current profile)   -> W1 fails (I2 -0.536 at the group joint, the far ramp's value)
 //   SA40 rule 2's width deltas against every part of the current profile   -> W1 width fails (I2 -0.302 at the group joint)
@@ -813,8 +815,10 @@ TEST_CASE("K1 lane profile: a compressed ramp fails I4 only above the class grou
     struct Case { int L; double f; bool pass; };
     for (const Case c : {Case{24, 0.8, true}, Case{12, 0.4, false}}) {
         DYNAMIC_SECTION("f " << c.f) {
-            const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {5, {c.L, 0}}, {3, {c.L + 400, 0}}},
-                {way(11, {1, 2}, oneway(3)), way(10, {2, 5}, oneway(2)), way(15, {5, 3}, oneway(2))});
+            // node 5 has a side road (degree 3), so the ramp ends there (S3) and is not continued onto way 15 (ruling Y2b)
+            const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {5, {c.L, 0}}, {3, {c.L + 400, 0}}, {6, {c.L, -300}}},
+                {way(11, {1, 2}, oneway(3)), way(10, {2, 5}, oneway(2)), way(15, {5, 3}, oneway(2)),
+                 way(16, {5, 6}, {{"highway", "residential"}, {"lanes", "2"}})});
             const auto b = RoadReferenceBuilder::make(g);
             REQUIRE(b);
             const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
@@ -948,6 +952,32 @@ TEST_CASE("Y0' lane profile: split_sum_exact compares share()'s integer mm, not 
     const std::vector<double> one = {1.0, 1.0};
     CHECK(!i2_split_sum_exact(4650, w, one));                                // the realized widths themselves do not sum to the single
     CHECK(i2_split_sum_exact(4650, std::vector<double>{2.086, 2.564}, one)); // an unscaled pair
+}
+
+// ROADS ruling Y2b (2026-11-23): an offset ramp that reaches beyond its way's far end continues across a plain degree-2 joint onto
+// the next way of the component instead of being squeezed by rule 4. Way 11 (13 m) gets rule 2's middle_of:1 ramp at node 2; node 3
+// joins it plainly to way 10 (same two lanes, no group). The ramp keeps its design length: way 11 is not compressed, way 10 carries
+// the rest of the node-2 ramp, and the offset is continuous across node 3.
+TEST_CASE("Y2b lane profile: an offset ramp continues across a plain degree-2 joint (ROADS ruling Y2b)", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-200, 0}}, {3, {0, 0}}, {2, {13, 0}}, {4, {213, 0}}},
+        {way(10, {1, 3}, oneway(2)), way(11, {3, 2}, oneway(2)),
+         way(12, {2, 4}, {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "2"}, {"placement", "middle_of:1"}})});
+    const auto s = solve_with(g, 11);
+    REQUIRE(s);
+    const WayProfile* w10 = nullptr;
+    const WayProfile* w11 = nullptr;
+    for (const auto& x : s->cp.ways) { if (x.way_id == 10) w10 = &x; if (x.way_id == 11) w11 = &x; }
+    REQUIRE(w10);
+    REQUIRE(w11);
+    double on10 = 0;
+    for (const auto& p : w10->offset) if (p.node_id == 2) on10 = std::max(on10, std::abs(p.f.at(w10->length_m)));
+    const double v11 = w11->offset_m(0.0), v10 = w10->offset_m(w10->length_m), mid11 = w11->offset_m(6.5);
+    CAPTURE(w11->scale_start, w11->scale_end, on10, v10, v11, mid11, profile_fallback_name(s->cp.fallback));
+    CHECK(std::abs(w11->offset_m(w11->length_m)) > 0.1);   // the ramp's value at node 2
+    CHECK(w11->scale_start == 1.0);                         // not squeezed into the 13 m way
+    CHECK(w11->scale_end == 1.0);
+    CHECK(on10 > 0.01);                                     // the rest of the ramp lies on way 10
+    CHECK(std::abs(v10 - v11) < 1e-9);                      // continuous across the joint
 }
 
 TEST_CASE("P2' lane profile: an interval the plan flagged by its node angle is a junction - nothing placed, no angle fallback", "[layer][lane_profile][roads]") {

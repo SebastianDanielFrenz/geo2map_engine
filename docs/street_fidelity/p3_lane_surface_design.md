@@ -384,6 +384,17 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    nothing left for a ramp with a nonzero amount, is the fallback `length` (counted separately); I4 (i) judges the
    scaled ramps. Called after rule 2 and once more per way when its profile is final (below). Every probe that reads
    a neighbour's boundary uses the served lengths.
+   **An offset ramp continues across a plain degree-2 joint (ROADS ruling Y2b, 2026-11-23).** Before each rule 4 an
+   offset part (not read, not a transition) whose knots reach beyond its way's far end is continued onto the next way
+   when that end's node joins exactly two ways of the component with no group and no Begin / End there, the next way
+   not frozen: on its own way it becomes a Hermite through its knots ending at the joint with its value and slope there
+   (marked a transition - rule 4 neither counts nor scales it), the rest goes onto the next way as a Hermite part of the
+   same rule and node anchored at the joint (sign and slope taken into the next way's frame); a Step part is first
+   written as its Hermite (S2 / U1 above). The walk repeats up to 8 ways and stops at a node of degree >= 3 (S3). Width
+   parts are not continued. Region home-r1: 138 continuations; failing 35 -> 34 (151310824 I4 -> none, plus the non-fm
+   625122, 13807901, 833030698, 1975688158 I4 -> none), two passing components merged into passing ones (J2b), no
+   margin below 0 that was not. Known not cured: 24639450 (its next way is in another component) and 3873520224 (its
+   next way 400199990 is already frozen as a primary; no exception to stale d_p).
    **Order: a secondary reads its primary's final profile (ROADS ruling stale d_p, 2026-11-23).** Rule 3 runs over the
    live intervals in dependency order: a primary before its secondaries, so a way that is secondary in one interval and
    primary in another comes after its own primary (its own interval first). A way's second rule 4 runs right before

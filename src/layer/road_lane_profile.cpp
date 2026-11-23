@@ -1803,10 +1803,94 @@ struct LaneProfileSolver::Impl {
             p.width.resize(d.xs->bands.size());
             pr.emplace(w, std::move(p));
         }
+        // ROADS ruling Y2b (2026-11-23): before rule 4, an offset ramp that reaches beyond its way's far end is continued across a
+        // plain degree-2 joint (both ways of the component, no group / Begin / End at the node) onto the next way, up to its design
+        // length or the next node of degree >= 3 (S3); on the way it starts on it becomes a Hermite through its own knots ending at
+        // the joint with its value and slope there, and rule 4 neither counts nor scales that piece (transition flag).
+        const auto continue_ramps = [&](const auto& skip) {
+            for (int pass = 0; pass < 8; ++pass) {
+                bool any = false;
+                for (auto& [w, p] : pr) {
+                    if (skip(w)) continue;
+                    const auto& d = way(w);
+                    if (!d.way || d.way->node_ids.size() < 2) continue;
+                    const double L = p.length_m;
+                    for (std::size_t qi = 0; qi < p.offset.size(); ++qi) {
+                        auto q = p.offset[qi];
+                        if (q.end < 0 || q.f.knots.size() < 2 || q.read || q.transition) continue;
+                        const auto dist = [&](double s) { return q.end == 0 ? s : L - s; };
+                        double far = -1;
+                        for (const auto& k : q.f.knots) far = std::max(far, dist(k.s_m));
+                        if (!(far > L + 1e-6)) continue;
+                        const std::int64_t node = q.end == 0 ? d.way->node_ids.back() : d.way->node_ids.front();
+                        const auto& g = graph(node);
+                        if (g.ends.size() != 2) continue;
+                        const LaneGraphEnd* o = nullptr;
+                        for (const auto& e : g.ends) if (e.way_id != w) o = &e;
+                        if (!o) continue;
+                        if (!pr.count(o->way_id) || skip(o->way_id)) continue;
+                        const auto& d2 = way(o->way_id);
+                        if (!d2.way || !d2.ok) continue;
+                        const auto last2 = static_cast<std::uint32_t>(d2.way->node_ids.size() - 1);
+                        if (o->ref != 0 && o->ref != last2) continue;
+                        const NodeLinks nl = node_links(g);
+                        if (!nl.groups.empty() || !nl.begin_end.empty()) continue;
+                        const int e2 = o->ref == 0 ? 0 : 1;
+                        auto& p2 = pr.at(o->way_id);
+                        const double L2 = p2.length_m;
+                        // the part as a Hermite (a Step part: knots at its segment ends, slope 0, and midpoints, half rise, 2 x secant)
+                        KnotFunction F = q.f;
+                        if (F.kind != KnotKind::Hermite) {
+                            std::vector<ProfileKnot> kn;
+                            for (std::size_t k = 0; k < F.knots.size(); ++k) {
+                                kn.push_back({F.knots[k].s_m, F.knots[k].v_m, 0.0});
+                                if (k + 1 < F.knots.size() && F.knots[k + 1].s_m > F.knots[k].s_m) {
+                                    const auto& a = F.knots[k]; const auto& c2 = F.knots[k + 1];
+                                    kn.push_back({0.5 * (a.s_m + c2.s_m), 0.5 * (a.v_m + c2.v_m), 2.0 * (c2.v_m - a.v_m) / (c2.s_m - a.s_m)});
+                                }
+                            }
+                            F.knots = std::move(kn);
+                            F.kind = KnotKind::Hermite;
+                        }
+                        const double sj = q.end == 0 ? L : 0.0;
+                        const double vj = F.at(sj), dj = F.slope_at_or_knot(sj);
+                        // the piece on this way
+                        std::vector<ProfileKnot> k1;
+                        for (const auto& k : F.knots) if (dist(k.s_m) < L - 1e-9) k1.push_back(k);
+                        k1.push_back({sj, vj, dj});
+                        std::sort(k1.begin(), k1.end(), [](const ProfileKnot& a, const ProfileKnot& b) { return a.s_m < b.s_m; });
+                        // the rest on the next way: distance t = x - L from the joint, same travel sense when e == e2 (offset sign kept)
+                        const double sg = q.end == e2 ? 1.0 : -1.0;
+                        const double dxds1 = q.end == 0 ? 1.0 : -1.0, dtds2 = e2 == 0 ? 1.0 : -1.0;
+                        std::vector<ProfileKnot> k2;
+                        const auto put = [&](double t, double v, double dvdx) { k2.push_back({e2 == 0 ? t : L2 - t, sg * v, sg * dvdx * dtds2}); };
+                        put(0.0, vj, dj * dxds1);
+                        for (const auto& k : F.knots) {
+                            const double x = dist(k.s_m);
+                            if (x > L + 1e-9) put(x - L, k.v_m, k.d_m * dxds1);
+                        }
+                        std::sort(k2.begin(), k2.end(), [](const ProfileKnot& a, const ProfileKnot& b) { return a.s_m < b.s_m; });
+                        ProfilePart n2;
+                        n2.f.kind = KnotKind::Hermite;
+                        n2.f.knots = std::move(k2);
+                        n2.rule = q.rule; n2.node_id = q.node_id; n2.end = static_cast<std::int8_t>(e2);
+                        auto& qq = p.offset[qi];
+                        qq.f.kind = KnotKind::Hermite;
+                        qq.f.knots = std::move(k1);
+                        qq.transition = true;
+                        qq.ramp_shift = 0;
+                        p2.offset.push_back(std::move(n2));
+                        any = true;
+                    }
+                }
+                if (!any) break;
+            }
+        };
         // rule 2 at every component node, then rule 4
         for (const auto n : c.nodes) rule2(n, c.ways, pr);
         for (const auto n : c.nodes) cp.tangled += node_links(graph(n)).tangled;
         bool length_fail = false;
+        continue_ramps([](std::int64_t) { return false; });
         for (auto& [w, p] : pr) length_fail = !rule4(p) || length_fail;
         // rule 3: live intervals in dependency order, then secondary ends without one
         // ROADS ruling stale d_p (2026-11-23): a secondary's rule 3 reads its primary's FINAL profile. Intervals run in dependency
@@ -1852,6 +1936,7 @@ struct LaneProfileSolver::Impl {
                 const auto it = pr.find(leg.way_id);
                 if (it == pr.end()) continue;
                 decay_way(leg.way_id);
+                continue_ramps(is_frozen);
                 length_fail = !rule4(it->second) || length_fail;
                 frozen.insert(std::lower_bound(frozen.begin(), frozen.end(), leg.way_id), leg.way_id);
             }
@@ -1948,6 +2033,7 @@ struct LaneProfileSolver::Impl {
         for (const auto n : c.nodes)
             for (const auto& e : graph(n).ends) decay_way(e.way_id);
         // ROADS rulings Q3 / Q3b: the length budget again, now with the rule-3 data stretches placed (ways never read as a primary)
+        continue_ramps(is_frozen);
         for (auto& [w, p] : pr) if (!is_frozen(w)) length_fail = !rule4(p) || length_fail;
         // census: parts changed after rule 3 read them (the last read of a part decides)
         {
