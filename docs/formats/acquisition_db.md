@@ -43,3 +43,10 @@ recomputes (`check_consistency`).
 The ledger and the blobs it references are never evicted: the store grows with the visited area (about the
 downloaded bytes of every raw tile ever acquired), not with time. `origin_store_cap_bytes` only bounds unreferenced
 garbage; the operator's lever is the size of the visited world, or starting a fresh world.
+
+### Source events (increment 6)
+
+`source_event(seq, source_id, pin, kind, detail, created_at)`, `UNIQUE(source_id, pin, kind)`, append-only (triggers), created on
+open if missing like the served tables (no schema version change). `kind` "frozen" is written when a source reports that
+the remote file changed; `detail` is JSON with the reason. A repeat of the same event is `AlreadyPresent`.
+

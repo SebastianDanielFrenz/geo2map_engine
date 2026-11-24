@@ -14,6 +14,7 @@
 #include "g2m/core/geo/utm.h"
 #include "g2m/layer/src_elev.h"
 #include "g2m/layer/tile_container.h"
+#include "g2m/server/request_governor.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <webp/encode.h>
@@ -383,4 +384,129 @@ TEST_CASE("mapterhorn: a changed archive freezes the source; acquired tiles stay
     CHECK(rig.fake.seen.size() == before);
     CHECK((*rig.raw->get(TileAddress{rig.cfg.scope, rig.cfg.layer, k1}))->container() == kept);
     CHECK_FALSE(rig.store->find_ledger("mapterhorn", k2.packed())->has_value());
+}
+
+TEST_CASE("mapterhorn: a freeze is recorded, survives a restart, and leaves the world id and served keys alone", "[acquisition][mapterhorn]") {
+    Rig rig("freeze_persist");
+    auto a = rig.acquirer();
+    const TileKey k1 = home_key();
+    REQUIRE(*a->acquire(k1, 2000) == AcquireOutcome::Imported);
+
+    // a world that started with this archive
+    auto w = rig.store->create_world("{\"elev\":1}", "{}", 2100);
+    REQUIRE(w.ok());
+    REQUIRE(rig.store->add_world_pin(w->id, a->pins()[0]).ok());
+    auto id = rig.store->seal_world(w->id);
+    REQUIRE(id.ok());
+
+    rig.fake.set_etag(kArchiveHttp, "\"arch-2\"");
+    REQUIRE(*a->acquire(home_key(1, 0), 3000) == AcquireOutcome::Frozen);
+    auto ev = rig.store->source_events("mapterhorn");
+    REQUIRE(ev.ok());
+    REQUIRE(ev->size() == 1);
+    CHECK(ev->front().kind == "frozen");
+    CHECK(ev->front().detail.find("remote changed") != std::string::npos);
+    CHECK(*rig.store->compute_world_id(w->id) == *id);   // the world id did not move
+
+    // a restart: a new acquirer on the same stores is frozen at once, makes no request (not even the index), still answers known keys
+    const auto before = rig.fake.seen.size();
+    auto b = MapterhornAcquirer::create(rig.fake, *rig.store, *rig.raw, rig.cfg, 4000);
+    REQUIRE(b.ok());
+    CHECK((*b)->frozen());
+    CHECK(rig.fake.seen.size() == before);
+    CHECK(*(*b)->acquire(k1, 4001) == AcquireOutcome::AlreadyPresent);
+    CHECK(*(*b)->acquire(home_key(0, 1), 4002) == AcquireOutcome::Frozen);
+    CHECK(rig.fake.seen.size() == before);
+    CHECK(rig.store->source_events("mapterhorn")->size() == 1);   // the same event is not written twice
+}
+
+TEST_CASE("mapterhorn: an archive that no longer matches the world's pin freezes the source, even with an unchanged ETag", "[acquisition][mapterhorn]") {
+    Rig rig("pinned");
+    SourcePin pin;
+    {
+        auto a = rig.acquirer();
+        REQUIRE(*a->acquire(home_key(), 2000) == AcquireOutcome::Imported);
+        pin = a->pins()[0];
+    }
+    // a fresh server run on the same stores: the world's pin is handed to the acquirer
+    rig.cfg.expected_pins["region.pmtiles"] = pin;
+    {
+        const std::size_t seen_before = rig.fake.seen.size();
+        auto a = rig.acquirer();
+        REQUIRE(*a->acquire(home_key(1, 0), 3000) == AcquireOutcome::Imported);   // same archive: fine, validators sent from the first read
+        for (std::size_t i = seen_before; i < rig.fake.seen.size(); ++i)
+            if (rig.fake.seen[i].url == kArchiveHttp) CHECK_FALSE(rig.fake.seen[i].if_match.empty());   // even the first read carried If-Match
+    }
+    // the archive is rebuilt behind the same URL, the same ETag and size (validators that do not change): only the identity
+    // (header + root directory + metadata) notices; here the header's maximum zoom differs
+    const int cx = static_cast<int>(std::floor(gx_of(kLon) / kTile)), cy = static_cast<int>(std::floor(gy_of(kLat) / kTile));
+    rig.fake.put(kArchiveHttp, build_archive(cx - 1, cx + 1, cy - 1, cy + 1, rig.terrain, kZoom + 1), "\"arch-1\"");
+    auto a = rig.acquirer();
+    auto r = a->acquire(home_key(0, 1), 5000);
+    REQUIRE(r.ok());
+    CHECK(*r == AcquireOutcome::Frozen);
+    CHECK(a->frozen_reason().find("identity") != std::string::npos);
+    CHECK_FALSE(rig.store->find_ledger("mapterhorn", home_key(0, 1).packed())->has_value());
+}
+
+namespace {
+// Fails the first `fail_first` archive requests with `status` (and a Retry-After), then lets everything through.
+struct Flaky final : IFetcher {
+    IFetcher& inner;
+    int fail_first;
+    int status;
+    int archive_calls = 0;
+    Flaky(IFetcher& i, int n, int s) : inner(i), fail_first(n), status(s) {}
+    Result<FetchResponse> fetch(const FetchRequest& r) override {
+        if (r.url == kArchiveHttp && archive_calls++ < fail_first) {
+            FetchResponse x;
+            x.http_status = status;
+            x.retry_after_s = 3;
+            return x;
+        }
+        return inner.fetch(r);
+    }
+};
+struct TestClock final : IGovernorClock {
+    std::int64_t t = 5'000'000;
+    std::int64_t now_ms() override { return t; }
+    void sleep_ms(std::int64_t ms) override { t += ms; }
+};
+} // namespace
+
+TEST_CASE("mapterhorn: transient 503/429 on the archive are retried behind the governor; a down source is Unavailable, not frozen", "[acquisition][mapterhorn]") {
+    {
+        Rig rig("flaky");
+        Flaky flaky(rig.fake, 2, 503);
+        TestClock clock;
+        GovernedFetcher governed(flaky, rig.cfg.limits.for_source("mapterhorn"), clock, 3);
+        auto a = MapterhornAcquirer::create(governed, *rig.store, *rig.raw, rig.cfg, 1000);
+        REQUIRE(a.ok());
+        auto r = (*a)->acquire(home_key(), 2000);
+        REQUIRE(r.ok());
+        CHECK(*r == AcquireOutcome::Imported);
+        CHECK(governed.stats().retries == 2);
+        CHECK_FALSE((*a)->frozen());
+    }
+    {
+        Rig rig("down");
+        Flaky flaky(rig.fake, 1000, 503);
+        TestClock clock;
+        auto l = rig.cfg.limits.for_source("mapterhorn");
+        l.circuit_open_after_failures = 1;
+        GovernedFetcher governed(flaky, l, clock, 3);
+        auto a = MapterhornAcquirer::create(governed, *rig.store, *rig.raw, rig.cfg, 1000);
+        REQUIRE(a.ok());
+        auto r1 = (*a)->acquire(home_key(), 2000);   // retries exhausted, the circuit opens
+        REQUIRE_FALSE(r1.ok());
+        CHECK(r1.error().code == ErrorCode::Busy);
+        const int calls = flaky.archive_calls;
+        auto r2 = (*a)->acquire(home_key(), 2001);   // open circuit: nothing leaves
+        REQUIRE_FALSE(r2.ok());
+        CHECK(r2.error().code == ErrorCode::Busy);
+        CHECK(flaky.archive_calls == calls);
+        CHECK_FALSE((*a)->frozen());
+        CHECK(rig.store->source_events("mapterhorn")->empty());
+        CHECK_FALSE(rig.store->find_ledger("mapterhorn", home_key().packed())->has_value());   // nothing was recorded for a failure
+    }
 }

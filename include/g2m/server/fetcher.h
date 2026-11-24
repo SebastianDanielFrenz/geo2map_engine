@@ -45,6 +45,7 @@ struct FetchResponse {
     std::int64_t content_length = -1;  // "Content-Length" of THIS response, -1 if absent
     std::int64_t range_start = -1;     // from "Content-Range: bytes a-b/total" of a 206, else -1
     std::int64_t range_total = -1;     // the total after the slash, -1 if absent or "*"
+    bool local_refusal = false;        // set by GovernedFetcher: the request never left (open circuit, exhausted budget); status 503 + retry_after_s
 };
 
 // Thread safety: fetch() may be called concurrently.

@@ -196,3 +196,43 @@ racing workers record identical served hashes, and 12 workers that disagree abou
 per key. Recorded sabotages: answering `AlreadyServed` without the hash comparison and skipping the missing-inputs check
 each fail their cases.
 
+## Failure behaviour (increment 6)
+
+**Remote changed -> freeze** (plan 5.5, `on_remote_changed` = `freeze`). Every range read carries `If-Match` with the
+pinned ETag; a 412, a 200 to a range request, an ETag or size that differs, or (with `MapterhornConfig::expected_pins`,
+the pins the world started with) an archive identity that differs freezes the source: `acquire()` answers `Frozen`,
+acquired tiles are untouched, known keys still answer `AlreadyPresent`, nothing else leaves the machine. The freeze is
+written to the acquisition store as a source event (`source_event`, append-only, one row per source/pin/kind), and a new
+acquirer on the same stores starts frozen without a single request, so a restart does not forget it. The world id does
+not change (it never contained the tiles). A new pin is an operator action and a new world.
+
+**GovernedFetcher** (`g2m/server/request_governor.h`) wraps any `IFetcher` and applies the source's limits.json block:
+`max_requests_per_second_per_host` (token bucket, burst one second), `max_concurrent_requests_per_host`,
+`max_bytes_per_hour_per_source` and `..._per_day_...` (sliding windows; a request is admitted only if its reserved size
+- range length, `max_body_bytes` or `max_file_bytes` - fits, and is settled with the real size, so a window never exceeds
+its budget; a request larger than a budget alone is an error), and retries on transport errors, 408, 429 and 5xx
+(`retry_max_attempts` including the first, `retry_base_s` doubling to `retry_max_s` with full jitter from a seeded
+generator, a larger `Retry-After` wins; no other 4xx is retried). `circuit_open_after_failures` consecutive failed
+fetches (retries exhausted) to a host open its circuit for `circuit_open_s`; while open nothing leaves and the answer is
+a synthetic 503 with `retry_after_s` and `FetchResponse::local_refusal = true`; the first request after that is a
+half-open probe (success closes, failure re-opens). A budget refusal is the same synthetic 503 with the time until
+enough old bytes leave the window. Time goes through `IGovernorClock`, so tests run on a fake clock. The range source
+maps 429/5xx to `ErrorCode::Busy` ("Unavailable, ask again"); Busy never freezes and writes no ledger row.
+
+**AcquisitionQueue** (`g2m/server/acquisition_queue.h`): pending raw keys ordered by squared distance from the key's
+centre to the nearest interest point, ties by (packed key, source id), so the drain order is the same for any insertion
+order and thread count; single flight per (source, key) including the one being worked on; `acquisition_queue_max` bounds
+queued plus in flight (`Full` -> Unavailable); `reprioritize` re-sorts for new interest points.
+
+Tests (`[acquisition][governor]`, `[acquisition][queue]`, tests/server/test_request_governor.cpp; `[acquisition][mapterhorn]`):
+retries and Retry-After and seeded jitter, no retry for 400/403/404/412, the attempt limit, the circuit through open,
+refusal, failed probe and closing probe, byte budgets over 30 simulated hours measured on what the fake network actually
+delivered (no hour or day window above its budget, and the day budget is used), the rate limit on a fake clock, 12 threads
+against a concurrency limit of 3, queue order for 20 shuffled insertion orders and 12 pushing threads, single flight,
+size limit, reprioritising; the freeze persisting across a restart and leaving the world id alone; an archive rebuilt
+behind an unchanged ETag frozen by its identity; transient 503s retried behind the governor and a down source Busy, not
+frozen. Recorded sabotages (each fails its cases): retrying 404, no byte-budget check, a circuit that never opens,
+skipping the identity comparison, ignoring the stored freeze.
+
+Known limit: the identity of a Mapterhorn archive covers header, root directory and metadata, so a rebuild that keeps
+every tile length and the directory structure is not noticed by it (the ETag usually is).

@@ -80,6 +80,18 @@ struct ServedRecord {
 
 enum class ServedOutcome : std::uint8_t { Recorded = 0, AlreadyServed = 1 };
 
+// What happened to a source, append-only (plan 5.5: "records the event in the ledger"): e.g. kind "frozen" when the
+// remote file changed. One row per (source, pin, kind); a repeat is AlreadyPresent.
+struct SourceEvent {
+    std::int64_t seq = 0;
+    std::string source_id;
+    std::int64_t pin_id = 0;            // 0 = not tied to a pin
+    std::string kind;
+    std::string detail;                 // free text or JSON
+    std::int64_t created_at = 0;
+    friend bool operator==(const SourceEvent&, const SourceEvent&) = default;
+};
+
 struct LedgerEntry {
     std::int64_t seq = 0;
     std::string source_id;
@@ -163,6 +175,11 @@ public:
     // (ErrorCode::HashMismatch).
     Result<Reconciliation> reconcile(const std::function<bool(const LedgerEntry&)>& source_has,
                                      std::span<const SourceRowKey> source_rows);
+
+    // ---- source events ------------------------------------------------------------------------------------------
+    Result<AppendOutcome> record_source_event(const std::string& source_id, std::int64_t pin_id, const std::string& kind,
+                                              const std::string& detail, std::int64_t at);
+    Result<std::vector<SourceEvent>> source_events(const std::string& source_id);   // ascending seq
 
     // ---- served-tile ledger -------------------------------------------------------------------------------------
     // One transaction. The world must exist and be sealed (InvalidArgument otherwise). The same etag again is

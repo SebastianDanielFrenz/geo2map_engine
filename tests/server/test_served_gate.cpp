@@ -254,7 +254,7 @@ RaceResult race(int workers, int keys, const std::function<std::string(int, int)
     ServedGate gate(*st, w.id);
     const std::string srcs[] = {"mapterhorn"};
     for (int i = 0; i < keys; ++i) acquire(*st, w, "mapterhorn", key_at(i, 0));
-    std::atomic<int> first_time{0}, refused{0};
+    std::atomic<int> first_time{0}, refused{0}, errors{0};   // Catch2 assertions are not thread safe: workers only count
     std::vector<std::thread> threads;
     for (int t = 0; t < workers; ++t)
         threads.emplace_back([&, t] {
@@ -263,12 +263,13 @@ RaceResult race(int workers, int keys, const std::function<std::string(int, int)
                 const TileKey k = key_at(i, 0);
                 const RequiredInput in[] = {{"mapterhorn", k.packed()}};
                 auto d = gate.serve("g2m.src.elev.mapterhorn", k, hash_str(body_of(i, t)), in, srcs, 100 + n);
-                REQUIRE(d.ok());
+                if (!d.ok()) { ++errors; continue; }
                 if (d->first_time) ++first_time;
                 if (d->state == ServeState::Refused) ++refused;
             }
         });
     for (auto& th : threads) th.join();
+    REQUIRE(errors == 0);
     auto all = st->list_served(w.id);
     REQUIRE(all.ok());
     return {*all, refused.load(), first_time.load()};

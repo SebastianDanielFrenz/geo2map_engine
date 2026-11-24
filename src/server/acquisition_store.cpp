@@ -97,6 +97,16 @@ CREATE TABLE IF NOT EXISTS served_source(
   key INTEGER NOT NULL,
   source_id TEXT NOT NULL,
   PRIMARY KEY(world, layer, key, source_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS source_event(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_id TEXT NOT NULL,
+  pin INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE(source_id, pin, kind));
+CREATE TRIGGER IF NOT EXISTS source_event_no_update BEFORE UPDATE ON source_event BEGIN SELECT RAISE(ABORT, 'source events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS source_event_no_delete BEFORE DELETE ON source_event BEGIN SELECT RAISE(ABORT, 'source events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS served_no_update BEFORE UPDATE ON served BEGIN SELECT RAISE(ABORT, 'served ledger is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS served_no_delete BEFORE DELETE ON served BEGIN SELECT RAISE(ABORT, 'served ledger is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS served_source_no_update BEFORE UPDATE ON served_source BEGIN SELECT RAISE(ABORT, 'served ledger is append-only'); END;
@@ -704,6 +714,38 @@ Result<Reconciliation> AcquisitionStore::reconcile(const std::function<bool(cons
             return make_error(ErrorCode::Malformed, "acquisition store: source-store row (" + row.source_id + ", " + std::to_string(row.raw_key) +
                                                         ") has no ledger entry");
     }
+    return out;
+}
+
+// ---- source events ----------------------------------------------------------------------------------------------
+
+Result<AppendOutcome> AcquisitionStore::record_source_event(const std::string& source_id, std::int64_t pin_id, const std::string& kind,
+                                                            const std::string& detail, std::int64_t at) {
+    std::lock_guard lock(impl_->mu);
+    if (source_id.empty() || kind.empty()) return make_error(ErrorCode::InvalidArgument, "acquisition store: a source event needs a source id and a kind");
+    Impl::Stmt q(*impl_, "INSERT OR IGNORE INTO source_event(source_id, pin, kind, detail, created_at) VALUES(?1, ?2, ?3, ?4, ?5)");
+    q.text(1, source_id).i64(2, pin_id).text(3, kind).text(4, detail).i64(5, at);
+    if (auto r = impl_->run(q, "source event insert"); !r) return r.error();
+    return sqlite3_changes(impl_->db) == 1 ? AppendOutcome::Inserted : AppendOutcome::AlreadyPresent;
+}
+
+Result<std::vector<SourceEvent>> AcquisitionStore::source_events(const std::string& source_id) {
+    std::lock_guard lock(impl_->mu);
+    Impl::Stmt q(*impl_, "SELECT seq, pin, kind, detail, created_at FROM source_event WHERE source_id = ?1 ORDER BY seq");
+    q.text(1, source_id);
+    std::vector<SourceEvent> out;
+    int rc;
+    while ((rc = q.step()) == SQLITE_ROW) {
+        SourceEvent e;
+        e.seq = q.col_i64(0);
+        e.source_id = source_id;
+        e.pin_id = q.col_i64(1);
+        e.kind = q.col_text(2);
+        e.detail = q.col_text(3);
+        e.created_at = q.col_i64(4);
+        out.push_back(std::move(e));
+    }
+    if (rc != SQLITE_DONE) return impl_->db_error(rc, "source events read");
     return out;
 }
 

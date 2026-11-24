@@ -149,10 +149,20 @@ struct MapterhornAcquirer::Impl {
         rc.user_agent = cfg.limits.user_agent_header();
         rc.timeout_s = static_cast<std::uint32_t>(lim.request_timeout_s);
         rc.max_range_bytes = static_cast<std::uint64_t>(lim.max_range_bytes);
+        const auto expected = cfg.expected_pins.find(a.name);
+        if (expected != cfg.expected_pins.end()) {
+            // The world started with this archive: its validators are sent from the very first read, so a replaced
+            // archive answers 412 instead of being learned as the new truth.
+            const json d = json::parse(expected->second.detail, nullptr, false);
+            if (d.is_object() && d.contains("etag") && d["etag"].is_string()) rc.pinned_etag = d["etag"].get<std::string>();
+            if (d.is_object() && d.contains("size") && d["size"].is_number_integer()) rc.pinned_size = d["size"].get<std::int64_t>();
+        }
         o.range = std::make_unique<FetcherRangeSource>(fetcher, rc);
         auto reader = PmtilesReader::open(*o.range, cfg.limits.pmtiles, static_cast<std::uint64_t>(lim.directory_cache_bytes));
         if (!reader) return reader.error();
         o.reader = std::move(*reader);
+        if (expected != cfg.expected_pins.end() && expected->second.identity != o.reader->identity_sha256())
+            return make_error(ErrorCode::HashMismatch, "remote changed: archive '" + a.name + "' no longer has the identity this world pinned");
         const PmtilesHeader& h = o.reader->header();
         if (h.tile_type != 4) return make_error(ErrorCode::Unsupported, "mapterhorn: archive '" + a.name + "' is not WebP");
         json detail;
@@ -171,9 +181,14 @@ struct MapterhornAcquirer::Impl {
         return &open.emplace(a.name, std::move(o)).first->second;
     }
 
-    Result<AcquireOutcome> freeze(const Error& e) {
+    // Freezing is remembered in the acquisition store, so a restart does not forget it (plan 5.5).
+    Result<AcquireOutcome> freeze(const Error& e, std::int64_t pin_id, std::int64_t now) {
         frozen = true;
         reason = e.message;
+        json detail;
+        detail["reason"] = e.message;
+        auto ev = store.record_source_event(cfg.source.id, pin_id, "frozen", detail.dump(), now);
+        if (!ev) return ev.error();
         return AcquireOutcome::Frozen;
     }
 
@@ -203,7 +218,7 @@ struct MapterhornAcquirer::Impl {
         if (!arch) return make_error(ErrorCode::NotFound, "mapterhorn: no archive covers the key");
         auto opened = open_archive(*arch, now);
         if (!opened) {
-            if (is_remote_changed(opened.error())) return freeze(opened.error());
+            if (is_remote_changed(opened.error())) return freeze(opened.error(), 0, now);
             return opened.error();
         }
         Open& o = **opened;
@@ -228,7 +243,7 @@ struct MapterhornAcquirer::Impl {
         plan.max_range_bytes = lim.max_range_bytes;
         auto tiles = o.reader->read_tiles(ids, plan);
         if (!tiles) {
-            if (is_remote_changed(tiles.error())) return freeze(tiles.error());
+            if (is_remote_changed(tiles.error())) return freeze(tiles.error(), o.pin.id, now);
             return tiles.error();
         }
 
@@ -318,6 +333,17 @@ Result<std::unique_ptr<MapterhornAcquirer>> MapterhornAcquirer::create(IFetcher&
     if (config.source.kind != AcquisitionSourceKind::Pmtiles || config.layer.empty() || config.scope.empty())
         return make_error(ErrorCode::InvalidArgument, "mapterhorn: config needs a pmtiles source, a scope and a layer");
     auto impl = std::make_unique<Impl>(fetcher, store, raw, std::move(config));
+    {
+        // A source frozen before (this run or an earlier one) stays frozen: no request at all, ledger answers still work.
+        auto events = impl->store.source_events(impl->cfg.source.id);
+        if (!events) return events.error();
+        for (const auto& e : *events)
+            if (e.kind == "frozen") {
+                impl->frozen = true;
+                impl->reason = e.detail;
+                return std::unique_ptr<MapterhornAcquirer>(new MapterhornAcquirer(std::move(impl)));
+            }
+    }
     auto idx = impl->fetch_whole(impl->cfg.source.index_url, now, "download_urls.json");
     if (!idx) return idx.error();
     auto parsed = parse_mapterhorn_index(*idx);

@@ -10,6 +10,8 @@ add_library(g2m_server STATIC
   acquisition_config.cpp
   acquisition_store.cpp
   served_gate.cpp
+  request_governor.cpp
+  acquisition_queue.cpp
 )
 target_include_directories(g2m_server PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(g2m_server
