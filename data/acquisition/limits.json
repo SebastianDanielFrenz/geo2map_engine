@@ -1,6 +1,6 @@
 {
   "format": "g2m.acquisition_limits/1",
-  "source": "Every number is an [AS] engineering budget chosen so that one server stays a polite, small client of its sources (docs/pipeline/acquisition.md section 'Limits'). Values are integers: bytes, seconds, counts, metres. An operator overrides any key in a local overlay file of the same format (never committed), merged last.",
+  "source": "Every number is an [AS] engineering budget chosen so that one server stays a polite, small client of its sources (docs/pipeline/acquisition.md section 'Limits'). Values are integers: bytes, seconds, counts, metres. The osm index keys (import_rss_budget_bytes, index_*, background_build) are [AS], source ROADS 2026-11-25. An operator overrides any key in a local overlay file of the same format (never committed), merged last.",
   "global": {
     "origin_store_cap_bytes": 107374182400,
     "origin_inline_max_bytes": 65536,
@@ -26,7 +26,13 @@
     "circuit_open_s": 120,
     "directory_cache_bytes": 268435456,
     "prefetch_radius_m": 3000,
-    "import_peak_rss_warn_bytes": 0
+    "import_peak_rss_warn_bytes": 0,
+    "import_rss_budget_bytes": 0,
+    "index_disk_budget_bytes": 0,
+    "index_spill_buffer_bytes": 0,
+    "index_node_cache_bytes": 0,
+    "index_sort_chunk_bytes": 0,
+    "background_build": 0
   },
   "sources": {
     "glo30": {},
@@ -42,7 +48,13 @@
       "circuit_open_after_failures": 3,
       "circuit_open_s": 900,
       "prefetch_radius_m": 20000,
-      "import_peak_rss_warn_bytes": 8589934592
+      "import_peak_rss_warn_bytes": 8589934592,
+      "import_rss_budget_bytes": 2147483648,
+      "index_disk_budget_bytes": 42949672960,
+      "index_spill_buffer_bytes": 268435456,
+      "index_node_cache_bytes": 268435456,
+      "index_sort_chunk_bytes": 536870912,
+      "background_build": 0
     }
   },
   "pmtiles": {

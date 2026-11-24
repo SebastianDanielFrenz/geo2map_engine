@@ -37,6 +37,13 @@ struct SourceLimits {
     // Peak resident memory of one import of this source above which a measurement tool warns (acquire_smoke). A
     // warning threshold only, nothing is refused; 0 = none.
     std::int64_t import_peak_rss_warn_bytes = 0;
+    // OSM on-disk index (docs/formats/osm_index.md; ROADS ruling 2026-11-25), all [AS]; 0 = not used by this source.
+    std::int64_t import_rss_budget_bytes = 0;     // peak resident memory the index stages are sized to; the smoke tool measures against it
+    std::int64_t index_disk_budget_bytes = 0;     // disk of all extract indexes together; over it the least recently used one is deleted
+    std::int64_t index_spill_buffer_bytes = 0;    // stage 1: partition spill buffers (all partitions together)
+    std::int64_t index_node_cache_bytes = 0;      // node page cache (stage 1 way pass and stage 2)
+    std::int64_t index_sort_chunk_bytes = 0;      // stage 1: one partition sorted in memory at a time
+    std::int32_t background_build = 0;            // 1 = build every tile of an extract in the background (default 0: requested tile + ring only)
     friend bool operator==(const SourceLimits&, const SourceLimits&) = default;
 };
 

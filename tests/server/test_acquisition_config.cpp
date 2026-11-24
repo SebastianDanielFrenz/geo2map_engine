@@ -95,6 +95,14 @@ TEST_CASE("acquisition limits: the shipped file equals the documented defaults",
     CHECK(osm.prefetch_radius_m == 20000);
     CHECK(osm.import_peak_rss_warn_bytes == 8ll * 1024 * 1024 * 1024);   // [AS] warning threshold, 8 GB
     CHECK(l.defaults.import_peak_rss_warn_bytes == 0);
+    // OSM index keys ([AS], ROADS 2026-11-25)
+    CHECK(osm.import_rss_budget_bytes == 2ll * 1024 * 1024 * 1024);
+    CHECK(osm.index_disk_budget_bytes == 40ll * 1024 * 1024 * 1024);
+    CHECK(osm.index_spill_buffer_bytes == 256ll * 1024 * 1024);
+    CHECK(osm.index_node_cache_bytes == 256ll * 1024 * 1024);
+    CHECK(osm.index_sort_chunk_bytes == 512ll * 1024 * 1024);
+    CHECK(osm.background_build == 0);
+    CHECK(l.defaults.import_rss_budget_bytes == 0);
     CHECK(osm.max_file_bytes == l.defaults.max_file_bytes);   // not overridden: inherited
 
     // An unknown source id gets the defaults.
@@ -147,6 +155,10 @@ TEST_CASE("acquisition limits: wrong types and out-of-range values are rejected 
     // A per-source override is range checked as the resolved block, with the source's own path.
     expect_rejected([](json& j) { j["sources"]["osm"]["request_timeout_s"] = 86401; }, "sources.osm.request_timeout_s out of range");
     expect_rejected([](json& j) { j["sources"] = json::array(); }, "sources must be an object");
+    // the OSM index keys
+    expect_rejected([](json& j) { j["sources"]["osm"]["background_build"] = 2; }, "sources.osm.background_build out of range");
+    expect_rejected([](json& j) { j["sources"]["osm"]["index_disk_budget_bytes"] = -1; }, "index_disk_budget_bytes out of range");
+    expect_rejected([](json& j) { j["defaults"].erase("index_node_cache_bytes"); }, "index_node_cache_bytes");
 }
 
 TEST_CASE("acquisition limits: cross-key rules", "[server][acquisition]") {
