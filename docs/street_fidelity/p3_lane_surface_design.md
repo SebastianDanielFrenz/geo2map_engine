@@ -185,7 +185,16 @@ check's live-interval list (the junction notes), A1 roles (lane-graph links only
 (Rejected: classifying on the held edge - placement fed classification, A2 turned 228 junctions into steep 5 m
 shared stubs.)
 
-Each way keeps its fitted reference line (`road_reference.h`, unchanged). Its lanes are placed by a lateral offset
+Each way keeps its fitted reference line (`road_reference.h`), with one lane-profile setting: **no corner at a way's interior
+junction** (ROADS ruling AA1, 2026-11-24). The fitter splits a way into stretches at every node of degree != 2, also inside the
+way, and fits each stretch alone; a stretch end took the extrapolated or end-segment heading, so the frame had a corner at every
+interior junction (the T1 frame split, AA0). With `lane_profile_fit_limits` (`smooth_interior_junctions`) both stretch ends at a
+junction inside the way take the interior-vertex heading - the length-weighted bisector of the way's own segments, the way's
+continuation as far point, as a degree-2 way join already does. Junctions at a way's end are unchanged. Rejected: the chain's
+continuation across a different way (the reference is per way and shared by every chain through the node: 204 ambiguous nodes in
+the region, three new I5 and one I4). The plan and the old path keep their own limits. Region (home-2026-09r1, on Y3b): fm 691 ->
+695 (four passing components newly measured), failing 30 -> 28: 9574617618 shear -> none, 5869442109 I4 -> none.
+Its lanes are placed by a lateral offset
 function c(s) added to the tag-derived free placement, and by per-band width functions w_b(s). Both are sums of
 parts; a part is a C1 function over a knot list, either a **smooth step** between knots (rules 2 and 4) or a
 **monotone cubic Hermite** (rule 3, ROADS ruling 3). The values come from a **construction in

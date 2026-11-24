@@ -346,7 +346,24 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
     // lateral offsets do not jump by t * delta-heading across the join.
     JoinHeadings joins;
     if (!closed) for (const bool at_end : {false, true}) {
-        if ((at_end ? knots.back() : knots.front()).junction) continue;
+        if ((at_end ? knots.back() : knots.front()).junction) {
+            // ROADS ruling AA1: an interior junction of the way takes the way's own continuation as the far point.
+            const bool interior = at_end ? stretch.end_ref + 1 < wi->node_ids.size() : stretch.start_ref > 0;
+            if (!limits.smooth_interior_junctions || !interior || knots.size() < 2) continue;
+            const auto here = at_end ? knots.back().p : knots.front().p;
+            std::optional<geom::PointMm> far;
+            const auto step = at_end ? std::ptrdiff_t{1} : std::ptrdiff_t{-1};
+            for (auto k = static_cast<std::ptrdiff_t>(at_end ? stretch.end_ref : stretch.start_ref) + step;
+                 k >= 0 && k < static_cast<std::ptrdiff_t>(wi->node_ids.size()); k += step) {
+                const auto p = graph.nodes[node_index(wi->node_ids[static_cast<std::size_t>(k)])].position;
+                if (!(p == here)) { far = p; break; }
+            }
+            if (!far) continue;
+            (at_end ? joins.end : joins.start) = at_end ?
+                bisector_heading(direction(knots[knots.size() - 2].p, here), direction(here, *far)) :
+                bisector_heading(direction(*far, here), direction(here, knots[1].p));
+            continue;
+        }
         const auto neighbour = join(id, stretch, at_end); if (!neighbour) return neighbour.error();
         if (!*neighbour) continue;
         const auto bi = std::lower_bound(graph.ways.begin(), graph.ways.end(), (*neighbour)->way_id,

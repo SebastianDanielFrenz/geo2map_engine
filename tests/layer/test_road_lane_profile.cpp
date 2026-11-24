@@ -46,6 +46,7 @@
 //                                          -> Z4 claim fails (fallback nose_outside_component)
 //   SA48 the verifier reads the raw reference (its gap_at calls with raw_ref)   -> Z4 verify fails (node gap != g_free0 -4.491, the 1 m sample past open_m 48.10 still < 0)
 //   SA49 I1 only on the nose_step_m samples (the 1 m loop removed)                       -> Y3b fails (worst at the 10 m sample, +0.2123, not 11 m)
+//   SA50 lane_profile_fit_limits without smooth_interior_junctions                       -> AA1 fails (the two-leg frame keeps its 0.108 rad corner at node 5)
 // ROADS ruling W1, 2026-11-23 (rule 2 measures c0 without the other end's compressible parts):
 //   SA39 the old c0 (every part of the current profile)   -> W1 fails (I2 -0.536 at the group joint, the far ramp's value)
 //   SA40 rule 2's width deltas against every part of the current profile   -> W1 width fails (I2 -0.302 at the group joint)
@@ -1144,6 +1145,10 @@ TEST_CASE("S3 lane profile: the ramp-out ends at a fork node it would cross", "[
 // polyline corner at a stretch boundary and smooths the same vertex otherwise (cos 0.9224 vs 0.9354; node 5 at 12.000 m: L_ov
 // 13.397 vs 13.628, the same split on the raw reference) - a separate finding (AA0). A side way at node 5 in the reference too
 // would split its chain there as well.
+// ROADS ruling AA1 (2026-11-24): the lane-profile frame now has no corner at node 5 (test AA1 below), but the moved fixture still
+// differs: the two-leg way is fitted as two stretches (2 -> 5 starts on its segment direction), the one-leg way as one stretch
+// 2 -> 5 -> 4 (its own fit, -0.3453 rad at node 5 vs -0.2958 with node 5 at (10, -3)), so the free geometry differs (L_ov 16.85 vs
+// 15.28 m). The assertion above stays as it is.
 TEST_CASE("T1 lane profile: two chain legs on one way make one part", "[layer][lane_profile][roads]") {
     const auto mk = [](bool side) {
         std::vector<RoadGraphWay> w{way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5, 4}, oneway(1, "trunk_link"))};
@@ -1191,6 +1196,40 @@ TEST_CASE("T1 lane profile: two chain legs on one way make one part", "[layer][l
     CHECK(n->cap_o == 1);               // S3: the overlap's ramp-out ends at node 5 (degree 3) in the two-leg fixture
     CHECK(std::abs(c2(ps, node5)) < 1e-9);
     CHECK(std::abs(c2(pr, node5)) > 0.01);   // the one-leg reference ramps on past it
+}
+
+// ROADS ruling AA1 (2026-11-24): at a junction INSIDE a way (node 5 of way 12, where way 14 leaves) the lane-profile frame takes the
+// same heading as at an interior vertex: both stretch ends get the length-weighted bisector of the way's own segments (the way's
+// continuation as far point, bisector_heading), so the frame has no corner there. The same way without the side way is NOT equal
+// at node 5 under the lane profile's limits: its one stretch 2 -> 5 -> 4 is fitted as a whole (-0.3453 rad at node 5).
+// Sabotage SA50 (lane_profile_fit_limits without smooth_interior_junctions): the two-leg frame keeps its corner (0.108 rad).
+TEST_CASE("AA1 lane profile: the frame has no corner at a way's interior junction (ROADS ruling AA1)", "[layer][lane_profile][roads]") {
+    const auto heading_at = [](bool side, bool smooth, double st) {
+        std::vector<RoadGraphWay> w{way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5, 4}, oneway(1, "trunk_link"))};
+        if (side) w.push_back(way(14, {5, 9}, oneway(1, "trunk_link")));
+        std::vector<std::pair<std::int64_t, std::pair<int, int>>> pts{{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {10, -3}}, {4, {240, -100}}};
+        if (side) pts.push_back({9, {80, -120}});
+        const auto g = graph_of(std::move(pts), std::move(w));
+        const auto b = RoadReferenceBuilder::make(g);
+        REQUIRE(b);
+        auto limits = lane_profile_fit_limits(builtin_road_rules_de());
+        if (!smooth) limits.smooth_interior_junctions = false;
+        const auto ref = b->fit(12, limits);
+        REQUIRE(ref);
+        const auto pose = ref->at(st);
+        REQUIRE(pose);
+        return pose->heading;
+    };
+    const double node5 = std::hypot(10.0, 3.0), e = 1e-3;
+    const double two_in = heading_at(true, true, node5 - e), two_out = heading_at(true, true, node5 + e);
+    const double raw_in = heading_at(true, false, node5 - e), raw_out = heading_at(true, false, node5 + e);
+    // the interior-vertex heading at node 5: segment 2 -> 5 turned toward 5 -> 4 by l0 / (l0 + l1)
+    const double h0 = std::atan2(-3.0, 10.0), h1 = std::atan2(-97.0, 230.0), l0 = std::hypot(10.0, 3.0), l1 = std::hypot(230.0, 97.0);
+    const double bis = h0 + (h1 - h0) * l0 / (l0 + l1);
+    CAPTURE(two_in, two_out, raw_in, raw_out, bis);
+    CHECK(std::abs(raw_in - raw_out) > 0.05);      // the premise: a stretch boundary without AA1 is a corner (0.108 rad)
+    CHECK(std::abs(two_in - two_out) < 1e-4);      // AA1: no corner at the interior junction
+    CHECK(std::abs(two_in - bis) < 1e-4);          // and the heading there is the interior vertex's
 }
 
 // ROADS ruling T3 (2026-11-23): pointwise data is never compressed. A rule-3 offset part at end 0 blocks to 10 m but its data runs

@@ -41,6 +41,12 @@ struct ReferenceFitLimits {
     // fallback. Both zero = no bound (the fitter's behaviour before G2M-024). Set from the road rules (reference block).
     double chord_half_width_factor = 0;
     double chord_margin_m = 0;
+    // ROADS ruling AA1 (2026-11-24): a stretch end at a junction (degree >= 3) INSIDE the way takes the same bisector
+    // heading as an interior vertex, from the way's own continuation beyond the node (as JoinHeadings does at a degree-2
+    // way join), so the way's frame has no corner at its interior junctions. Off: the end keeps the extrapolated or end-
+    // segment heading. Junctions at a way's end are untouched (a different-way continuation is ambiguous: the reference is
+    // shared by every chain through the node). Set by the lane profile only.
+    bool smooth_interior_junctions = false;
 };
 struct RoadStretch { std::uint32_t start_ref = 0, end_ref = 0; };
 // The single other way at a degree-two stretch end (a way join), as seen in the

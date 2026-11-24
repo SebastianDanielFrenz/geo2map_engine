@@ -115,6 +115,14 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
     r.content_sha256 = Sha256::of(bytes);
     return r;
 }
+ReferenceFitLimits lane_profile_fit_limits(const RoadRules& rules) {
+    ReferenceFitLimits served;
+    served.allow_curvature_exceptions = true;
+    served.chord_half_width_factor = static_cast<double>(rules.reference.chord_half_width_percent) / 100.0;
+    served.chord_margin_m = static_cast<double>(rules.reference.chord_margin_mm) / 1000.0;
+    served.smooth_interior_junctions = true;   // ROADS ruling AA1: the lane-profile frame has no corner at a way's interior junctions
+    return served;
+}
 const LaneProfileRules& builtin_lane_profile_rules_de() {
     static const LaneProfileRules rules = [] {
         auto loaded = load_lane_profile_rules(builtin_lane_graph_rules_de_bytes());
@@ -515,13 +523,7 @@ std::string_view way_tag(const RoadGraphWay& w, std::string_view key) {
     for (const auto& [k, v] : w.tags) if (k == key) return v;
     return {};
 }
-ReferenceFitLimits served_fit_limits(const RoadRules& rules) {
-    ReferenceFitLimits served;
-    served.allow_curvature_exceptions = true;
-    served.chord_half_width_factor = static_cast<double>(rules.reference.chord_half_width_percent) / 100.0;
-    served.chord_margin_m = static_cast<double>(rules.reference.chord_margin_mm) / 1000.0;
-    return served;
-}
+ReferenceFitLimits served_fit_limits(const RoadRules& rules) { return lane_profile_fit_limits(rules); }
 double mm(std::int64_t v) { return static_cast<double>(v) / 1000.0; }
 
 // One 1 m sample of a fitted reference.

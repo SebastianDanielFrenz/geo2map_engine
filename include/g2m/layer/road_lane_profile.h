@@ -61,6 +61,9 @@ struct LaneProfileRules {
 // a source beginning "[assumed]" or "[measured]").
 Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> json);
 const LaneProfileRules& builtin_lane_profile_rules_de();
+// The planar reference fit the lane profile uses for its frames: the served limits (chord bound from the road rules,
+// curvature exceptions) plus smooth_interior_junctions (ROADS ruling AA1).
+ReferenceFitLimits lane_profile_fit_limits(const RoadRules& rules);
 
 struct ProfileKnot {
     double s_m = 0, v_m = 0;
