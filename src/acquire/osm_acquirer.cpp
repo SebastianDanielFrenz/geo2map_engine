@@ -157,6 +157,7 @@ struct OsmAcquirer::Impl {
     SourceLimits lim;
     std::vector<OsmExtract> extracts;
     OriginHash index_hash{};
+    bool index_pinned = false;           // the index came from the epoch's recorded copy, not from the network
     std::string epoch;
     bool frozen = false;
     std::string reason;
@@ -671,9 +672,39 @@ Result<std::unique_ptr<OsmAcquirer>> OsmAcquirer::create(IFetcher& fetcher, Acqu
             }
     }
     if (!impl->frozen) {   // a frozen source makes no request at all
-        auto idx = impl->fetch_small(impl->cfg.source.index_url, static_cast<std::uint64_t>(impl->lim.max_range_bytes) * 8, now, true);
-        if (!idx) return idx.error();
-        auto parsed = parse_geofabrik_index(*idx);
+        // The index of an epoch is pinned: the first create of the epoch fetches it and records `index:<epoch>` (its
+        // hash); every later create of the same epoch reads that copy and makes no request. A different remote index
+        // is ignored until the next epoch (it is not served data, so nothing freezes).
+        std::optional<std::vector<std::uint8_t>> bytes;
+        {
+            auto events = impl->store.source_events(impl->cfg.source.id);
+            if (!events) return events.error();
+            for (const auto& e : *events) {
+                if (e.kind != "index:" + impl->epoch) continue;
+                const auto d = json::parse(e.detail, nullptr, false);
+                if (d.is_discarded() || !d.is_object() || !d.contains("sha256") || !d["sha256"].is_string()) continue;
+                const auto dg = digest_from_hex(d["sha256"].get<std::string>());
+                if (!dg) continue;
+                auto blob = impl->store.get_origin(*dg);
+                if (!blob) return blob.error();
+                if (!blob->has_value()) continue;   // the blob was evicted: fetch again (the pin event stays the first one)
+                impl->index_hash = *dg;
+                bytes = std::move(**blob);
+                impl->index_pinned = true;
+                break;
+            }
+        }
+        if (!bytes) {
+            auto idx = impl->fetch_small(impl->cfg.source.index_url, static_cast<std::uint64_t>(impl->lim.max_range_bytes) * 8, now, true);
+            if (!idx) return idx.error();
+            bytes = std::move(*idx);
+            json detail;
+            detail["url"] = impl->cfg.source.index_url;
+            detail["sha256"] = hex_of(impl->index_hash);
+            auto ev = impl->store.record_source_event(impl->cfg.source.id, 0, "index:" + impl->epoch, detail.dump(), now);
+            if (!ev) return ev.error();
+        }
+        auto parsed = parse_geofabrik_index(*bytes);
         if (!parsed) return parsed.error();
         impl->extracts = std::move(*parsed);
     }

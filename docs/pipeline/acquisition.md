@@ -286,8 +286,7 @@ A key no extract covers gets a tombstone ("no extract of the index covers this k
 - **Status** (`OsmAcquirer::status()`, any thread, increment 8's progress line): phase Idle/Downloading/Importing/Frozen,
   extract id, `bytes_done/bytes_total` of the file, `tiles_done/tiles_total` of the import, last error.
 
-Known limits: the index is fetched at every create (it is not pinned by an event: a new Geofabrik extract appearing between
-two runs can change the choice for keys not yet acquired, never for acquired ones); the whole-extract import holds the
+Known limits: the whole-extract import holds the
 extract's region set in memory (as the offline tiler does), so peak memory scales with the extract.
 
 Tests (`[acquisition][osm]`, tests/acquire/test_osm_acquirer.cpp): a Geofabrik double serves the committed Frankfurt-Hoechst
@@ -388,3 +387,11 @@ download), and the first visit of every zone of a big extract cost a pass. Test 
 12.4 deg E straddles the 12 deg boundary; after ONE acquire every tile of zone 33 east of the boundary inside the polygon
 has a ledger row, tiles of the extended strip and outside the polygon have none, and asking for a zone-33 tile is
 `AlreadyPresent` with no request. Recorded sabotage: `zones_of` returning no zones fails it.
+
+### The index is pinned per epoch (OSM acquirer)
+
+The first `create` of an epoch fetches `index-v1.json`, stores it as an origin blob (`record_fetch` row with its hash) and
+records the source event `index:<epoch>` (detail: url and SHA-256). Every later `create` of the same epoch reads that
+blob and makes no request; a remote index that changed in between (a new or removed extract) is ignored until the next
+epoch and nothing freezes, because the index is not served data. If the blob was evicted from the origin store the index
+is fetched again (the first event stays the record). Test `[osm][index]`; recorded sabotage: ignoring the event fails it.

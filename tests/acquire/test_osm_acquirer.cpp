@@ -609,3 +609,33 @@ TEST_CASE("osm: a key inside a polygon's hole is not served by that extract; a k
     CHECK(a->extracts_for(TileKey{kZone, 2, 457, 5430}) == std::vector<std::string>{"ring"});   // 468 km: the halo reaches the hole, the ring still covers part of it
     CHECK(a->extracts_for(TileKey{kZone, 2, 456, 5430}) == std::vector<std::string>{"ring"});   // 467 km, halo inside the ring
 }
+
+TEST_CASE("osm: the index is pinned per epoch - a second create makes no index request and ignores a changed remote index until the next epoch", "[acquisition][osm][index]") {
+    Rig rig("index_pin");
+    {
+        auto a = rig.acquirer();
+        CHECK(rig.fake.count("index-v1.json") == 1);
+        CHECK(a->extracts_for(kKey) == std::vector<std::string>{"hessen_test"});
+    }
+    // The remote index changes (a new, smaller extract appears and the old one is gone).
+    rig.fake.put(kIndex, make_index({{"new_test", 465000, 485000, 5550000, 5570000}}), "\"idx2\"");
+    {
+        auto a = rig.acquirer();
+        CHECK(rig.fake.count("index-v1.json") == 1);   // reused: no request
+        CHECK(a->extracts_for(kKey) == std::vector<std::string>{"hessen_test"});   // the pinned copy still decides
+        CHECK_FALSE(a->frozen());                       // not served data: nothing freezes
+    }
+    // The pin is a source event with the index hash and a fetch row; a new epoch fetches the new index.
+    auto events = rig.store->source_events("osm");
+    REQUIRE(events.ok());
+    int pins = 0;
+    for (const auto& e : *events) pins += e.kind == "index:" + std::string(kEpoch);
+    CHECK(pins == 1);
+    rig.cfg.epoch = "270101";
+    rig.serve("new_test", rig.pbf);   // (dated URLs differ by epoch; the index is all this check needs)
+    {
+        auto a = rig.acquirer();
+        CHECK(rig.fake.count("index-v1.json") == 2);
+        CHECK(a->extracts_for(kKey) == std::vector<std::string>{"new_test"});
+    }
+}
