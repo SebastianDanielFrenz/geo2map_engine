@@ -29,6 +29,11 @@ struct AcquisitionStatus {
     std::vector<AcquisitionSourceStatus> sources;   // ascending source id
 };
 
+// The wire form (GET {base}/g2m/v1/acquisition/status): {"format": "g2m.acquisition_status/1", "enabled": bool,
+// "sources": [{every AcquisitionSourceStatus field under its own name}]}. Stable key order, no whitespace.
+inline constexpr const char* kAcquisitionStatusFormat = "g2m.acquisition_status/1";
+std::string acquisition_status_json(const AcquisitionStatus& status);
+
 class IAcquisitionStatus {
 public:
     virtual ~IAcquisitionStatus() = default;

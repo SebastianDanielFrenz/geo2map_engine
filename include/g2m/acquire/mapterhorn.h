@@ -90,6 +90,13 @@ public:
     bool frozen() const;
     const std::string& frozen_reason() const;
     AcquireStats stats() const;
+    // What acquire() is doing now, readable from any thread: `busy` while a key is read, and the tile ranges of that
+    // key (total known from the archive's directories before the first tile byte moves).
+    struct Status {
+        bool busy = false;
+        std::uint64_t bytes_done = 0, bytes_total = 0;
+    };
+    Status status() const;
     // The pin of the archive used by the last acquire() (empty before the first).
     const std::vector<SourcePin>& pins() const;
 

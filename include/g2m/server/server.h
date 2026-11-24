@@ -83,7 +83,7 @@ struct ServerConfig {
     const IAcquisitionStatus* acquisition = nullptr;
 };
 
-class Server {
+class Server : public IAcquisitionStatus {
 public:
     explicit Server(ServerConfig config);
     ~Server();
@@ -94,7 +94,7 @@ public:
 
     // What on-demand acquisition is doing now (the client's progress line). enabled = false when no acquisition status
     // source is configured.
-    AcquisitionStatus acquisition_status() const;
+    AcquisitionStatus acquisition_status() const override;
 
     // Makes a release live; source_scope names its raw tiles in the source
     // store (LocalSourceUpstream). The first release added is the default.

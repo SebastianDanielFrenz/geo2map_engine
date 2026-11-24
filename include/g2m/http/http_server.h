@@ -16,6 +16,7 @@
 #pragma once
 
 #include "g2m/core/result.h"
+#include "g2m/server/acquisition_status.h"
 #include "g2m/server/transport.h"
 
 #include <cstdint>
@@ -33,6 +34,10 @@ struct HttpServerConfig {
     std::uint32_t read_timeout_ms = 10000;    // per request read (also the keep-alive idle limit)
     std::uint32_t write_timeout_ms = 60000;
     std::size_t keep_alive_max_requests = 1000;
+    // GET {base_path}/g2m/v1/acquisition/status (docs/protocol/README.md): the JSON of acquisition_status_json for this
+    // source (a Server's acquisition_status, an AcquiringUpstream). Null: the route still answers, with enabled = false
+    // and no sources. Read-only; must outlive the HttpServer.
+    const IAcquisitionStatus* acquisition = nullptr;
 };
 
 struct HttpServerStats {

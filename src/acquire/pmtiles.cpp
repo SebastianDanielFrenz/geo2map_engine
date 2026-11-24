@@ -441,6 +441,9 @@ Result<std::vector<std::optional<std::vector<std::uint8_t>>>> PmtilesReader::rea
         groups.push_back(Group{r.file_offset, end, {r}});
     }
 
+    std::uint64_t planned_total = 0, planned_done = 0;
+    for (const Group& g : groups) planned_total += g.last - g.first;
+    if (plan.on_progress) plan.on_progress(0, planned_total);
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::vector<std::uint8_t>> decoded;
     for (const Group& g : groups) {
         // A single tile larger than max_range is read as its own range; the source enforces its own cap.
@@ -452,6 +455,8 @@ Result<std::vector<std::optional<std::vector<std::uint8_t>>>> PmtilesReader::rea
             ++impl_->stats.tile_range_reads;
             impl_->stats.tile_range_bytes += bytes->size();
         }
+        planned_done += bytes->size();
+        if (plan.on_progress) plan.on_progress(planned_done, planned_total);
         for (const auto& m : g.members) {
             const std::span<const std::uint8_t> stored(bytes->data() + (m.file_offset - g.first), static_cast<std::size_t>(m.length));
             auto tile = inflate_section(stored, impl_->header.tile_compression, static_cast<std::uint64_t>(impl_->limits.max_tile_bytes), "WebP tile");

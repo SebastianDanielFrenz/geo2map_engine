@@ -363,9 +363,8 @@ flowchart LR
   the player is acquired first.
 - **Tiles.** 503 with `retry_after_s` is not an error: draw the area as "loading" and ask again after the delay; 404 is
   final (no data there, or acquisition off).
-- **Not built**: a wire route for the status (`GET /g2m/v1/acquisition/status`): the integrated server is in-process, a
-  hosted g2m server would need it; and the GLO-30 fallback upstream (plan increment 4's table row), which needs the owner's
-  OK on the source and licence.
+- **Wire route**: `GET /g2m/v1/acquisition/status` exists (see "Status over HTTP"); the integrated server is in-process, a
+  hosted g2m server serves it. The GLO-30 fallback upstream is built in a later increment (see below).
 
 Tests (`[acquisition][upstream]`, tests/server/test_acquiring_upstream.cpp, plus the OSM adapter case in tests/acquire):
 scripted fake acquirers and a counting fetcher, no network. Disabled: 0 acquirers and 0 requests; enabled with no request:
@@ -395,3 +394,15 @@ records the source event `index:<epoch>` (detail: url and SHA-256). Every later 
 blob and makes no request; a remote index that changed in between (a new or removed extract) is ignored until the next
 epoch and nothing freezes, because the index is not served data. If the blob was evicted from the origin store the index
 is fetched again (the first event stays the record). Test `[osm][index]`; recorded sabotage: ignoring the event fails it.
+
+### Status over HTTP, and Mapterhorn byte progress
+
+`HttpServerConfig::acquisition` (an `IAcquisitionStatus`: a `Server` is one, so is an `AcquiringUpstream`) makes the front
+end answer `GET {base}/g2m/v1/acquisition/status` with `acquisition_status_json` (format `g2m.acquisition_status/1`,
+docs/protocol/README.md "Acquisition status"); read-only, no auth change, 200 with `enabled:false` when no source is set.
+Mapterhorn now reports `bytes_done/bytes_total` while a key is read: `PmtilesReader::read_tiles` plans its merged ranges from
+the directories (lengths are known before any tile byte moves) and calls `ReadPlanParams::on_progress(0, total)` first, then
+`(done, total)` after every range; `MapterhornAcquirer::status()` and the adapter surface it as phase `downloading` + bytes.
+Tests: `[http][acquisition]` (exact JSON over a real socket, base path, 405 on POST, HEAD, 404 outside the base path, a real
+Server as the source) and `[mapterhorn][status]`. Recorded sabotages: dropping the method check, dropping the first
+progress call.

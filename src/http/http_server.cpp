@@ -30,6 +30,24 @@ struct HttpServer::Impl {
         std::vector<std::string_view> inm;
         for (auto [it, end] = req.headers.equal_range("If-None-Match"); it != end; ++it) inm.push_back(it->second);
         Message m;
+        if (req.target == cfg.base_path + std::string(kApiPath) + "/acquisition/status") {
+            requests.fetch_add(1, std::memory_order_relaxed);
+            if (req.method != "GET" && req.method != "HEAD") {
+                const Message e = error_response(405, "only GET and HEAD");
+                res.status = e.status;
+                for (const Header& h : e.headers) res.set_header(h.name, h.value);
+                res.body.assign(e.body.begin(), e.body.end());
+                rejected.fetch_add(1, std::memory_order_relaxed);
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            const AcquisitionStatus st = cfg.acquisition ? cfg.acquisition->acquisition_status() : AcquisitionStatus{};
+            const std::string body = acquisition_status_json(st);
+            res.status = 200;
+            res.set_header("Content-Type", "application/json");
+            res.set_header("Cache-Control", "no-store");
+            res.body = body;
+            return httplib::Server::HandlerResponse::Handled;
+        }
         auto parsed = parse_request(cfg.base_path, req.method, req.target, inm);
         if (!parsed) {
             const ErrorCode c = parsed.error().code;

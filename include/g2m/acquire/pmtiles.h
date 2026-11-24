@@ -18,6 +18,7 @@
 #include "g2m/server/acquisition_config.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -78,6 +79,9 @@ Result<std::vector<PmtilesEntry>> decode_pmtiles_directory(std::span<const std::
 struct ReadPlanParams {
     std::int64_t range_merge_gap_bytes = 65536;   // ranges closer than this are fetched as one
     std::int64_t max_range_bytes = 16 << 20;      // one range request is never larger
+    // Called with (0, total) once the ranges are planned (their lengths are known from the directories, before any
+    // tile byte is fetched) and with (done, total) after every range read; total counts the planned range bytes.
+    std::function<void(std::uint64_t done, std::uint64_t total)> on_progress;
 };
 
 struct PmtilesReadStats {

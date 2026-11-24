@@ -83,6 +83,23 @@ A 503 without `Retry-After` and without `X-G2M-Degraded` gets
 `default_retry_after_s`, so a client never retries in a tight loop.
 `Retry-After` in HTTP-date form is ignored.
 
+## Acquisition status (not a protocol v1 request)
+
+`GET {base}/g2m/v1/acquisition/status` answers the on-demand acquisition status of the server behind the front end
+(docs/pipeline/acquisition.md, "Server integration"): 200, `application/json`, `Cache-Control: no-store`, the JSON of
+`acquisition_status_json`:
+
+```json
+{"format":"g2m.acquisition_status/1","enabled":true,"sources":[{"source_id":"mapterhorn","layer":"g2m.src.elev.mapterhorn",
+"phase":"downloading","detail":"6-33-21","queued":3,"imported":5,"no_data":0,"failed":0,"bytes_done":1000,"bytes_total":4000,
+"tiles_done":0,"tiles_total":0,"frozen":false,"last_error":""}]}
+```
+
+The fields are those of `AcquisitionSourceStatus` (phase: `idle`, `starting`, `downloading`, `importing`, `frozen`, `failed`);
+`sources` ascending by `source_id`. A front end with no acquisition source answers `{"enabled":false,"sources":[]}`.
+Read-only: GET and HEAD only (405 otherwise), no authentication change, outside the base path 404. It is not a protocol
+request (the client library's `ITransport` does not carry it); a client reads it with a plain GET while tiles answer 503.
+
 ## Connections and threads
 
 - `HttpTransport` is thread-safe: a small pool of keep-alive connections

@@ -20,6 +20,7 @@
 #include <webp/encode.h>
 
 #include <atomic>
+#include <functional>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -507,4 +508,44 @@ TEST_CASE("mapterhorn: transient 503/429 on the archive are retried behind the g
         CHECK(rig.store->source_events("mapterhorn")->empty());
         CHECK_FALSE(rig.store->find_ledger("mapterhorn", home_key().packed())->has_value());   // nothing was recorded for a failure
     }
+}
+
+namespace {
+// Forwards to the double and lets a test look at the acquirer's status at every request.
+class Spy final : public IFetcher {
+public:
+    explicit Spy(IFetcher& inner) : inner_(inner) {}
+    Result<FetchResponse> fetch(const FetchRequest& req) override {
+        if (on_request) on_request(req);
+        return inner_.fetch(req);
+    }
+    std::function<void(const FetchRequest&)> on_request;
+private:
+    IFetcher& inner_;
+};
+} // namespace
+
+TEST_CASE("mapterhorn: the status shows busy and the tile ranges' bytes (total known before the first tile byte)", "[acquisition][mapterhorn][status]") {
+    Rig rig("status");
+    Spy spy(rig.fake);
+    auto created = MapterhornAcquirer::create(spy, *rig.store, *rig.raw, rig.cfg, 1000);
+    REQUIRE(created.ok());
+    auto a = std::move(*created);
+    CHECK_FALSE(a->status().busy);
+    std::vector<MapterhornAcquirer::Status> seen;
+    spy.on_request = [&](const FetchRequest& req) {
+        if (req.url == kArchiveUrl) seen.push_back(a->status());
+    };
+    auto r = a->acquire(home_key(), 2000);
+    REQUIRE(r.ok());
+    REQUIRE(*r == AcquireOutcome::Imported);
+    CHECK_FALSE(a->status().busy);
+    const auto done = a->status();
+    CHECK(done.bytes_total > 0);
+    CHECK(done.bytes_done == done.bytes_total);
+    REQUIRE_FALSE(seen.empty());
+    for (const auto& s : seen) CHECK(s.busy);
+    // the last request of the archive is a tile range: by then the total of all ranges is known, and not everything is done
+    CHECK(seen.back().bytes_total == done.bytes_total);
+    CHECK(seen.back().bytes_done < seen.back().bytes_total);
 }

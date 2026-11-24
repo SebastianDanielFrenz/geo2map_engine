@@ -1,5 +1,7 @@
 #include "g2m/acquire/mapterhorn.h"
 
+#include <atomic>
+
 #include "g2m/acquire/range_source.h"
 #include "g2m/acquire/webp_decode.h"
 #include "g2m/core/det_math.h"
@@ -204,7 +206,19 @@ struct MapterhornAcquirer::Impl {
         y1 = std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor(fy(min_lat))), 0, last);
     }
 
+    std::atomic<bool> busy{false};
+    std::atomic<std::uint64_t> bytes_done{0}, bytes_total{0};
+
     Result<AcquireOutcome> acquire(const TileKey& key, std::int64_t now) {
+        struct BusyGuard {
+            Impl& im;
+            explicit BusyGuard(Impl& i) : im(i) { im.bytes_done = 0; im.bytes_total = 0; im.busy = true; }
+            ~BusyGuard() { im.busy = false; }
+        } guard(*this);
+        return acquire_key(key, now);
+    }
+
+    Result<AcquireOutcome> acquire_key(const TileKey& key, std::int64_t now) {
         if (auto have = store.find_ledger(cfg.source.id, key.packed()); !have) return have.error();
         else if (*have) return AcquireOutcome::AlreadyPresent;
         if (frozen) return AcquireOutcome::Frozen;
@@ -239,6 +253,10 @@ struct MapterhornAcquirer::Impl {
         ReadPlanParams plan;
         plan.range_merge_gap_bytes = lim.range_merge_gap_bytes;
         plan.max_range_bytes = lim.max_range_bytes;
+        plan.on_progress = [this](std::uint64_t done, std::uint64_t total) {
+            bytes_done = done;
+            bytes_total = total;
+        };
         auto tiles = o.reader->read_tiles(ids, plan);
         if (!tiles) {
             if (is_remote_changed(tiles.error())) return freeze(tiles.error(), o.pin.id, now);
@@ -361,6 +379,9 @@ Result<AcquireOutcome> MapterhornAcquirer::acquire(const TileKey& key, std::int6
 bool MapterhornAcquirer::frozen() const { return impl_->frozen; }
 const std::string& MapterhornAcquirer::frozen_reason() const { return impl_->reason; }
 const std::vector<SourcePin>& MapterhornAcquirer::pins() const { return impl_->pin_list; }
+MapterhornAcquirer::Status MapterhornAcquirer::status() const {
+    return Status{impl_->busy.load(), impl_->bytes_done.load(), impl_->bytes_total.load()};
+}
 AcquireStats MapterhornAcquirer::stats() const {
     AcquireStats s{impl_->index_requests, impl_->index_bytes};
     for (const auto& [name, o] : impl_->open) {

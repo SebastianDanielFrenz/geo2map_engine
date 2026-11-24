@@ -42,22 +42,22 @@ class MapterhornRaw final : public IRawAcquirer {
 public:
     explicit MapterhornRaw(std::unique_ptr<MapterhornAcquirer> a) : a_(std::move(a)) {}
     Result<RawOutcome> acquire(const TileKey& key, std::int64_t now) override {
-        busy_ = true;
         auto r = a_->acquire(key, now);
-        busy_ = false;
         if (!r) return r.error();
         return to_raw(*r);
     }
     bool frozen() const override { return a_->frozen(); }
     std::string frozen_reason() const override { return a_->frozen_reason(); }
     RawProgress progress() const override {
+        const auto s = a_->status();
         RawProgress p;
-        p.phase = busy_ ? "downloading" : "idle";   // range reads of a few MB: no byte-level progress
+        p.phase = s.busy ? "downloading" : "idle";
+        p.bytes_done = s.bytes_done;
+        p.bytes_total = s.bytes_total;
         return p;
     }
 private:
     std::unique_ptr<MapterhornAcquirer> a_;
-    std::atomic<bool> busy_{false};
 };
 
 } // namespace
