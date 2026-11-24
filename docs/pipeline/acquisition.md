@@ -287,8 +287,7 @@ flowchart TD
   extract id, `bytes_done/bytes_total` of the file, `tiles_done/tiles_total` of the import, last error.
 
 Known limits: the index is fetched at every create (it is not pinned by an event: a new Geofabrik extract appearing between
-two runs can change the choice for keys not yet acquired, never for acquired ones); a tile that lies in a different UTM zone
-than the key is not part of the group and is imported when its own key is requested; the whole-extract import holds the
+two runs can change the choice for keys not yet acquired, never for acquired ones); the whole-extract import holds the
 extract's region set in memory (as the offline tiler does), so peak memory scales with the extract.
 
 Tests (`[acquisition][osm]`, tests/acquire/test_osm_acquirer.cpp): a Geofabrik double serves the committed Frankfurt-Hoechst
@@ -376,3 +375,16 @@ acquired once; queue order nearest first; tombstone 404; frozen source; failure 
 status progress; the gate (Pending 503 records nothing, then 200 recorded once, Refused 500, pack 503); the real OSM adapter
 through the upstream over the Geofabrik double. Recorded sabotages (each fails its cases): the `enabled` check removed,
 `needs_network()` false, the gate skipped, an empty interest list, the frozen flag ignored, the failure back-off ignored.
+
+### Zones (OSM acquirer)
+
+One `acquire` imports the extract set's tiles in the key's own zone and then in every other standard UTM zone the extract
+reaches (`zones_of`: the standard zones of a half-degree sample of the extract's bounding box). In the other zones only
+tiles whose centre lies in that zone's own standard band are imported, so a zone never imports its neighbour's extended
+strip (a client standing there asks for its own zone's tiles; a key of the extended strip is still acquired when it is
+requested, as before). Before this change a tile in another zone than the first key was not in the group: its client saw
+503 + Retry-After while its own request ran a second import pass over the stored file (never 404 or wrong data, and no new
+download), and the first visit of every zone of a big extract cost a pass. Test `[osm][zones]`: a box from Hoechst to
+12.4 deg E straddles the 12 deg boundary; after ONE acquire every tile of zone 33 east of the boundary inside the polygon
+has a ledger row, tiles of the extended strip and outside the polygon have none, and asking for a zone-33 tile is
+`AlreadyPresent` with no request. Recorded sabotage: `zones_of` returning no zones fails it.

@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -536,4 +537,57 @@ TEST_CASE("osm: through AcquiringUpstream - 503 first, then the tile, status cou
     CHECK(st.sources[0].failed == 0);
     CHECK_FALSE(st.sources[0].frozen);
     CHECK(rig.fake.count("-latest") == 0);
+}
+
+TEST_CASE("osm: an extract that straddles a zone boundary gets a ledger row for every tile of both zones from one acquire", "[acquisition][osm][zones]") {
+    // A box from Hoechst (zone 32, 8.6 deg E) to 12.2 deg E: the 12 deg E zone boundary is inside it.
+    Rig rig("zones", {{"wide", 465000, 740000, 5555000, 5565000}});
+    auto a = rig.acquirer();
+    REQUIRE(a->extracts_for(kKey) == std::vector<std::string>{"wide"});
+    auto r = a->acquire(kKey, 2000);
+    INFO(std::string(r.ok() ? "" : r.error().message));
+    REQUIRE(r.ok());
+    CHECK(*r == AcquireOutcome::Imported);
+    const std::size_t requests_after_first = rig.fake.seen.size();
+
+    // Zone 33 tiles whose centre is east of 12 deg E, inside the polygon, away from its edge.
+    const geo::Utm utm;
+    const geo::UtmZone z33{33, geo::Hemisphere::North};
+    int inside = 0, in_extended_strip = 0;
+    for (double lon = 12.02; lon < 12.18; lon += 0.04) {
+        const auto f = utm.forward(z33, 50.12, lon);
+        const TileKey k{z33, 2, static_cast<int>(std::floor(f.easting / 1024.0)), static_cast<int>(std::floor(f.northing / 1024.0))};
+        auto led = rig.store->find_ledger("osm", k.packed());
+        REQUIRE(led.ok());
+        INFO("zone 33 tile x " << k.x << " y " << k.y << " lon " << lon);
+        CHECK(led->has_value());                      // every tile the extract covers in zone 33 has a row
+        if (led->has_value()) CHECK((*led)->kind == AcquisitionKind::Tombstone);   // the fixture has data only at Hoechst
+        ++inside;
+    }
+    CHECK(inside == 5);
+    // The extended strip of zone 33 (centres west of 12 deg E, still zone 32's) is not imported by this acquire.
+    {
+        const auto f = utm.forward(z33, 50.12, 11.5);
+        const TileKey k{z33, 2, static_cast<int>(std::floor(f.easting / 1024.0)), static_cast<int>(std::floor(f.northing / 1024.0))};
+        auto led = rig.store->find_ledger("osm", k.packed());
+        REQUIRE(led.ok());
+        CHECK_FALSE(led->has_value());
+        ++in_extended_strip;
+    }
+    CHECK(in_extended_strip == 1);
+    // A zone 33 tile outside the polygon has no row either.
+    {
+        const auto f = utm.forward(z33, 50.12, 12.6);
+        const TileKey k{z33, 2, static_cast<int>(std::floor(f.easting / 1024.0)), static_cast<int>(std::floor(f.northing / 1024.0))};
+        auto led = rig.store->find_ledger("osm", k.packed());
+        REQUIRE(led.ok());
+        CHECK_FALSE(led->has_value());
+    }
+    // Asking for such a tile now is AlreadyPresent: no new request, nothing imported again.
+    const auto f = utm.forward(z33, 50.12, 12.10);
+    const TileKey k33{z33, 2, static_cast<int>(std::floor(f.easting / 1024.0)), static_cast<int>(std::floor(f.northing / 1024.0))};
+    auto again = a->acquire(k33, 3000);
+    REQUIRE(again.ok());
+    CHECK(*again == AcquireOutcome::AlreadyPresent);
+    CHECK(rig.fake.seen.size() == requests_after_first);
 }
