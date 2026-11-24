@@ -1,5 +1,6 @@
 """Lane census evidence views: the census geometry dump (--geom-out; new = solved lane profile as served, old = encoding-10 resolve)
 over DOP20. A way that lies in several components is drawn once: F + sum over the components (N_c - F_c) (ROADS R-0).
+R4: the new view draws the marking runs (M lines) on the lane boundaries and hatches only the gore areas the table hatches (MG).
 usage: py -I render_lane_views.py geom.txt dopidx.json outdir sites_json"""
 import io, json, sys, zipfile, math
 from PIL import Image, ImageDraw, ImageFont
@@ -11,6 +12,8 @@ didx = {k.lower(): v for k, v in json.load(open(idxf)).items()}
 
 comps, notes, ways, newb, oldw, oldb = {}, [], {}, {}, {}, {}
 gores = []
+marks = {}      # R4: way -> {(boundary, from_m, to_m, kind)}
+gore_hatch = {} # R4: (node, secondary way) -> hatched
 way_comp = {}
 freeb = {}
 for l in open(geom):
@@ -24,7 +27,11 @@ for l in open(geom):
     elif t[0] == 'F':
         freeb.setdefault((cur, t[1]), {})[float(t[3])] = [tuple(map(float, p.split(','))) for p in t[4:]]
     elif t[0] == 'G':
-        gores.append((t[1], [tuple(map(float, p.split(','))) for p in t[4:]]))
+        gores.append((t[1], [tuple(map(float, p.split(','))) for p in t[4:]], (t[2], t[3])))
+    elif t[0] == 'M':
+        marks.setdefault(t[1], set()).add((int(t[2]), float(t[3]), float(t[4]), t[5]))
+    elif t[0] == 'MG':
+        gore_hatch[(t[1], t[2])] = t[4] == '1'
     elif t[0] == 'OW':
         cur = t[1]; nb = int(t[5]); oldw[(cur, t[2], t[3])] = [tuple(map(int, k.split(':'))) for k in t[6:6 + nb]]
     elif t[0] == 'O':
@@ -32,6 +39,9 @@ for l in open(geom):
 
 PAL = [(230, 25, 75), (60, 180, 75), (0, 130, 200), (245, 130, 48), (145, 30, 180), (70, 240, 240), (240, 50, 230), (210, 245, 60)]
 GREY = (150, 150, 150)
+GORE_APART_M = 0.05   # drawing only: a gore outline is drawn where its two edges are more than this apart
+MSTYLE = {'broken': ((255, 255, 255), 2, 6, 12), 'block': ((0, 230, 255), 4, 3, 3), 'centre': ((255, 140, 0), 2, 6, 12),
+          'solid': ((255, 255, 255), 3, 0, 0), 'solid_broken': ((255, 0, 200), 3, 0, 0), 'broken_solid': ((255, 0, 200), 3, 4, 4)}
 tiles = {}
 def tile(e, n):
     k = (e, n)
@@ -114,15 +124,45 @@ def draw(E, N, half, size, which, title, path, dim=0.45):
         labels[key[1] + (('/' + key[2]) if len(key) > 2 else '') + ('' if key[0] == home.get(key[1], key[0]) else ' c' + key[0])] = (P(mid[len(mid) // 2]), fb)
     for quad, ecol in edges:
         d.line(quad + [quad[0]], fill=ecol, width=1)
+    if which == 'new':
+        # R4 marking runs along the drawn boundaries (served samples); a run is drawn through the samples it covers
+        drawn = set()
+        for key, kinds, samples in items:
+            wid = key[1]
+            if wid in drawn or wid not in marks: continue
+            drawn.add(wid)
+            for (k, f, t, kind) in sorted(marks[wid]):
+                st = MSTYLE.get(kind)
+                if st is None: continue
+                col, wpx, dash, gap = st
+                seg = [(s_, pts[k]) for s_, pts in samples if f - 1e-6 <= s_ <= t + 1e-6 and k < len(pts)]
+                for (sa, a), (sb, b) in zip(seg, seg[1:]):
+                    if not (inside([a]) or inside([b])): continue
+                    if dash > 0 and ((0.5 * (sa + sb)) % (dash + gap)) >= dash: continue
+                    d.line([P(a), P(b)], fill=col + (255,), width=wpx)
+        lx = 8
+        for name, (col, wpx, dash, gap) in MSTYLE.items():
+            d.rectangle([lx - 2, size - 22, lx + 8 * len(name) + 30, size - 4], fill=(0, 0, 0, 160))
+            d.line([(lx, size - 13), (lx + 20, size - 13)], fill=col + (255,), width=wpx)
+            d.text((lx + 24, size - 20), name, fill=(255, 255, 255, 255), font=small)
+            lx += 8 * len(name) + 40
     img = Image.alpha_composite(base.convert('RGBA'), ov)
     if which == 'new':
         # gore area (design 2.3 / 2.6): yellow, hatched, solid outline
         mask = Image.new('L', img.size, 0); md = ImageDraw.Draw(mask)
         gl = []
-        for comp, pts in gores:
+        for comp, pts, gk in gores:
             if not inside(pts): continue
+            # the polygon is the secondary edge then the primary edge reversed (point i faces point n-1-i); draw only the stretch
+            # where the two edges are apart (where they coincide the outline would show as a line along the lane edge)
+            n2 = len(pts) // 2
+            apart = [i for i in range(n2) if math.dist(pts[i], pts[len(pts) - 1 - i]) > GORE_APART_M]
+            if not apart: continue
+            i0, i1 = apart[0], apart[-1]
+            pts = pts[i0:i1 + 1] + pts[len(pts) - 1 - i1:len(pts) - i0]
             q = [P(p) for p in pts]
-            md.polygon(q, fill=255); gl.append(q)
+            gl.append(q)
+            if gore_hatch.get(gk, not gore_hatch): md.polygon(q, fill=255)   # R4: only the gore areas the table hatches
         if gl:
             hatch = Image.new('RGBA', img.size, (255, 220, 0, 70)); hd = ImageDraw.Draw(hatch)
             for k in range(-size, 2 * size, 8): hd.line([(k, 0), (k + size, size)], fill=(230, 180, 0, 255), width=2)
@@ -139,7 +179,8 @@ def draw(E, N, half, size, which, title, path, dim=0.45):
         if 0 < q[0] < size and 0 < q[1] < size:
             dd.ellipse([q[0] - 4, q[1] - 4, q[0] + 4, q[1] + 4], outline=(0, 0, 0), width=2)
     dd.rectangle([0, 0, size, 24], fill=(255, 255, 255))
-    dd.text((6, 3), f"{title}  {which.upper()}  E{E:.0f} N{N:.0f}  {2*half:.0f} m, north up", fill=(0, 0, 0), font=font)
+    cap = "  (gore outline drawn only where its edges are apart: drawing only)" if which == 'new' else ""
+    dd.text((6, 3), f"{title}  {which.upper()}  E{E:.0f} N{N:.0f}  {2*half:.0f} m, north up{cap}", fill=(0, 0, 0), font=font)
     img.save(path, quality=90)
     return plain
 

@@ -44,6 +44,17 @@
 //      outer_overlap_landings order_sweeps order_change_m (ROADS ruling V1: sweeps of an interval-order cycle, its last knot change) free_overlap_pairs (V2)
 //      nose_moved nose_beyond_claim nose_beyond_claim_max_m (ROADS ruling Z4-claim)
 //   PW way highway component max_slope offset_knots scale_start scale_end   (every way of a constructed component)
+//   R4 marking table (design 2.6 / 2.7, road_marking_table.h), with --markings:
+//   PM component way boundary from_mm to_mm kind row left right   (one marking run; left / right the side keys at its midpoint,
+//      a side kind with +f when its change tag forbids crossing)
+//   PG component node secondary widest_m hatched points   (one gore area)
+//   always: MKSUM components fallback_components fallback_boundaries boundaries runs gaps unmatched open_not_none kind=count/metres...
+//      gores hatched forbid_end   (gaps: boundaries whose runs do not tile [0, length]; unmatched: runs no row decided;
+//      open_not_none: runs with an open side and a marking; slivers: none runs under 2 m between two runs of one kind);
+//      MKFE way boundary   (ROADS ruling 2: up to 10 examples)
+//      MKBULGE pre_nose_bulges max_gap_m, MKBX component node secondary_way station gap (the 10 largest; ROADS gore-start
+//      ruling: a landing gap above overlap_tol before its monotone opening, an R3 solve defect); --markings: PB per bulge
+//   --geom-out also writes M way boundary from_m to_m kind (the views colour the boundary between the two stations)
 //   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length free_ov shared_pair (V2)
 //      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
 //      (the closed-side abreast I1 worst pair)
@@ -102,6 +113,7 @@ std::vector<std::pair<std::int64_t, std::int64_t>> g_join_traces;
 // component whose bbox meets --geom-box, 1 m samples in world E N; --s16 FILE reads the stage-16 RF lines and prints one SX line
 // per landed node, old gore nose vs the new path's note
 std::string g_geom_out;
+bool g_markings = false;   // --markings: PM / PG lines
 std::string g_s16_in;
 std::set<std::int64_t> g_geom_comps;   // --geom-comp: also dump these components   // --join-trace A B: JT lines at the node the two ways share
 Result<RoadGraph> derive_graph(TileStore& store, const char* scope, const TileKey& key) {
@@ -458,10 +470,67 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                 std::printf("\n");
             }
     }
+    // R4: the marking table over every component
+    const MarkingTable& mtab = builtin_marking_table_de();
+    struct MkSum {
+        std::size_t components = 0, fallback_components = 0, fallback_boundaries = 0, boundaries = 0, runs = 0, gaps = 0, unmatched = 0;
+        std::size_t open_not_none = 0, gores = 0, hatched = 0, forbid_end = 0, slivers = 0;
+        std::size_t by_kind[kMarkingKinds] = {};
+        double metres[kMarkingKinds] = {};
+        std::vector<std::pair<std::int64_t, std::uint16_t>> fe_examples;
+        std::size_t bulges = 0;
+        double bulge_max = 0;
+        std::vector<std::pair<std::int64_t, ComponentMarkings::PreNoseBulge>> bulge_list;   // (component, bulge)
+    } mk;
     for (std::size_t i = 0; i < mp.components.size(); ++i) {
         const auto& c = mp.components[i];
         const ComponentProfile& cp = mp.profiles[i];
         const auto& r = cp.report;
+        const ComponentMarkings cmk = solver.markings(c, cp, mtab);
+        {
+            ++mk.components;
+            if (cmk.fallback) { ++mk.fallback_components; mk.fallback_boundaries += cmk.fallback_boundaries; }
+            const auto side = [](MarkingSide x) { return std::string(marking_side_kind_name(x.kind)) + (x.forbid ? "+f" : ""); };
+            for (const auto& bm : cmk.boundaries) {
+                ++mk.boundaries;
+                double len = 0;
+                for (const auto& p : cp.ways) if (p.way_id == bm.way_id) len = p.length_m;
+                const std::int64_t len_mm = std::llround(len * 1000.0);
+                bool tiled = !bm.runs.empty() && bm.runs.front().from_mm == 0 && bm.runs.back().to_mm == len_mm;
+                for (std::size_t k = 0; k < bm.runs.size(); ++k) {
+                    const MarkingRun& run = bm.runs[k];
+                    ++mk.runs;
+                    ++mk.by_kind[static_cast<int>(run.kind)];
+                    mk.metres[static_cast<int>(run.kind)] += static_cast<double>(run.to_mm - run.from_mm) / 1000.0;
+                    if (run.from_mm >= run.to_mm) tiled = false;
+                    if (k > 0 && (bm.runs[k - 1].to_mm != run.from_mm || bm.runs[k - 1].kind == run.kind)) tiled = false;
+                    if (run.row < 0) ++mk.unmatched;
+                    if (k > 0 && k + 1 < bm.runs.size() && run.kind == MarkingKind::None && run.to_mm - run.from_mm < 2000 &&
+                        bm.runs[k - 1].kind == bm.runs[k + 1].kind) ++mk.slivers;
+                    if ((run.left.kind == MarkingSideKind::Open || run.right.kind == MarkingSideKind::Open) && run.kind != MarkingKind::None) ++mk.open_not_none;
+                    if (g_markings)
+                        std::printf("PM %lld %lld %u %lld %lld %s %d %s %s\n", static_cast<long long>(c.id), static_cast<long long>(bm.way_id),
+                                    static_cast<unsigned>(bm.boundary), static_cast<long long>(run.from_mm), static_cast<long long>(run.to_mm),
+                                    marking_kind_name(run.kind), run.row, side(run.left).c_str(), side(run.right).c_str());
+                }
+                if (!tiled) ++mk.gaps;
+            }
+            for (const auto& g : cmk.gores) {
+                ++mk.gores;
+                if (g.hatched) ++mk.hatched;
+                if (g_markings)
+                    std::printf("PG %lld %lld %lld %.3f %d %zu\n", static_cast<long long>(c.id), static_cast<long long>(g.node_id),
+                                static_cast<long long>(g.secondary_way), g.widest_m, g.hatched ? 1 : 0, g.polygon.size());
+            }
+            mk.forbid_end += cmk.forbid_end;
+            for (const auto& e : cmk.forbid_end_examples) if (mk.fe_examples.size() < 10) mk.fe_examples.push_back(e);
+            for (const auto& b : cmk.bulges) {
+                ++mk.bulges; mk.bulge_max = std::max(mk.bulge_max, b.gap_m); mk.bulge_list.push_back({c.id, b});
+                if (g_markings)
+                    std::printf("PB %lld %lld %lld %.3f %.3f\n", static_cast<long long>(c.id), static_cast<long long>(b.node_id),
+                                static_cast<long long>(b.secondary_way), b.secondary_s, b.gap_m);
+            }
+        }
         if (!cp.ways.empty()) {   // ROADS ruling Q2 (census): served boundaries for the band-overlap count
             const std::vector<std::int64_t> closed_bo = solver.junction_nodes(cp);
             for (const auto& ld : cp.landings)
@@ -783,6 +852,12 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     std::fprintf(gf, "\n");
                 }
             };
+            for (const auto& bm : cmk.boundaries)
+                for (const auto& run : bm.runs)
+                    std::fprintf(gf, "M %lld %u %.3f %.3f %s\n", static_cast<long long>(bm.way_id), static_cast<unsigned>(bm.boundary),
+                                 static_cast<double>(run.from_mm) / 1000.0, static_cast<double>(run.to_mm) / 1000.0, marking_kind_name(run.kind));
+            for (const auto& g : cmk.gores)
+                std::fprintf(gf, "MG %lld %lld %.3f %d\n", static_cast<long long>(g.node_id), static_cast<long long>(g.secondary_way), g.widest_m, g.hatched ? 1 : 0);
             for (const auto& p : cp.ways) {
                 const auto ref = builder->fit(p.way_id, glim);
                 if (!ref) continue;
@@ -811,6 +886,20 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         }
     }
     if (gf) std::fclose(gf);
+    std::printf("MKSUM components %zu fallback_components %zu fallback_boundaries %zu boundaries %zu runs %zu gaps %zu unmatched %zu open_not_none %zu",
+                mk.components, mk.fallback_components, mk.fallback_boundaries, mk.boundaries, mk.runs, mk.gaps, mk.unmatched, mk.open_not_none);
+    for (int k = 0; k < kMarkingKinds; ++k) std::printf(" %s=%zu/%.1f", marking_kind_name(static_cast<MarkingKind>(k)), mk.by_kind[k], mk.metres[k]);
+    std::printf(" gores %zu hatched %zu forbid_end %zu slivers %zu\n", mk.gores, mk.hatched, mk.forbid_end, mk.slivers);
+    for (const auto& [w, b] : mk.fe_examples) std::printf("MKFE %lld %u\n", static_cast<long long>(w), static_cast<unsigned>(b));
+    // ROADS gore-start ruling: the pre-nose bulges, the 10 largest gaps (ties by component, node, way)
+    std::sort(mk.bulge_list.begin(), mk.bulge_list.end(), [](const auto& a, const auto& b) {
+        return std::tie(b.second.gap_m, a.first, a.second.node_id, a.second.secondary_way) < std::tie(a.second.gap_m, b.first, b.second.node_id, b.second.secondary_way); });
+    std::printf("MKBULGE pre_nose_bulges %zu max_gap_m %.3f\n", mk.bulges, mk.bulge_max);
+    for (std::size_t i = 0; i < mk.bulge_list.size() && i < 10; ++i) {
+        const auto& [cid, b] = mk.bulge_list[i];
+        std::printf("MKBX %lld %lld %lld %.3f %.3f\n", static_cast<long long>(cid), static_cast<long long>(b.node_id),
+                    static_cast<long long>(b.secondary_way), b.secondary_s, b.gap_m);
+    }
     {
         std::size_t multi = 0, differ = 0; double worst = 0; std::int64_t worst_way = 0;
         for (const auto& [way, v] : dup) {
@@ -1035,6 +1124,7 @@ int main(int argc, char** argv) {
         else if (a == "--wide-lanes") wide = true;
         else if (a == "--surfaces") surfaces = true;
         else if (a == "--profiles") profiles = true;
+        else if (a == "--markings") g_markings = true;
         else if (a == "--dump-component" && i + 1 < argc) g_dump_components.insert(std::atoll(argv[++i]));
         else if (a == "--geom-out" && i + 1 < argc) g_geom_out = argv[++i];
         else if (a == "--geom-comp" && i + 1 < argc) g_geom_comps.insert(std::atoll(argv[++i]));

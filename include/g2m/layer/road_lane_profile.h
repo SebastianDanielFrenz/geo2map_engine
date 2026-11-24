@@ -12,6 +12,7 @@
 #include "g2m/core/result.h"
 #include "g2m/layer/road_cross_section.h"
 #include "g2m/layer/road_lane_graph.h"
+#include "g2m/layer/road_marking_table.h"
 #include "g2m/layer/road_reference.h"
 #include "g2m/layer/road_rules.h"
 #include "g2m/layer/road_surface_plan.h"
@@ -210,6 +211,16 @@ struct ProfileLanding {
     // census views: the gore polygon (world x, y) - the secondary's solved facing lane edge from the node to the open end, then the
     // primary's facing lane edge back; empty without an open end
     std::vector<std::pair<double, double>> gore;
+    // R4 (marking table): the gore polygon's samples - every metre from the node to the open end (valid gap samples only), the
+    // solved facing gap and where each facing edge lies (way, station along its fitted reference, the facing side in refs order)
+    struct GoreSample {
+        double dd = 0, g_solved = 0;
+        std::int64_t secondary_way = 0, primary_way = 0;
+        double secondary_s = 0, primary_s = 0;
+        bool secondary_left = false, primary_left = false;
+        bool primary_valid = false;
+    };
+    std::vector<GoreSample> gore_samples;
     bool rate_clamped = false;
     // census trace (LaneProfileSolver::set_trace): the gap samples every 0.25 m from min(d_lo, d_last' - 3 m) to L_ov + 1 m, with the
     // secondary's rule-3 parts at this node (value and slope at the sample's way station, up to two parts); not checked
@@ -330,6 +341,9 @@ public:
     bool served_boundaries(std::int64_t way_id, const WayProfile* p, const std::vector<std::int64_t>& closed, double s, std::span<double> out) const;
     // the component's junction-only nodes (ROADS ruling 4b), ascending: the `closed` argument above
     std::vector<std::int64_t> junction_nodes(const ComponentProfile& profile) const;
+    // R4 (design 2.6 / 2.7, road_marking_table.h): the marking runs of every interior boundary touching a counted lane of every way
+    // of a checked profile (check / solve filled its landings), and its gore areas. A fallback component gets no runs.
+    ComponentMarkings markings(const SurfaceComponent& component, const ComponentProfile& profile, const MarkingTable& table) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

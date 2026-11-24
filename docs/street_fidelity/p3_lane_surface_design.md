@@ -664,6 +664,57 @@ One table, keyed on what lies on the two sides of a lane boundary at a station. 
 
 Defect A2 is the second row: a ramp lane that ends beside a through lane gets a block marking, never an edge line.
 
+**Phase R4 (implemented, measurement only).** The table is its own data file `data/road_rules/de_marking_table.json`
+(`g2m.marking_table/1`, ROADS ruling 1), loaded by `load_marking_table` (`include/g2m/layer/road_marking_table.h`).
+`LaneProfileSolver::markings` classifies every interior boundary of a solved component; nothing served reads it, roads.geom
+stays encoding 10 until R5.
+
+- Side kinds: `lane_through`, `lane_change_end`, `lane_opposite` (counted lanes), `open`, `gore`, `outer` (the side beyond
+  the outermost counted lane). A row matches a side pattern (one kind, `lane` = through or change_end, `any`) and a forbid
+  pattern; rows are tried in order and the first match wins; a symmetric row also matches mirrored. Rows: forbid both ->
+  solid; left only -> solid_broken; right only -> broken_solid; lane/open -> none; lane/gore -> solid; lane/change_end ->
+  block; opposite/opposite -> centre; through/through -> broken; lane/outer -> solid. Centre, lane line and edge carry an
+  `if_unmarked: none`.
+- Coverage: the loader enumerates every side pair the classifier can produce and rejects a table that leaves one
+  uncovered, naming the pair (`marking_valid_pairs`).
+- `lane_change_end` within the class group's `block_marking_m` (motorway/trunk 300 m, primary to tertiary 100 m, other
+  50 m, all [assumed]) of a way end where the lane has a Begin or End link, or where it continues to the other arm of a
+  fork or merge (a Continue/Split/Join from a non-secondary end to a secondary way). Not when its neighbour lane goes to
+  the same way: a two-lane exit keeps the lane line between its two lanes.
+- Two lanes of different travel directions are both `lane_opposite`, so the centre line is never replaced by a block
+  marking. A change tag counts only between two lanes (`change=no` both sides; `not_left`/`not_right` translated from
+  the lane's travel direction to the boundary's refs side).
+- ROADS ruling 2: `change=no` beats the block marking (row order). The census counts the boundaries where an ending lane
+  (End link) forbids its only possible lane change; no special case.
+- Open sides from the surface plan's open intervals (junction-node intervals excluded as in R5 serving), gore sides from
+  the gore samples of each landing (ordered from the node to the nose): only the monotone opening counts (ROADS gore-start
+  ruling) - walking back from the nose, the first sample at or below `overlap_tol` ends it (`gore_monotone_opening`). Each
+  sample of the opening is widened by half the 1 m sample step, two consecutive samples of one landing on the same way and
+  side are joined over the stretch between them (on the primary the samples land at uneven stations; without the join the
+  gore edge broke into 1 m pieces), and a stretch end within one sample step of the end of an open interval it lies in
+  reaches that end (the gore is resolved to the sample step only; without it a sub-step open piece sat between the gore edge
+  and the outer edge: 141 such pieces in the region, 6 left, all 1.0-1.35 m).
+- A sample above `overlap_tol` before the opening is a pre-nose bulge: an R3 solve defect (the facing edges should touch
+  there), not a marking fact. No gore side there (open: none on the ramp side, the through way keeps its lane|lane row); the
+  census counts the landings with one, the largest gap and its station. Rejected: the first upcrossing (ROADS option c, an
+  edge line far before the nose wherever a bulge exists) and a start at a fraction of the full shoulders (option b, a new
+  number). The A1/A2 "bulges" of up to 0.67 m seen on the census sheets were not in the solve (the solved gap there stays
+  below 0.02 m until 8 m before the nose): the gore polygon's primary points sat on the nearest chain vertex instead of the
+  projection foot, so up to half a chain step of along-road offset was drawn as width. The points now sit at the foot and
+  the polygon's paired points are exactly the solved gap apart.
+- A way's lanes are marked when a counted band has encoding 10's `marked_right`; a way with one counted lane has none, so
+  the class `markings_default` stands for it.
+- Runs: event stations (ends, `block_marking_m` from each end, open and gore stretch ends), the key at each interval's
+  midpoint, integer mm; neighbouring runs of one kind are merged, so a boundary's runs tile `[0, round(length)]`.
+- Gore areas: a landing with a gore polygon whose widest solved facing gap exceeds `overlap_tol`; hatched when that width
+  is at least `gore_hatch_min_m` (ROADS ruling 3: 2.2 m [assumed], from four gores on DOP20: 2.999 m (A1) and 5.314 m
+  hatched, 1.476 m and 0.749 m urban junction lane splits not; the midpoint of 1.476 and 2.999 rounded down to 0.1 m).
+- A fallback component gets no runs; its boundaries stay on encoding 10's flags and are counted.
+
+Alternatives considered: per-way marking flags (encoding 10, rejected by design: they cannot describe a run that changes
+along a way); the forbid rows after the block row (rejected by ROADS ruling 2); a special case for an ending lane with
+`change=no` (rejected by ruling 2: counted instead).
+
 ### 2.7 Output (layer 5): roads.geom encoding 11
 
 Evolution of the entry, not a new product:

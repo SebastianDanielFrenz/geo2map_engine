@@ -18,6 +18,8 @@
 namespace g2m {
 namespace {
 using json = nlohmann::json;
+// R4: station step of a landing's gore samples (the gore polygon and the marking table's gore sides)
+constexpr double kGoreSampleStepM = 1.0;
 using strict::Reader;
 
 bool source_ok(Reader& rd, const json& e, const std::string& path) {
@@ -1184,7 +1186,11 @@ struct LaneProfileSolver::Impl {
         r.cos_theta = node_tangent_cos(wl * cs, wl * sn, p.dx, p.dy);   // ROADS ruling P2: the plan's function
         r.t_sol = ts;
         r.a_sol = static_cast<double>(pj.k) + (sx - p.x) * p.dx + (sy - p.y) * p.dy;
-        r.sx = sx; r.sy = sy; r.px = p.x - tps * p.dy; r.py = p.y + tps * p.dx;
+        r.sx = sx; r.sy = sy;
+        // the primary point at the foot of the secondary point on the chain tangent (not at the chain vertex), so the two points
+        // are exactly |g_solved| apart: at the vertex the gore polygon showed up to half a chain step of along-road offset as width
+        const double along = (sx - p.x) * p.dx + (sy - p.y) * p.dy;
+        r.px = p.x + along * p.dx - tps * p.dy; r.py = p.y + along * p.dy + tps * p.dx;
         if (closed) {
             std::vector<double> bs(d.xs->bands.size() + 1), bp(pd.xs->bands.size() + 1);
             if (served(lp.leg->way_id, sp, *closed, lp.s, bs) && served(p.way, pp, *closed, p.s, bp)) {
@@ -2199,6 +2205,238 @@ struct LaneProfileSolver::Impl {
         closed.erase(std::unique(closed.begin(), closed.end()), closed.end());
         return closed;
     }
+    // ---- R4: marking runs (design 2.6 / 2.7, road_marking_table.h)
+    // One lane's fate at one end of its way: what its links at that node make of it.
+    struct LaneFate {
+        bool begin_end = false;     // Begin or End
+        bool end_link = false;      // End (ROADS ruling 2 census)
+        std::int64_t other_arm = 0; // Continue / Split / Join between a secondary end and a non-secondary one: the other way
+    };
+    LaneFate lane_fate(const WayData& d, std::size_t band, int which) const {
+        LaneFate f;
+        if (!d.way || d.way->node_ids.size() < 2) return f;
+        if (d.way->node_ids.front() == d.way->node_ids.back()) return f;   // a closed way: its two ends meet, no fate
+        const std::uint32_t ref = which == 0 ? 0u : static_cast<std::uint32_t>(d.way->node_ids.size() - 1);
+        const NodeLaneGraph& g = graph(d.way->node_ids[ref]);
+        const auto role_of = [&](std::int64_t w, const std::uint32_t* r) {
+            for (const auto& e : g.ends) if (e.way_id == w && (!r || e.ref == *r)) return e.role;
+            return CarriagewayRole::None;
+        };
+        const CarriagewayRole own = role_of(d.way->osm_id, &ref);
+        for (const auto& l : g.links) {
+            const bool from = l.from.way_id == d.way->osm_id && l.from.band == band;
+            const bool to = l.to.way_id == d.way->osm_id && l.to.band == band;
+            if (!from && !to) continue;
+            if ((from && l.kind == LaneLinkKind::End) || (to && l.kind == LaneLinkKind::Begin)) {
+                f.begin_end = true;
+                if (l.kind == LaneLinkKind::End) f.end_link = true;
+                continue;
+            }
+            if (l.kind != LaneLinkKind::Continue && l.kind != LaneLinkKind::Split && l.kind != LaneLinkKind::Join) continue;
+            const Lane& other = from ? l.to : l.from;
+            if (other.way_id == 0 || other.way_id == d.way->osm_id) continue;
+            if (own != CarriagewayRole::Secondary && role_of(other.way_id, nullptr) == CarriagewayRole::Secondary && f.other_arm == 0)
+                f.other_arm = other.way_id;
+        }
+        return f;
+    }
+    ComponentMarkings markings(const SurfaceComponent& c, const ComponentProfile& cp, const MarkingTable& t) const {
+        ComponentMarkings out;
+        const auto counted_boundary = [](const RoadCrossSection& xs, std::size_t k) {
+            const std::size_t n = xs.bands.size();
+            return (k > 0 && xs.bands[k - 1].counted) || (k < n && xs.bands[k].counted);
+        };
+        if (cp.fallback != ProfileFallback::None) {
+            out.fallback = true;
+            for (const std::int64_t w : c.ways) {
+                const auto& d = way(w);
+                if (!d.xs) continue;
+                for (std::size_t k = 0; k <= d.xs->bands.size(); ++k) if (counted_boundary(*d.xs, k)) ++out.fallback_boundaries;
+            }
+            return out;
+        }
+        const double otol = static_cast<double>(rules.overlap_tol_mm) / 1000.0;
+        const std::vector<std::int64_t> closed = junction_nodes(cp);
+        // gore stretches per (way, side): the monotone opening of each landing (ROADS gore-start ruling): walking back from the
+        // nose (the last sample) to the first sample at or below overlap_tol, the samples after it; each widened by half the
+        // sample step (the divergence lies between two samples); two consecutive such samples of one landing on the same way
+        // and side are joined over the stretch between them (on the primary the secondary samples land at uneven stations).
+        // A sample above overlap_tol before the opening is a pre-nose bulge (counted, no gore side)
+        std::map<std::pair<std::int64_t, bool>, std::vector<std::pair<double, double>>> gore;
+        for (const auto& ld : cp.landings) {
+            double widest = 0.0;
+            std::vector<double> gaps(ld.gore_samples.size());
+            for (std::size_t i = 0; i < gaps.size(); ++i) gaps[i] = ld.gore_samples[i].g_solved;
+            const std::size_t open_from = gore_monotone_opening(gaps, otol);
+            ComponentMarkings::PreNoseBulge bulge;
+            for (std::size_t i = 0; i < open_from; ++i) {
+                const auto& gs = ld.gore_samples[i];
+                if (gs.g_solved > otol && gs.g_solved > bulge.gap_m) {
+                    bulge.node_id = ld.node_id; bulge.secondary_way = gs.secondary_way; bulge.secondary_s = gs.secondary_s; bulge.gap_m = gs.g_solved;
+                }
+            }
+            if (bulge.gap_m > 0.0) out.bulges.push_back(bulge);
+            const ProfileLanding::GoreSample* prev = nullptr;
+            for (std::size_t i = 0; i < ld.gore_samples.size(); ++i) {
+                const auto& gs = ld.gore_samples[i];
+                widest = std::max(widest, gs.g_solved);
+                if (i < open_from) { prev = nullptr; continue; }
+                const auto add = [&](std::int64_t w, bool left, double s, bool joined, double s_prev) {
+                    const double len = way(w).length;
+                    const double lo = joined ? std::min(s, s_prev) : s, hi = joined ? std::max(s, s_prev) : s;
+                    const double h = 0.5 * kGoreSampleStepM;
+                    gore[{w, left}].push_back({std::max(0.0, lo - h), std::min(len, hi + h)});
+                };
+                const bool sj = prev && prev->secondary_way == gs.secondary_way && prev->secondary_left == gs.secondary_left;
+                add(gs.secondary_way, gs.secondary_left, gs.secondary_s, sj, sj ? prev->secondary_s : 0.0);
+                if (gs.primary_valid) {
+                    const bool pj = prev && prev->primary_valid && prev->primary_way == gs.primary_way && prev->primary_left == gs.primary_left;
+                    add(gs.primary_way, gs.primary_left, gs.primary_s, pj, pj ? prev->primary_s : 0.0);
+                }
+                prev = &gs;
+            }
+            if (!ld.gore.empty() && widest > otol) {
+                GoreArea ga;
+                ga.node_id = ld.node_id; ga.secondary_way = ld.secondary_way; ga.polygon = ld.gore;
+                ga.widest_m = widest; ga.hatched = widest >= t.gore_hatch_min_m;
+                out.gores.push_back(std::move(ga));
+            }
+        }
+        std::sort(out.gores.begin(), out.gores.end(), [](const GoreArea& a, const GoreArea& b) {
+            return std::tie(a.node_id, a.secondary_way) < std::tie(b.node_id, b.secondary_way); });
+        const auto in_gore = [&](std::int64_t w, bool left, double s) {
+            const auto it = gore.find({w, left});
+            if (it == gore.end()) return false;
+            for (const auto& [lo, hi] : it->second) if (s >= lo && s <= hi) return true;
+            return false;
+        };
+        // an open interval counts unless every node of it is a closed junction node (as in R5 serving)
+        const auto open_counts = [&](const auto& o) {
+            return closed.empty() || o.nodes.empty() ||
+                   !std::all_of(o.nodes.begin(), o.nodes.end(), [&](std::int64_t n) { return std::binary_search(closed.begin(), closed.end(), n); });
+        };
+        const auto open_side = [&](const WayData& d, const SurfaceWay* swy, bool left, double s) {
+            if (!swy) return false;
+            for (const auto& o : swy->open) {
+                if (o.left != left || !open_counts(o)) continue;
+                if (s >= poly_to_ref(d, o.from_m) && s <= poly_to_ref(d, o.to_m)) return true;
+            }
+            return false;
+        };
+        // a gore stretch end within one sample step of the end of an open interval it lies in reaches that end: the gore is
+        // resolved to the sample step only, the open interval ends where the surfaces part (else a sub-step open piece between
+        // the gore edge and the outer edge)
+        for (auto& [key, st] : gore) {
+            const auto& d = way(key.first);
+            const SurfaceWay* swy = surface_way(key.first);
+            if (!swy) continue;
+            for (auto& [lo, hi] : st)
+                for (const auto& o : swy->open) {
+                    if (o.left != key.second || !open_counts(o)) continue;
+                    const double a = poly_to_ref(d, o.from_m), b = poly_to_ref(d, o.to_m);
+                    if (a <= hi && hi < b && b - hi < kGoreSampleStepM) hi = b;
+                    if (a < lo && lo <= b && lo - a < kGoreSampleStepM) lo = a;
+                }
+        }
+        for (const auto& p : cp.ways) {
+            const auto& d = way(p.way_id);
+            if (!d.xs || !d.has_driving || !d.way) continue;
+            const RoadCrossSection& xs = *d.xs;
+            const std::size_t n = xs.bands.size();
+            const double len = d.length;
+            const MarkingClassGroup& grp = t.group(d.cls ? d.cls->highway : std::string());
+            const double block = static_cast<double>(grp.block_marking_m);
+            const SurfaceWay* swy = surface_way(p.way_id);
+            // the way's lanes are marked: encoding 10's marked_right (lane_markings and markings_default); a way with one counted
+            // lane has no marked_right, the class default stands for it
+            bool marked = false;
+            std::size_t n_counted = 0;
+            for (const auto& bd : xs.bands) if (bd.counted) { ++n_counted; marked = marked || bd.marked_right; }
+            if (n_counted < 2) marked = d.cls ? d.cls->markings_default : false;
+            std::vector<std::array<LaneFate, 2>> fate(n);
+            for (std::size_t k = 0; k < n; ++k)
+                if (xs.bands[k].counted) { fate[k][0] = lane_fate(d, k, 0); fate[k][1] = lane_fate(d, k, 1); }
+            // event stations: the ends, block_marking_m from each end, open interval ends, gore stretch ends
+            std::vector<double> ev = {0.0, len};
+            if (block > 0.0) { ev.push_back(block); ev.push_back(len - block); }
+            if (swy)
+                for (const auto& o : swy->open) { ev.push_back(poly_to_ref(d, o.from_m)); ev.push_back(poly_to_ref(d, o.to_m)); }
+            for (const bool left : {true, false}) {
+                const auto it = gore.find({p.way_id, left});
+                if (it != gore.end()) for (const auto& [lo, hi] : it->second) { ev.push_back(lo); ev.push_back(hi); }
+            }
+            for (auto& e : ev) e = std::clamp(e, 0.0, len);
+            std::sort(ev.begin(), ev.end());
+            ev.erase(std::unique(ev.begin(), ev.end()), ev.end());
+            const auto is_lane = [&](std::ptrdiff_t k) { return k >= 0 && k < static_cast<std::ptrdiff_t>(n) && xs.bands[static_cast<std::size_t>(k)].counted; };
+            const auto dir = [&](std::size_t k) { return xs.bands[k].direction == LaneDirection::Backward ? LaneDirection::Backward : LaneDirection::Forward; };
+            // the lane's side kind at station s facing the lane nb (-1: no lane); by_end: decided by an End link
+            const auto lane_kind = [&](std::size_t k, std::ptrdiff_t nb, double s, bool& by_end) {
+                by_end = false;
+                for (std::size_t e = 0; e < 2; ++e) {
+                    const double dist = e == 0 ? s : len - s;
+                    if (dist > block) continue;
+                    const LaneFate& f = fate[k][e];
+                    if (f.begin_end) { by_end = f.end_link; return MarkingSideKind::LaneChangeEnd; }
+                    // a lane to the other arm, unless its neighbour goes to the same way (a two-lane exit keeps its lane line)
+                    if (f.other_arm != 0 && !(nb >= 0 && fate[static_cast<std::size_t>(nb)][e].other_arm == f.other_arm))
+                        return MarkingSideKind::LaneChangeEnd;
+                }
+                return MarkingSideKind::LaneThrough;
+            };
+            const auto forbids = [&](std::size_t k, bool toward_right) {
+                const LaneChange ch = xs.bands[k].change;
+                if (ch == LaneChange::No) return true;
+                // toward the refs right is the travel right of a forward lane, the travel left of a backward one
+                const bool travel_right = toward_right == (dir(k) == LaneDirection::Forward);
+                return ch == (travel_right ? LaneChange::NotRight : LaneChange::NotLeft);
+            };
+            const auto edge_kind = [&](bool left, double s) {
+                return in_gore(p.way_id, left, s) ? MarkingSideKind::Gore : open_side(d, swy, left, s) ? MarkingSideKind::Open : MarkingSideKind::Outer;
+            };
+            for (std::size_t k = 0; k <= n; ++k) {
+                if (!counted_boundary(xs, k)) continue;
+                BoundaryMarkings bm;
+                bm.way_id = p.way_id; bm.boundary = static_cast<std::uint16_t>(k);
+                const std::ptrdiff_t a = static_cast<std::ptrdiff_t>(k) - 1, b = static_cast<std::ptrdiff_t>(k);
+                const bool la = is_lane(a), lb = is_lane(b);
+                bool forbid_end = false;
+                for (std::size_t i = 0; i + 1 < ev.size(); ++i) {
+                    const double s0 = ev[i], s1 = ev[i + 1];
+                    const std::int64_t f_mm = std::llround(s0 * 1000.0), t_mm = std::llround(s1 * 1000.0);
+                    if (t_mm <= f_mm) continue;
+                    const double s = 0.5 * (s0 + s1);
+                    MarkingSide L, R;
+                    bool end_a = false, end_b = false;
+                    if (la && lb && dir(static_cast<std::size_t>(a)) != dir(static_cast<std::size_t>(b))) {
+                        L.kind = R.kind = MarkingSideKind::LaneOpposite;
+                    } else {
+                        // a non-lane side lies beyond the carriageway's outermost lane: left of it when the lane is right of the boundary
+                        L.kind = la ? lane_kind(static_cast<std::size_t>(a), lb ? b : -1, s, end_a) : edge_kind(true, s);
+                        R.kind = lb ? lane_kind(static_cast<std::size_t>(b), la ? a : -1, s, end_b) : edge_kind(false, s);
+                    }
+                    if (la && lb) {
+                        L.forbid = forbids(static_cast<std::size_t>(a), true);
+                        R.forbid = forbids(static_cast<std::size_t>(b), false);
+                        // ROADS ruling 2 (R4): an ending lane whose tag forbids its only lane change (this boundary)
+                        if ((end_a && L.forbid && !is_lane(a - 1)) || (end_b && R.forbid && !is_lane(b + 1))) forbid_end = true;
+                    }
+                    int row = -1;
+                    const MarkingKind kind = t.classify(L, R, marked, &row);
+                    if (!bm.runs.empty() && bm.runs.back().kind == kind && bm.runs.back().to_mm == f_mm) { bm.runs.back().to_mm = t_mm; continue; }
+                    MarkingRun run;
+                    run.from_mm = f_mm; run.to_mm = t_mm; run.kind = kind; run.row = static_cast<std::int8_t>(row); run.left = L; run.right = R;
+                    bm.runs.push_back(run);
+                }
+                if (forbid_end) {
+                    ++out.forbid_end;
+                    if (out.forbid_end_examples.size() < 10) out.forbid_end_examples.push_back({bm.way_id, bm.boundary});
+                }
+                out.boundaries.push_back(std::move(bm));
+            }
+        }
+        return out;
+    }
     // R5 serving (design 2.3 / 2.7, ROADS V2 option b): facing non-counted bands absent on an open side, ramping in with the class
     // edge_band_m (smooth step 3x^2 - 2x^3) outside it. Left: new[k] = new[k+1] + m (b[k] - b[k+1]) for k < first_band; right
     // mirrored beyond last_band + 1. The counted bands keep their solved boundaries.
@@ -2793,10 +3031,26 @@ struct LaneProfileSolver::Impl {
                         }
                         if (open > 0.0) {
                             std::vector<std::pair<double, double>> back;
-                            for (double dd = 0.0;; dd += 1.0) {
+                            for (double dd = 0.0;; dd += kGoreSampleStepM) {
                                 const double x = std::min(dd, open);
                                 const GapAt ga = gap_at(*si, pc, x, pr);
-                                if (ga.valid) { ld.gore.push_back({ga.sx, ga.sy}); back.push_back({ga.px, ga.py}); }
+                                if (ga.valid) {
+                                    ld.gore.push_back({ga.sx, ga.sy}); back.push_back({ga.px, ga.py});
+                                    // R4: where the two facing edges of this sample lie (marking table gore sides)
+                                    const LegPos sl = leg_at(si->secondary_legs, x);
+                                    if (sl.leg) {
+                                        ProfileLanding::GoreSample gs;
+                                        gs.dd = x; gs.g_solved = ga.g_solved;
+                                        gs.secondary_way = sl.leg->way_id; gs.secondary_s = sl.s;
+                                        gs.secondary_left = (!si->secondary_left) == sl.leg->leaves;
+                                        const LegPos pl = leg_at(si->primary_legs, std::max(0.0, ga.a_sol));
+                                        if (pl.leg) {
+                                            gs.primary_valid = true; gs.primary_way = pl.leg->way_id; gs.primary_s = pl.s;
+                                            gs.primary_left = si->secondary_left == pl.leg->leaves;
+                                        }
+                                        ld.gore_samples.push_back(gs);
+                                    }
+                                }
                                 if (x >= open) break;
                             }
                             ld.gore.insert(ld.gore.end(), back.rbegin(), back.rend());
@@ -2868,6 +3122,9 @@ bool LaneProfileSolver::served_boundaries(std::int64_t way_id, const WayProfile*
     return impl_->served(way_id, p, closed, s, out);
 }
 std::vector<std::int64_t> LaneProfileSolver::junction_nodes(const ComponentProfile& profile) const { return impl_->junction_nodes(profile); }
+ComponentMarkings LaneProfileSolver::markings(const SurfaceComponent& component, const ComponentProfile& profile, const MarkingTable& table) const {
+    return impl_->markings(component, profile, table);
+}
 void LaneProfileSolver::set_trace(bool on) { impl_->trace = on; }
 InvariantReport LaneProfileSolver::check(std::size_t index, ComponentProfile& profile) const {
     return impl_->check(impl_->plan.components[index], profile);
