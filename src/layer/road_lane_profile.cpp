@@ -1114,8 +1114,11 @@ struct LaneProfileSolver::Impl {
         bool outer = false;
         double g_outer = 0, w_s = 0, w_p = 0;
     };
+    // data_view (ROADS ruling Z2, 2026-11-23): g_cur as rule 3's pointwise data reads it - the secondary without the parts anchored
+    // at the far end of the sample's way that rule 4 compresses (W1's far_compressible; read parts and transitions stay). After rule 4
+    // those ramps are gone from the data stretch, so the data must not compensate them.
     GapAt gap_at(const SharedInterval& si, const std::vector<ChainPt>& pc, double dd, const Profiles& pr,
-                 const std::vector<std::int64_t>* closed = nullptr) const {
+                 const std::vector<std::int64_t>* closed = nullptr, bool data_view = false) const {
         GapAt r;
         const LegPos lp = leg_at(si.secondary_legs, dd);
         if (!lp.leg || pc.empty()) return r;
@@ -1154,6 +1157,20 @@ struct LaneProfileSolver::Impl {
         }
         r.g_solved = sigma * (ts - tps);
         r.g_cur = sigma * (ts - tpf);   // the secondary edge with every part placed so far, against the free primary edge
+        if (data_view && sp) {
+            const int near = lp.leg->leaves ? 0 : 1;   // the end the chain enters the way by
+            const auto far = [&](const ProfilePart& x) { return far_compressible(x, near, d.length, lp.s); };
+            bool any = std::any_of(sp->offset.begin(), sp->offset.end(), far);
+            for (const auto& wb : sp->width) any = any || std::any_of(wb.begin(), wb.end(), far);
+            if (any) {
+                WayProfile q = *sp;
+                q.offset.erase(std::remove_if(q.offset.begin(), q.offset.end(), far), q.offset.end());
+                for (auto& wb : q.width) wb.erase(std::remove_if(wb.begin(), wb.end(), far), wb.end());
+                const double te_cur = driving_edge(d, &q, lp.s, face_ref_left);
+                const double cx = pose->x - te_cur * sn, cy = pose->y + te_cur * cs;
+                r.g_cur = sigma * ((cx - p.x) * -p.dy + (cy - p.y) * p.dx - tpf);
+            }
+        }
         const double wl = lp.leg->leaves ? 1.0 : -1.0;
         r.cos_theta = node_tangent_cos(wl * cs, wl * sn, p.dx, p.dy);   // ROADS ruling P2: the plan's function
         r.t_sol = ts;
@@ -1282,7 +1299,7 @@ struct LaneProfileSolver::Impl {
         for (double dd = 0.0; dd <= si.secondary_open_m + 1e-9; dd += step) stations.push_back(dd);
         if (stations.empty() || si.secondary_open_m - stations.back() > 1e-9) stations.push_back(si.secondary_open_m);
         for (const double dd : stations) {
-            const GapAt ga = gap_at(si, pc, dd, pr);
+            const GapAt ga = gap_at(si, pc, dd, pr, nullptr, true);
             if (ga.valid) { out.g_free_mean += ga.g_free; ++n_free; }
             if (!crossed && ga.valid && dd > 0.0) {
                 if (ga.g_free >= 0) {
@@ -1389,7 +1406,7 @@ struct LaneProfileSolver::Impl {
             const auto nf = static_cast<std::int64_t>(std::floor(si.secondary_open_m / h + 1e-9));
             for (std::int64_t i = 0; i <= nf; ++i) {
                 const double dd = static_cast<double>(i) * h;
-                const GapAt ga = gap_at(si, pc, dd, pr);
+                const GapAt ga = gap_at(si, pc, dd, pr, nullptr, true);
                 note_block(dd, ga);
                 double o = 0, p = lp;
                 if (ga.valid) {
@@ -1403,7 +1420,7 @@ struct LaneProfileSolver::Impl {
             // ruling I5 (ii): the located open end is a target sample too
             if (si.secondary_open_m - fx.back() > 1e-9) {
                 const double dd = si.secondary_open_m;
-                const GapAt ga = gap_at(si, pc, dd, pr);
+                const GapAt ga = gap_at(si, pc, dd, pr, nullptr, true);
                 note_block(dd, ga);
                 double o = 0, p = lp;
                 if (ga.valid) {

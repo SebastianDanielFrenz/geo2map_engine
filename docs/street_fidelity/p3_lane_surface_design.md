@@ -233,6 +233,12 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    8 -> 1 (295710017, -0.001 mm rounding), non-fm I2 cured in 13 components (60469452 and fm 507110 now report their old I4 failure), nothing fails anew; falling margins that
    still pass: 27422154 I4 0.0928 -> 0.0923, 544620 I4 0.1118 -> 0.1048, 1949135149 I5 0.2545 -> 0.2500; 560732 I4
    -4.889 -> -4.954 (already on the length fallback).
+   **Rule 3 reads its pointwise data the same way (ROADS ruling Z2, 2026-11-24).** The overlap data o = -g_cur / cos
+   measures the secondary's current edge without its parts anchored at the far end that rule 4 compresses (W1's set);
+   classification (g_free) and d_shift are unchanged. Region home-r1: failing 34 -> 34, no class changes for the worse;
+   36140661 I1 -0.518 -> +0.161 and I5 -0.518 -> +0.244, 507009 I5 -0.563 -> +0.246. Both still fail on their I4
+   (-1.954 on way 62227915, -2.449), so 36140661 now reports I4 and 507009 stays I1: its I1 -0.646 at dd 40 (tag 5) is
+   the primary way-switch case, untouched by Z2. The only margin loss: 61147614 I1 0.2211 -> 0.2176 (passing).
 3. **Secondary end (R3 ruling Q4, rewritten by ruling A, 2026-11-22)**: the secondary's lanes are placed against the
    primary carriageway's solved boundary. The facing edge is the outer edge of the primary's outermost DRIVING lane on
    the facing side (on an open side the lanes abut, no shoulder, verge or edge line between them). At the node each

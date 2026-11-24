@@ -34,6 +34,8 @@
 //        to 4732 mm against 4650)
 // ROADS ruling Y2b, 2026-11-23 (offset ramps continue across plain degree-2 joints):
 //   SA43 no continuation (continue_ramps never called)   -> Y2b fails (the ramp is squeezed into the 13 m way)
+// ROADS ruling Z2, 2026-11-24 (rule 3's data without the secondary's far compressible parts):
+//   SA44 gap_at's data view off (rule 3 reads g_cur with every part)   -> Z2 fails (I1 = I5 -0.529 at the node, I4 -7.57)
 // ROADS ruling W1, 2026-11-23 (rule 2 measures c0 without the other end's compressible parts):
 //   SA39 the old c0 (every part of the current profile)   -> W1 fails (I2 -0.536 at the group joint, the far ramp's value)
 //   SA40 rule 2's width deltas against every part of the current profile   -> W1 width fails (I2 -0.302 at the group joint)
@@ -1394,4 +1396,43 @@ TEST_CASE("W1 lane profile: rule 2's width deltas at a split group ignore the fa
     REQUIRE(r.measured[1]);
     CHECK(r.margin[1] >= 0.0);
     CHECK(s->cp.fallback != ProfileFallback::I2);
+}
+
+// ROADS ruling Z2 (2026-11-24): rule 3's pointwise data reads the secondary's g_cur without the parts anchored at its far end that
+// rule 4 compresses (W1's far_compressible). The branch 12 of the fork at node 2 is a short one-lane way; at node 5 it continues
+// into a two-lane way placed middle_of:1, so rule 2 at node 5 gives 12 an offset ramp far longer than the way. Rule 4 compresses
+// that ramp away at node 2; the overlap data placed at node 2 must not compensate the value it still has there before that.
+// Measured: I1 = I5 +0.212 (sabotage SA44: -0.529, the 36140661 shape), 12's ramp compressed to 0.0074 of its length.
+TEST_CASE("Z2 lane profile: rule 3's data ignores the secondary's far compressible ramp (ROADS ruling Z2)", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {400, 0}}, {5, {20, -3}}, {6, {400, -70}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(2, "trunk_link")),
+         way(13, {5, 6}, {{"highway", "trunk_link"}, {"oneway", "yes"}, {"lanes", "2"}, {"placement", "middle_of:1"}})});
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                             builtin_lane_profile_rules_de(), plan);
+    std::optional<ComponentProfile> cp;
+    for (std::size_t i = 0; i < plan.components.size(); ++i)
+        if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), std::int64_t{12})) cp = solver.solve(i);
+    REQUIRE(cp);
+    const auto& r = cp->report;
+    const auto* n2 = note_of(*cp, 2, 12);
+    REQUIRE(n2);
+    bool far_ramp = false;
+    double scale = 1;
+    for (const auto& w : cp->ways)
+        if (w.way_id == 12) {
+            scale = w.scale_end;
+            for (const auto& q : w.offset) if (q.node_id == 5) far_ramp = true;
+        }
+    CAPTURE(n2->junction, far_ramp, scale, r.margin[0], r.worst_tag[0], r.worst_s[0], r.margin[4], r.worst_tag[4], r.worst_s[4],
+            r.margin[3], profile_fallback_name(cp->fallback));
+    CHECK_FALSE(n2->junction);
+    CHECK(far_ramp);
+    CHECK(scale < 1.0);
+    REQUIRE(r.measured[0]);
+    REQUIRE(r.measured[4]);
+    CHECK(r.margin[0] >= 0.0);
+    CHECK(r.margin[4] >= 0.0);
 }
