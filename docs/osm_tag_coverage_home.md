@@ -1,4 +1,4 @@
-> Snapshot of 2026-10-05, copied from `out/osm_tag_coverage_home.md` (written by `g2m_osm_tag_probe`) with this note prepended, so the file is not byte-identical to the tool output. Regenerate: `out\build\release\tools\osm_tag_probe\g2m_osm_tag_probe.exe --pbf <hessen-latest.osm.pbf> --region tools\osm_tag_probe\home_probe_region.json#home --out-md out\osm_tag_coverage_home.md --out-json out\osm_tag_coverage_home.json` (about 28 s, 0.6 GB RSS). The JSON twin lives in `out/` only (gitignored).
+> Snapshot of 2026-10-05, copied from `out/osm_tag_coverage_home.md` (written by `g2m_osm_tag_probe`) with this note prepended, so the file is not byte-identical to the tool output. Section 5 (street-environment census, `tools/osm_tag_probe/census.cpp`) was added on 2026-11-24 from the same PBF and region; sections 1-4 regenerate unchanged (only the plan path in the first paragraph was edited here). The JSON twin carries sections 1-4 only. Regenerate: `out\build\release\tools\osm_tag_probe\g2m_osm_tag_probe.exe --pbf <hessen-latest.osm.pbf> --region tools\osm_tag_probe\home_probe_region.json#home --out-md out\osm_tag_coverage_home.md --out-json out\osm_tag_coverage_home.json` (about 28 s, 0.6 GB RSS). The JSON twin lives in `out/` only (gitignored).
 
 # OSM tag coverage: home
 
@@ -452,3 +452,198 @@ By tag (a polygon with both appears in both rows): natural=wood 1259 (1311.3 ha)
 | 2 | `mixed` | 21 | 20.8 |
 | 3 | `evergreen` | 2 | 2.0 |
 | 4 | `semi_deciduous` | 1 | 1.0 |
+
+## 5. Street-environment census
+
+Areas, barriers, vertical connections, street furniture, building details and water (ROADS tag census). Same region test and geometry as above. Census-relevant inside the region: 59377 nodes, 112952 ways, 923 multipolygon relations (lenient ring areas: 34).
+
+- Columns: `nodes`, `lines` (open ways; for line families every way, closed ones by perimeter), `polygons` (closed ways and multipolygons of area families), `km` (lines), `ha` (polygons).
+- Detail cells: `key` share of features / share of km (line families) or ha (area families); point families only by count. Present = non-empty value, so `bridge=no` counts. `handrail` and `ramp` include `:*` subkeys.
+- Rows split by value (`landuse`, `area:highway`, `waterway`, `conveying`, `advertising`, `entrance`) show the top 20 by feature count, the rest summed in an `other` row.
+- Height, `roof:shape` and `roof:levels` of buildings are in section 3.
+
+### 5.1 Areas
+
+| family | nodes | lines | polygons | km | ha | details |
+|---|---:|---:|---:|---:|---:|---|
+| place=square | 0 | 0 | 86 | 0.000 | 15.0 | `surface` 32.6 / 38.7 |
+| highway=pedestrian area | 0 | 0 | 474 | 0.000 | 68.4 | `surface` 79.3 / 86.7 |
+| highway=service area | 0 | 0 | 61 | 0.000 | 12.7 | `surface` 47.5 / 21.9 |
+| highway=footway area | 0 | 0 | 23 | 0.000 | 2.4 | `surface` 78.3 / 86.9 |
+| **area:highway=* (all, 16 values)** | 0 | 0 | 338 | 0.000 | 6.1 | `surface` 38.8 / 40.1 |
+| area:highway=traffic_island | 0 | 0 | 280 | 0.000 | 3.4 | `surface` 33.2 / 20.9 |
+| area:highway=footway | 0 | 0 | 15 | 0.000 | 0.8 | `surface` 73.3 / 38.5 |
+| area:highway=steps | 0 | 0 | 12 | 0.000 | 0.2 | `surface` 66.7 / 42.4 |
+| area:highway=pedestrian | 0 | 0 | 10 | 0.000 | 1.1 | `surface` 90.0 / 80.6 |
+| area:highway=busway | 0 | 0 | 4 | 0.000 | 0.3 | `surface` 100.0 / 100.0 |
+| area:highway=residential | 0 | 0 | 3 | 0.000 | 0.1 | `surface` 33.3 / 68.5 |
+| area:highway=service | 0 | 0 | 3 | 0.000 | 0.1 | `surface` 66.7 / 90.6 |
+| area:highway=emergency | 0 | 0 | 2 | 0.000 | 0.1 | `surface` 100.0 / 100.0 |
+| area:highway=forbidden | 0 | 0 | 2 | 0.000 | 0.0 | `surface` 0.0 / 0.0 |
+| area:highway=buffer | 0 | 0 | 1 | 0.000 | 0.0 | `surface` 0.0 / 0.0 |
+| area:highway=platform | 0 | 0 | 1 | 0.000 | 0.0 | `surface` 0.0 / 0.0 |
+| area:highway=prohibited | 0 | 0 | 1 | 0.000 | 0.0 | `surface` 0.0 / 0.0 |
+| area:highway=secondary | 0 | 0 | 1 | 0.000 | 0.1 | `surface` 0.0 / 0.0 |
+| area:highway=turning_circle | 0 | 0 | 1 | 0.000 | 0.0 | `surface` 0.0 / 0.0 |
+| area:highway=unclassified | 0 | 0 | 1 | 0.000 | 0.0 | `surface` 100.0 / 100.0 |
+| area:highway=yes | 0 | 0 | 1 | 0.000 | 0.0 | `surface` 0.0 / 0.0 |
+| amenity=parking | 0 | 0 | 5573 | 0.000 | 596.9 | `surface` 26.4 / 17.3; `parking` 87.9 / 88.9 |
+| amenity=parking_space | 0 | 0 | 1300 | 0.000 | 5.7 | `surface` 4.0 / 10.1 |
+| leisure=pitch | 0 | 0 | 1614 | 0.000 | 330.6 | `surface` 58.2 / 63.8 |
+| leisure=playground | 0 | 0 | 1061 | 0.000 | 121.2 | `surface` 9.0 / 7.3 |
+| leisure=park | 0 | 2 | 762 | 0.098 | 1313.5 | `surface` 0.8 / 0.7 |
+| leisure=garden | 0 | 0 | 383 | 0.000 | 182.3 | `surface` 0.0 / 0.0 |
+| **landuse=* (all, 44 values)** | 0 | 0 | 16987 | 0.000 | 88924.7 | `surface` 0.2 / 0.0 |
+| landuse=farmland | 0 | 0 | 3639 | 0.000 | 15982.8 | `surface` 0.0 / 0.0 |
+| landuse=grass | 0 | 0 | 3265 | 0.000 | 861.9 | `surface` 0.5 / 0.1 |
+| landuse=meadow | 0 | 0 | 3236 | 0.000 | 6511.7 | `surface` 0.1 / 0.0 |
+| landuse=allotments | 0 | 0 | 1183 | 0.000 | 1812.5 | `surface` 0.0 / 0.0 |
+| landuse=orchard | 0 | 0 | 1092 | 0.000 | 1008.6 | `surface` 0.0 / 0.0 |
+| landuse=forest | 0 | 0 | 990 | 0.000 | 41684.8 | `surface` 0.0 / 0.0 |
+| landuse=residential | 0 | 0 | 607 | 0.000 | 15147.7 | `surface` 0.0 / 0.0 |
+| landuse=railway | 0 | 0 | 428 | 0.000 | 560.8 | `surface` 1.6 / 0.1 |
+| landuse=construction | 0 | 0 | 377 | 0.000 | 329.9 | `surface` 0.0 / 0.0 |
+| landuse=farmyard | 0 | 0 | 363 | 0.000 | 398.7 | `surface` 0.0 / 0.0 |
+| landuse=flowerbed | 0 | 0 | 286 | 0.000 | 2.9 | `surface` 0.0 / 0.0 |
+| landuse=commercial | 0 | 0 | 248 | 0.000 | 1415.2 | `surface` 0.0 / 0.0 |
+| landuse=industrial | 0 | 0 | 239 | 0.000 | 1630.8 | `surface` 0.4 / 0.0 |
+| landuse=cemetery | 0 | 0 | 200 | 0.000 | 477.6 | `surface` 0.0 / 0.0 |
+| landuse=vineyard | 0 | 0 | 155 | 0.000 | 284.2 | `surface` 0.0 / 0.0 |
+| landuse=village_green | 0 | 0 | 153 | 0.000 | 35.0 | `surface` 0.7 / 1.4 |
+| landuse=brownfield | 0 | 0 | 91 | 0.000 | 48.3 | `surface` 0.0 / 0.0 |
+| landuse=retail | 0 | 0 | 74 | 0.000 | 192.5 | `surface` 0.0 / 0.0 |
+| landuse=greenhouse_horticulture | 0 | 0 | 59 | 0.000 | 28.9 | `surface` 0.0 / 0.0 |
+| landuse=greenfield | 0 | 0 | 50 | 0.000 | 47.8 | `surface` 0.0 / 0.0 |
+| _other (24 values)_ | 0 | 0 | 252 | 0.000 | 462.1 | `surface` 0.8 / 0.1 |
+
+`parking` values on amenity=parking (4899 tagged): `surface` 3044, `street_side` 1041, `lane` 433, `multi-storey` 190, `underground` 75, `half_on_kerb` 70, `on_kerb` 29, `rooftop` 5, `carports` 4, `layby` 3, ....
+
+### 5.2 Linear barriers
+
+| family | nodes | lines | polygons | km | ha | details |
+|---|---:|---:|---:|---:|---:|---|
+| barrier=fence | 0 | 4173 | 0 | 609.855 | 0.0 | `height` 8.6 / 8.0; `fence_type` 32.1 / 21.7; `material` 10.6 / 6.6 |
+| barrier=wall | 0 | 1653 | 0 | 129.903 | 0.0 | `height` 13.6 / 10.4; `fence_type` 0.1 / 0.1; `material` 10.0 / 10.0 |
+| barrier=hedge | 0 | 3169 | 0 | 108.290 | 0.0 | `height` 3.8 / 9.4; `fence_type` 0.0 / 0.0; `material` 0.0 / 0.0 |
+| barrier=retaining_wall | 0 | 829 | 0 | 64.096 | 0.0 | `height` 2.5 / 1.7; `fence_type` 0.1 / 0.1; `material` 6.2 / 5.6 |
+| barrier=guard_rail | 0 | 962 | 0 | 212.250 | 0.0 | `height` 0.2 / 0.0; `fence_type` 0.0 / 0.0; `material` 39.7 / 38.2 |
+| barrier=kerb | 0 | 248 | 0 | 16.328 | 0.0 | `height` 0.8 / 0.2; `fence_type` 0.0 / 0.0; `material` 0.0 / 0.0 |
+| barrier=city_wall | 0 | 46 | 0 | 3.365 | 0.0 | `height` 0.0 / 0.0; `fence_type` 0.0 / 0.0; `material` 2.2 / 1.7 |
+| barrier=handrail | 0 | 136 | 0 | 2.739 | 0.0 | `height` 0.0 / 0.0; `fence_type` 0.0 / 0.0; `material` 0.7 / 0.7 |
+| man_made=embankment | 0 | 314 | 0 | 57.164 | 0.0 | `height` 0.3 / 1.2 |
+| man_made=cutting | 0 | 0 | 0 | 0.000 | 0.0 | `height` 0.0 / 0.0 |
+| natural=cliff | 0 | 58 | 0 | 5.223 | 0.0 | `height` 25.9 / 23.9 |
+
+### 5.3 Point barriers
+
+| family | nodes | lines | polygons | km | ha | on highway / carriageway (nodes) | details |
+|---|---:|---:|---:|---:|---:|---:|---|
+| barrier=bollard | 4187 | 427 | 4 | 12.481 | 0.1 | 2842 / 776 | `access` 1.6 |
+| barrier=gate | 5310 | 108 | 1 | 0.647 | 0.0 | 4656 / 2842 | `access` 26.4 |
+| barrier=lift_gate | 1192 | 1 | 0 | 0.012 | 0.0 | 1177 / 972 | `access` 25.1 |
+| barrier=block | 179 | 4 | 0 | 0.202 | 0.0 | 111 / 45 | `access` 3.3 |
+| barrier=cycle_barrier | 492 | 0 | 0 | 0.000 | 0.0 | 476 / 55 | `access` 4.9 |
+| barrier=entrance | 111 | 0 | 2 | 0.000 | 0.0 | 91 / 11 | `access` 8.8 |
+| barrier=stile | 0 | 0 | 0 | 0.000 | 0.0 | 0 / 0 | `access` 0.0 |
+
+### 5.4 Vertical connections
+
+| family | nodes | lines | polygons | km | ha | details |
+|---|---:|---:|---:|---:|---:|---|
+| highway=steps | 0 | 4639 | 0 | 53.298 | 0.0 | `step_count` 51.4 / 42.9; `incline` 75.7 / 70.6; `handrail` 59.9 / 55.3; `ramp` 51.6 / 48.0; `width` 7.0 / 6.5 |
+| highway=elevator | 146 | 2 | 51 | 0.033 | 0.1 | `level` 77.4 |
+| **conveying=* (all, 6 values)** | 0 | 457 | 0 | 6.703 | 0.0 | - |
+| conveying=forward | 0 | 254 | 0 | 3.552 | 0.0 | - |
+| conveying=backward | 0 | 105 | 0 | 1.341 | 0.0 | - |
+| conveying=yes | 0 | 68 | 0 | 1.474 | 0.0 | - |
+| conveying=no | 0 | 24 | 0 | 0.269 | 0.0 | - |
+| conveying=reversible | 0 | 5 | 0 | 0.055 | 0.0 | - |
+| conveying=up | 0 | 1 | 0 | 0.011 | 0.0 | - |
+| highway=footway (line) | 0 | 40064 | 0 | 2197.619 | 0.0 | `bridge` 1.4 / 0.8; `tunnel` 3.4 / 0.9; `covered` 0.7 / 0.6; `level` 5.4 / 1.6; `layer` 4.1 / 1.9 |
+| highway=path (line) | 0 | 15866 | 0 | 1660.782 | 0.0 | `bridge` 2.4 / 0.8; `tunnel` 1.0 / 0.3; `covered` 0.3 / 0.3; `level` 0.5 / 0.1; `layer` 2.9 / 1.1 |
+| highway=pedestrian (line) | 0 | 636 | 0 | 35.952 | 0.0 | `bridge` 1.7 / 1.4; `tunnel` 4.4 / 1.5; `covered` 1.3 / 1.0; `level` 5.3 / 5.9; `layer` 3.9 / 2.5 |
+| highway=cycleway (line) | 0 | 1240 | 0 | 80.312 | 0.0 | `bridge` 2.4 / 3.1; `tunnel` 0.4 / 0.1; `covered` 0.0 / 0.0; `level` 0.3 / 0.4; `layer` 2.7 / 3.2 |
+
+### 5.5 Street furniture
+
+| family | nodes | lines | polygons | km | ha | details |
+|---|---:|---:|---:|---:|---:|---|
+| highway=street_lamp | 9991 | 0 | 0 | 0.000 | 0.0 | `lamp_mount` 18.8; `support` 16.5 |
+| amenity=bench | 10079 | 66 | 14 | 0.751 | 0.0 | - |
+| amenity=waste_basket | 5814 | 0 | 0 | 0.000 | 0.0 | - |
+| amenity=fountain | 273 | 0 | 60 | 0.000 | 0.6 | - |
+| amenity=bicycle_parking | 6507 | 3 | 352 | 0.049 | 2.7 | - |
+| man_made=mast | 384 | 0 | 2 | 0.000 | 0.0 | `height` 17.6 |
+| man_made=tower | 234 | 0 | 130 | 0.000 | 1.3 | `height` 14.3 |
+| man_made=flagpole | 198 | 0 | 0 | 0.000 | 0.0 | `height` 0.0 |
+| power=tower | 1001 | 0 | 0 | 0.000 | 0.0 | `height` 0.0 |
+| power=pole | 1225 | 0 | 0 | 0.000 | 0.0 | `height` 2.3 |
+| power=line | 0 | 439 | 0 | 282.352 | 0.0 | `voltage` 98.6 / 99.4 |
+| power=minor_line | 0 | 152 | 0 | 153.945 | 0.0 | `voltage` 33.6 / 16.4 |
+| **advertising=* (all, 11 values)** | 1016 | 4 | 1 | 0.009 | 0.0 | - |
+| advertising=column | 798 | 0 | 1 | 0.000 | 0.0 | - |
+| advertising=billboard | 117 | 0 | 0 | 0.000 | 0.0 | - |
+| advertising=poster_box | 51 | 4 | 0 | 0.009 | 0.0 | - |
+| advertising=board | 12 | 0 | 0 | 0.000 | 0.0 | - |
+| advertising=totem | 11 | 0 | 0 | 0.000 | 0.0 | - |
+| advertising=yes | 11 | 0 | 0 | 0.000 | 0.0 | - |
+| advertising=flag | 7 | 0 | 0 | 0.000 | 0.0 | - |
+| advertising=screen | 4 | 0 | 0 | 0.000 | 0.0 | - |
+| advertising=box | 2 | 0 | 0 | 0.000 | 0.0 | - |
+| advertising=sign | 2 | 0 | 0 | 0.000 | 0.0 | - |
+| advertising=tarp | 1 | 0 | 0 | 0.000 | 0.0 | - |
+| tourism=information | 3550 | 0 | 5 | 0.000 | 0.1 | - |
+
+`information` values on tourism=information (3522 tagged): `guidepost` 1768, `board` 1110, `route_marker` 332, `map` 258, `office` 28, `terminal` 9, `stele` 5, `sign` 3, `tactile_map` 2, `tactile_model` 2, ....
+
+### 5.6 Buildings
+
+| family | nodes | lines | polygons | km | ha | details |
+|---|---:|---:|---:|---:|---:|---|
+| building:part | 0 | 1 | 3438 | 0.005 | 183.5 | `height` 15.7 / 33.3; `min_height` 4.7 / 10.1; `building:levels` 53.4 / 60.8; `roof:shape` 38.9 / 32.8; `roof:levels` 14.4 / 7.6 |
+| building=roof | 0 | 0 | 1126 | 0.000 | 23.0 | `height` 4.0 / 2.1; `roof:shape` 3.3 / 8.3; `layer` 76.0 / 79.5 |
+| covered=yes | 0 | 833 | 116 | 33.496 | 8.3 | `highway` 73.8 / 24.7; `layer` 17.5 / 29.6 |
+| **entrance=* (all, 21 values)** | 7554 | 0 | 3 | 0.000 | 0.0 | `level` 6.9; `access` 7.6 |
+| entrance=yes | 5237 | 0 | 1 | 0.000 | 0.0 | `level` 4.0; `access` 4.0 |
+| entrance=main | 1633 | 0 | 0 | 0.000 | 0.0 | `level` 14.7; `access` 11.8 |
+| entrance=service | 128 | 0 | 0 | 0.000 | 0.0 | `level` 10.2; `access` 21.9 |
+| entrance=emergency | 105 | 0 | 2 | 0.000 | 0.0 | `level` 8.4; `access` 9.3 |
+| entrance=home | 105 | 0 | 0 | 0.000 | 0.0 | `level` 11.4; `access` 34.3 |
+| entrance=garage | 92 | 0 | 0 | 0.000 | 0.0 | `level` 12.0; `access` 43.5 |
+| entrance=staircase | 84 | 0 | 0 | 0.000 | 0.0 | `level` 6.0; `access` 26.2 |
+| entrance=shop | 43 | 0 | 0 | 0.000 | 0.0 | `level` 18.6; `access` 30.2 |
+| entrance=exit | 40 | 0 | 0 | 0.000 | 0.0 | `level` 10.0; `access` 17.5 |
+| entrance=secondary | 33 | 0 | 0 | 0.000 | 0.0 | `level` 15.2; `access` 12.1 |
+| entrance=park | 13 | 0 | 0 | 0.000 | 0.0 | `level` 0.0; `access` 0.0 |
+| entrance=restaurant | 12 | 0 | 0 | 0.000 | 0.0 | `level` 0.0; `access` 66.7 |
+| entrance=no | 8 | 0 | 0 | 0.000 | 0.0 | `level` 0.0; `access` 0.0 |
+| entrance=terrace | 6 | 0 | 0 | 0.000 | 0.0 | `level` 0.0; `access` 0.0 |
+| entrance=entrance | 4 | 0 | 0 | 0.000 | 0.0 | `level` 25.0; `access` 25.0 |
+| entrance=gate | 3 | 0 | 0 | 0.000 | 0.0 | `level` 33.3; `access` 66.7 |
+| entrance=elevator | 2 | 0 | 0 | 0.000 | 0.0 | `level` 50.0; `access` 0.0 |
+| entrance=office | 2 | 0 | 0 | 0.000 | 0.0 | `level` 0.0; `access` 50.0 |
+| entrance=parking | 2 | 0 | 0 | 0.000 | 0.0 | `level` 0.0; `access` 0.0 |
+| entrance=allgemeiner_eingang | 1 | 0 | 0 | 0.000 | 0.0 | `level` 0.0; `access` 100.0 |
+| _other (1 values)_ | 1 | 0 | 0 | 0.000 | 0.0 | `level` 0.0; `access` 0.0 |
+
+### 5.7 Water
+
+| family | nodes | lines | polygons | km | ha | details |
+|---|---:|---:|---:|---:|---:|---|
+| natural=water | 0 | 0 | 878 | 0.000 | 778.0 | `water` 62.1 / 90.9 |
+| **waterway=* (all, 12 values)** | 0 | 3659 | 0 | 802.814 | 0.0 | `width` 5.2 / 9.0; `bridge` 0.2 / 0.0; `tunnel` 35.3 / 6.2 |
+| waterway=stream | 0 | 3051 | 0 | 652.729 | 0.0 | `width` 4.7 / 4.6; `bridge` 0.2 / 0.0; `tunnel` 36.7 / 6.6 |
+| waterway=ditch | 0 | 248 | 0 | 32.675 | 0.0 | `width` 5.6 / 3.8; `bridge` 0.0 / 0.0; `tunnel` 31.5 / 6.8 |
+| waterway=drain | 0 | 220 | 0 | 22.995 | 0.0 | `width` 2.3 / 2.9; `bridge` 0.0 / 0.0; `tunnel` 33.2 / 12.9 |
+| waterway=river | 0 | 53 | 0 | 86.224 | 0.0 | `width` 41.5 / 46.3; `bridge` 0.0 / 0.0; `tunnel` 9.4 / 0.1 |
+| waterway=canal | 0 | 52 | 0 | 6.213 | 0.0 | `width` 13.5 / 13.7; `bridge` 0.0 / 0.0; `tunnel` 30.8 / 20.5 |
+| waterway=weir | 0 | 16 | 0 | 0.464 | 0.0 | `width` 0.0 / 0.0; `bridge` 0.0 / 0.0; `tunnel` 0.0 / 0.0 |
+| waterway=lock_gate | 0 | 10 | 0 | 0.133 | 0.0 | `width` 0.0 / 0.0; `bridge` 0.0 / 0.0; `tunnel` 0.0 / 0.0 |
+| waterway=fish_pass | 0 | 4 | 0 | 0.206 | 0.0 | `width` 0.0 / 0.0; `bridge` 0.0 / 0.0; `tunnel` 50.0 / 9.5 |
+| waterway=dam | 0 | 2 | 0 | 0.459 | 0.0 | `width` 0.0 / 0.0; `bridge` 0.0 / 0.0; `tunnel` 0.0 / 0.0 |
+| waterway=furt | 0 | 1 | 0 | 0.004 | 0.0 | `width` 0.0 / 0.0; `bridge` 0.0 / 0.0; `tunnel` 0.0 / 0.0 |
+| waterway=navigation | 0 | 1 | 0 | 0.701 | 0.0 | `width` 0.0 / 0.0; `bridge` 0.0 / 0.0; `tunnel` 0.0 / 0.0 |
+| waterway=rapids | 0 | 1 | 0 | 0.012 | 0.0 | `width` 0.0 / 0.0; `bridge` 0.0 / 0.0; `tunnel` 0.0 / 0.0 |
+| leisure=swimming_pool | 0 | 0 | 279 | 0.000 | 5.4 | - |
+
+`water` values on natural=water (545 tagged): `pond` 262, `basin` 94, `wastewater` 79, `river` 60, `reservoir` 31, `lake` 8, `lock` 5, `fish_pass` 2, `fishpond` 2, `canal` 1, ....

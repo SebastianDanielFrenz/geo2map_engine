@@ -109,19 +109,24 @@ std::int64_t mm2_to_m2(double mm2) { return round_to_i64(mm2 / 1.0e6); }
 
 struct RelRec {
     std::int64_t id = 0;
+    bool acc = false, census = false;   // relevant to the Accumulator / the Census
     std::vector<Tag> tags;
     std::vector<std::pair<std::int64_t, std::string>> way_members; // (way id, role)
 };
 
 class RelationPass final : public PbfHandler {
 public:
-    RelationPass(std::vector<RelRec>& out, ScanStats& stats) : out_(out), stats_(stats) {}
+    RelationPass(std::vector<RelRec>& out, ScanStats& stats, bool census) : out_(out), stats_(stats), census_(census) {}
     void on_relation(const OsmRelation& r) override {
         ++stats_.relations_total;
-        if (!Accumulator::relation_is_relevant(r.tags)) return;
-        ++stats_.relations_relevant;
+        const bool acc = Accumulator::relation_is_relevant(r.tags);
+        const bool cen = census_ && Census::relation_relevant(r.tags);
+        if (!acc && !cen) return;
+        if (acc) ++stats_.relations_relevant;
         RelRec rec;
         rec.id = r.id;
+        rec.acc = acc;
+        rec.census = cen;
         rec.tags = r.tags;
         for (const OsmMember& m : r.members)
             if (m.type == OsmMemberType::Way) rec.way_members.emplace_back(m.ref, m.role);
@@ -131,6 +136,7 @@ public:
 private:
     std::vector<RelRec>& out_;
     ScanStats& stats_;
+    bool census_;
 };
 
 // ---- pass 2: nodes -------------------------------------------------------
@@ -138,8 +144,8 @@ private:
 class NodePass final : public PbfHandler {
 public:
     NodePass(std::vector<NodeRec>& nodes, std::vector<NodeInfo>& infos, const RegionMask& mask, const geo::Utm& utm,
-             geo::UtmZone zone, Accumulator& acc, ScanStats& stats)
-        : nodes_(nodes), infos_(infos), mask_(mask), utm_(utm), zone_(zone), acc_(acc), stats_(stats) {}
+             geo::UtmZone zone, Accumulator& acc, ScanStats& stats, Census* census)
+        : nodes_(nodes), infos_(infos), mask_(mask), utm_(utm), zone_(zone), acc_(acc), stats_(stats), census_(census) {}
 
     void on_node(const OsmNode& n) override {
         ++stats_.nodes_total;
@@ -147,9 +153,12 @@ public:
         nodes_.push_back({n.id, n.lat_1e7, n.lon_1e7});
         if (n.tags.empty()) return;
         const std::uint8_t kind = Accumulator::node_kind_mask(n.tags);
-        if (kind == 0) return;
+        const bool cen = census_ != nullptr && Census::node_relevant(n.tags);
+        if (kind == 0 && !cen) return;
         const std::optional<PointMm> p = geom::project_e7_to_mm(utm_, zone_, n.lat_1e7, n.lon_1e7);
         if (!p || !mask_.contains(*p)) return;
+        if (cen) census_->add_node(n.id, n.tags);
+        if (kind == 0) return;
         ++stats_.tagged_nodes_in_region;
         acc_.add_node(kind, n.tags);
         if ((kind & kNodeKindsWithPlacement) != 0) infos_.push_back({n.id, kind, 0});
@@ -164,6 +173,7 @@ private:
     geo::UtmZone zone_;
     Accumulator& acc_;
     ScanStats& stats_;
+    Census* census_;
     bool sorted_ = true;
 };
 
@@ -173,27 +183,32 @@ class WayPass final : public PbfHandler {
 public:
     WayPass(const std::vector<NodeRec>& nodes, std::vector<NodeInfo>& infos, const std::vector<std::int64_t>& wanted,
             std::vector<std::vector<std::int64_t>>& wanted_refs, const RegionMask& mask, const geo::Utm& utm,
-            geo::UtmZone zone, Accumulator& acc, ScanStats& stats)
+            geo::UtmZone zone, Accumulator& acc, ScanStats& stats, Census* census)
         : nodes_(nodes), infos_(infos), wanted_(wanted), wanted_refs_(wanted_refs), mask_(mask), utm_(utm), zone_(zone),
-          acc_(acc), stats_(stats) {}
+          acc_(acc), stats_(stats), census_(census) {}
 
     void on_way(const OsmWay& w) override {
         ++stats_.ways_total;
         if (!infos_.empty() && Accumulator::is_carriageway(w.tags)) count_degrees(w);
+        if (census_ != nullptr && find_tag(w.tags, "highway") != nullptr)
+            census_->count_way_usage(w.node_refs, Accumulator::is_carriageway(w.tags));
         const auto wit = std::lower_bound(wanted_.begin(), wanted_.end(), w.id);
         if (wit != wanted_.end() && *wit == w.id)
             wanted_refs_[static_cast<std::size_t>(wit - wanted_.begin())] = w.node_refs;
 
-        if (w.node_refs.empty() || !Accumulator::way_is_relevant(w.tags)) return;
-        ++stats_.ways_relevant;
+        if (w.node_refs.empty()) return;
+        const bool acc = Accumulator::way_is_relevant(w.tags);
+        const bool cen = census_ != nullptr && Census::way_relevant(w.tags);
+        if (!acc && !cen) return;
+        if (acc) ++stats_.ways_relevant;
         const NodeRec* anchor = find_node(nodes_, w.node_refs[w.node_refs.size() / 2]);
         if (anchor == nullptr) {
-            ++stats_.ways_unresolved_anchor;
+            if (acc) ++stats_.ways_unresolved_anchor;
             return;
         }
         const std::optional<PointMm> ap = geom::project_e7_to_mm(utm_, zone_, anchor->lat, anchor->lon);
         if (!ap || !mask_.contains(*ap)) return;
-        ++stats_.ways_in_region;
+        if (acc) ++stats_.ways_in_region;
 
         pts_.clear();
         ok_.clear();
@@ -211,7 +226,7 @@ public:
                 ok_.push_back(1);
             }
         }
-        if (missing) ++stats_.ways_missing_nodes;
+        if (missing && acc) ++stats_.ways_missing_nodes;
 
         double len_mm = 0.0;
         for (std::size_t i = 0; i + 1 < pts_.size(); ++i) {
@@ -223,7 +238,8 @@ public:
         const bool closed = !missing && w.node_refs.size() >= 4 && w.node_refs.front() == w.node_refs.back();
         std::int64_t area = 0;
         if (closed) area = mm2_to_m2(ring_area_mm2(std::span<const PointMm>(pts_.data(), pts_.size() - 1)));
-        acc_.add_way(w.tags, round_to_i64(len_mm), area, closed);
+        if (acc) acc_.add_way(w.tags, round_to_i64(len_mm), area, closed);
+        if (cen) census_->add_way(w.tags, round_to_i64(len_mm), area, closed);
     }
 
 private:
@@ -246,6 +262,7 @@ private:
     geo::UtmZone zone_;
     Accumulator& acc_;
     ScanStats& stats_;
+    Census* census_;
     std::vector<PointMm> pts_;
     std::vector<char> ok_;
 };
@@ -318,7 +335,7 @@ std::string hex16(std::uint64_t v) { return to_hex(v); }
 
 } // namespace
 
-Result<ScanStats> scan_pbf(const std::string& pbf_path, const ResolvedRegion& region, Accumulator& acc) {
+Result<ScanStats> scan_pbf(const std::string& pbf_path, const ResolvedRegion& region, Accumulator& acc, Census* census) {
     const std::optional<geo::UtmZone> zone = geo::parse_utm_scheme(region.scheme);
     if (!zone) return make_error(ErrorCode::InvalidArgument, "osm_tag_probe: unparsable region scheme '" + region.scheme + "'");
     const geo::Utm utm(geo::kGRS80);
@@ -328,7 +345,7 @@ Result<ScanStats> scan_pbf(const std::string& pbf_path, const ResolvedRegion& re
     // Pass 1: relations.
     std::vector<RelRec> rels;
     {
-        RelationPass pass(rels, stats);
+        RelationPass pass(rels, stats, census != nullptr);
         if (auto err = run_pass(pbf_path, pass, PbfEntities::Relations)) return *err;
     }
     std::vector<std::int64_t> wanted;
@@ -343,17 +360,18 @@ Result<ScanStats> scan_pbf(const std::string& pbf_path, const ResolvedRegion& re
     nodes.reserve(40'000'000);
     std::vector<NodeInfo> infos;
     {
-        NodePass pass(nodes, infos, mask, utm, *zone, acc, stats);
+        NodePass pass(nodes, infos, mask, utm, *zone, acc, stats, census);
         if (auto err = run_pass(pbf_path, pass, PbfEntities::Nodes)) return *err;
         if (!pass.sorted()) return make_error(ErrorCode::Malformed, "osm_tag_probe: PBF nodes are not sorted by id");
     }
 
     // Pass 3: ways.
     {
-        WayPass pass(nodes, infos, wanted, wanted_refs, mask, utm, *zone, acc, stats);
+        WayPass pass(nodes, infos, wanted, wanted_refs, mask, utm, *zone, acc, stats, census);
         if (auto err = run_pass(pbf_path, pass, PbfEntities::Ways)) return *err;
     }
     for (const NodeInfo& n : infos) acc.add_node_degree(n.mask, n.degree);
+    if (census != nullptr) census->finish_usage();
 
     // Relations: assemble, place, aggregate.
     const geom::NodePos pos = [&](std::int64_t id) -> std::optional<PointMm> {
@@ -403,15 +421,22 @@ Result<ScanStats> scan_pbf(const std::string& pbf_path, const ResolvedRegion& re
             }
         }
         if (!anchor) {
-            ++stats.relations_no_geometry;
+            if (rel.acc) ++stats.relations_no_geometry;
             continue;
         }
         if (!mask.contains(*anchor)) continue;
-        ++stats.relations_in_region;
-        if (lenient) ++stats.relations_lenient;
         const std::int64_t area = mm2_to_m2(area_mm2 < 0.0 ? 0.0 : area_mm2);
-        if (area == 0) ++stats.relations_zero_area;
-        acc.add_relation_polygon(rel.tags, area);
+        if (rel.acc) {
+            ++stats.relations_in_region;
+            if (lenient) ++stats.relations_lenient;
+            if (area == 0) ++stats.relations_zero_area;
+            acc.add_relation_polygon(rel.tags, area);
+        }
+        if (rel.census && census != nullptr) {
+            ++census->stats().relations_in_region;
+            if (lenient) ++census->stats().relations_lenient;
+            census->add_relation_polygon(rel.tags, area);
+        }
     }
     return stats;
 }
