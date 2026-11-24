@@ -28,6 +28,7 @@ add_executable(g2m_unit_tests
   test_dem_km_span.cpp
   test_osm_clip_index.cpp
   test_import_osm.cpp
+  test_osm_index.cpp
   test_import_landcover.cpp
   test_fixtures.cpp
   test_import_e2e.cpp

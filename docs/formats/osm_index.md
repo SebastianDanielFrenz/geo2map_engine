@@ -5,8 +5,8 @@ The on-disk, tile-addressable index of one OSM extract file (docs/pipeline/acqui
 deleted and rebuilt at any time; a rebuilt index is byte-identical. Tiles are built from it on demand
 (`clip_osm(S_tile, key)`, the same bytes as a whole-extract import: the oracle).
 
-Status: increment 8.1 fixes the layout and the rules below; 8.2 implements the node files, 8.3 ways and relations, 8.4 the
-tile build. Each increment updates this file together with its code.
+Status: increment 8.1 fixed the layout and the rules below; 8.2 (done) implements the node files and `tagged_nodes.*`, 8.3 ways
+and relations, 8.4 the tile build. Each increment updates this file together with its code.
 
 ## Location and lifetime
 `<work_dir>/osm_index/<pbf sha256 hex>/`. The directory is complete only when `index.json` exists (it is written last, by
@@ -32,7 +32,8 @@ status and leaves no partial index.
 | `nodes_by_id.tbl` | header + records `{i64 id, i32 lat_e7, i32 lon_e7}` (16 B), one per node of the PBF. Lookup by id: a sparse directory (every 4096th id) is derived when the file is opened, then one binary search inside a page | id (the PBF order; a violation is `Malformed`) |
 | `nodes_by_cell.tbl` | header + the same 16 B records | (cell, id) |
 | `cells.dir` | header + records `{u32 cell, u32 count, u64 first_record}` for every non-empty cell of `nodes_by_cell.tbl` | cell |
-| `node_tags.dat` | tagged nodes (8.2): records `{i64 id, u32 tag_count}` + string-table indices; `strings.dat` the string table | id |
+| `tagged_nodes.dir` | header + `{i64 id, u64 offset}` (16 B) per node that has tags | id |
+| `tagged_nodes.dat` | header (record size 1, count = bytes) + per tagged node `u32 n` then n times `u32 klen, key, u32 vlen, value` (UTF-8, inline strings, no string table) | file order = id order |
 | `ways.dat`, `way_by_cell.tbl`, `ways.dir` | 8.3: way records (id, delta-varint refs, tags), `{u32 cell, u64 way_offset}` pairs, id -> offset | id; (cell, id) |
 | `rels.dat`, `rel_members.tbl` | 8.3: relation records, reverse index `{u8 type, i64 member_id, i64 relation_id}` | id; (type, member, relation) |
 
