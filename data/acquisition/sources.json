@@ -1,0 +1,23 @@
+{
+  "format": "g2m.acquisition_sources/1",
+  "sources": [
+    {
+      "id": "mapterhorn",
+      "kind": "pmtiles",
+      "index_url": "https://download.mapterhorn.com/download_urls.json",
+      "attribution_url": "https://download.mapterhorn.com/attribution.json",
+      "coverage": "global",
+      "max_zoom": 16,
+      "raw_layer": "g2m.src.elev.mapterhorn"
+    },
+    {
+      "id": "osm",
+      "kind": "osm_extract",
+      "index_url": "https://download.geofabrik.de/index-v1.json",
+      "coverage": "global",
+      "halo_m": 2000,
+      "epoch_rule": "latest_january_first",
+      "raw_layer": "g2m.src.osm"
+    }
+  ]
+}

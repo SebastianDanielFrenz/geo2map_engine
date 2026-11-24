@@ -1,0 +1,99 @@
+// g2m/server/acquisition_config.h - the data files of on-demand acquisition (docs/pipeline/acquisition.md):
+// data/acquisition/limits.json (g2m.acquisition_limits/1) and data/acquisition/sources.json
+// (g2m.acquisition_sources/1). Loaders take bytes (no file access, no embedded copy): the server reads the shipped
+// file at start and may merge an operator overlay of the same format on top, so a limit or the User-Agent contact
+// changes without a code change or rebuild. Every number is an integer; every key is range checked; unknown keys,
+// missing keys and wrong types fail by value with a message naming the key path.
+#pragma once
+#include "g2m/core/result.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace g2m {
+
+// Per-source budgets and retry rules (one block of defaults, overridden per source id).
+struct SourceLimits {
+    std::int32_t max_concurrent_requests_per_host = 0;
+    std::int32_t max_requests_per_second_per_host = 0;
+    std::int64_t max_bytes_per_hour_per_source = 0;
+    std::int64_t max_bytes_per_day_per_source = 0;
+    std::int64_t range_merge_gap_bytes = 0;
+    std::int64_t max_range_bytes = 0;
+    std::int64_t max_file_bytes = 0;
+    std::int32_t request_timeout_s = 0;
+    std::int32_t retry_max_attempts = 0;
+    std::int32_t retry_base_s = 0;
+    std::int32_t retry_max_s = 0;
+    std::int32_t circuit_open_after_failures = 0;
+    std::int32_t circuit_open_s = 0;
+    std::int64_t directory_cache_bytes = 0;
+    std::int32_t prefetch_radius_m = 0;
+    friend bool operator==(const SourceLimits&, const SourceLimits&) = default;
+};
+
+// Safety limits of the PMTiles v3 reader (the Python reference's constants, tools/extract_mapterhorn_pmtiles.py).
+struct PmtilesLimits {
+    std::int64_t max_archive_bytes = 0;
+    std::int32_t max_root_bytes = 0;
+    std::int32_t max_directory_bytes = 0;
+    std::int32_t max_directory_entries = 0;
+    std::int32_t max_leaf_directory_bytes = 0;
+    std::int32_t max_tile_bytes = 0;
+    std::int32_t max_leaf_depth = 0;
+    friend bool operator==(const PmtilesLimits&, const PmtilesLimits&) = default;
+};
+
+enum class OnRemoteChanged : std::uint8_t { Freeze = 0 };   // the only policy of the plan; adding one is a format change
+
+struct AcquisitionLimits {
+    std::int64_t origin_store_cap_bytes = 0;
+    std::int32_t acquisition_queue_max = 0;
+    OnRemoteChanged on_remote_changed = OnRemoteChanged::Freeze;
+    std::string user_agent;            // product part, e.g. "geo2map/0.1"
+    std::string user_agent_contact;    // operator's contact, empty = none
+    SourceLimits defaults;
+    std::map<std::string, SourceLimits> sources;   // id -> defaults with that source's overrides applied
+    PmtilesLimits pmtiles;
+
+    // The limits of one source id; unknown ids get the defaults.
+    const SourceLimits& for_source(const std::string& id) const;
+    // "geo2map/0.1" or "geo2map/0.1 (+contact)".
+    std::string user_agent_header() const;
+    friend bool operator==(const AcquisitionLimits&, const AcquisitionLimits&) = default;
+};
+
+// `overlay` (optional, same format, every key optional) is merged onto `base` by JSON merge patch (RFC 7396) before
+// validation, so a source block or one key can be overridden alone; null removes a key and therefore fails.
+Result<AcquisitionLimits> load_acquisition_limits(std::span<const std::byte> base,
+                                                  std::optional<std::span<const std::byte>> overlay = std::nullopt);
+
+enum class AcquisitionSourceKind : std::uint8_t { Pmtiles = 0, OsmExtract = 1 };
+
+struct AcquisitionSource {
+    std::string id;                     // "mapterhorn", "osm"
+    AcquisitionSourceKind kind = AcquisitionSourceKind::Pmtiles;
+    std::string index_url;              // download_urls.json / index-v1.json
+    std::string attribution_url;        // Mapterhorn only, else empty
+    std::string coverage;               // "global" (region lists come with a later format version)
+    std::int32_t max_zoom = 0;          // pmtiles only
+    std::int32_t halo_m = 0;            // osm_extract only: the extract must contain the key plus this margin
+    std::string epoch_rule;             // osm_extract only: "latest_january_first"
+    std::string raw_layer;
+    friend bool operator==(const AcquisitionSource&, const AcquisitionSource&) = default;
+};
+
+struct AcquisitionSources {
+    std::vector<AcquisitionSource> sources;   // ascending id
+    const AcquisitionSource* find(const std::string& id) const;
+    friend bool operator==(const AcquisitionSources&, const AcquisitionSources&) = default;
+};
+
+Result<AcquisitionSources> load_acquisition_sources(std::span<const std::byte> bytes);
+
+} // namespace g2m

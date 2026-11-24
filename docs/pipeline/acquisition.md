@@ -1,0 +1,64 @@
+# On-demand acquisition of Mapterhorn elevation and OSM data
+
+Status: started in increment 0 of the acquisition plan (branch `claude/acquisition`). Only the data files and their
+loaders exist so far; later increments extend this page. The full design, facts with sources and the decisions with
+their alternatives are in `physics_sim/out/road_rewrite/acquisition_plan.md` (vault ticket after increment 3).
+
+## Idea in one paragraph
+
+A raw-layer tile miss goes to a network upstream, the **acquirer**. It fetches only the remote bytes it needs
+(Mapterhorn: byte ranges of pinned PMTiles archives; OSM: one dated Geofabrik extract), stores them content-addressed
+in an **origin store**, records the fetch in an append-only **acquisition ledger**, runs the same deterministic importer
+as the offline tiler and writes the raw tile pinned. There is no whole-world release id for acquired data: the server
+tracks each tile it hands out by content hash and never changes it (plan 5.4). Aerial imagery is never an input.
+
+```mermaid
+flowchart LR
+  A[tile miss on a raw layer] --> B{origin store has the bytes?}
+  B -- yes --> D[importer]
+  B -- no --> C[fetch under the source pin\nRange + If-Match / dated file]
+  C --> E[origin store + ledger row]
+  E --> D
+  D --> F[raw tile, pinned]
+```
+
+Status of the boxes: only the configuration files below exist (increment 0).
+
+## Data files (increment 0)
+
+Both files are read by bytes (`g2m/server/acquisition_config.h`, `src/server/acquisition_config.cpp`); there is no
+embedded copy and no number in code. Every number is an integer.
+
+### `data/acquisition/limits.json`, format `g2m.acquisition_limits/1`
+
+| Block | Keys |
+|---|---|
+| `global` | `origin_store_cap_bytes`, `acquisition_queue_max`, `on_remote_changed` (only `"freeze"`), `user_agent`, `user_agent_contact` |
+| `defaults` | `max_concurrent_requests_per_host`, `max_requests_per_second_per_host`, `max_bytes_per_hour_per_source`, `max_bytes_per_day_per_source`, `range_merge_gap_bytes`, `max_range_bytes`, `max_file_bytes`, `request_timeout_s`, `retry_max_attempts`, `retry_base_s`, `retry_max_s`, `circuit_open_after_failures`, `circuit_open_s`, `directory_cache_bytes`, `prefetch_radius_m` |
+| `sources.<id>` | any subset of the `defaults` keys; the source's block is the defaults with these overrides (OSM: one connection, 1 request per second, 4 GiB per hour, 1800 s timeout, 20 km prefetch) |
+| `pmtiles` | the PMTiles v3 reader's safety limits (`max_archive_bytes` 1 TiB for the 355.6 GB planet archive, `max_root_bytes`, `max_directory_bytes`, `max_directory_entries`, `max_leaf_directory_bytes`, `max_tile_bytes`, `max_leaf_depth`); the Python reference's total-leaf caps are replaced by `directory_cache_bytes` |
+
+Rules checked at load: every key is required, unknown keys are rejected, every value is range checked (the message names
+the key path, for example `sources.osm.request_timeout_s out of range`), the per-day budget is at least the per-hour
+budget, `retry_max_s >= retry_base_s`, `user_agent` and `user_agent_contact` are printable ASCII (no header injection).
+
+**Local overlay.** `load_acquisition_limits(base, overlay)` merges an optional overlay of the same format by JSON merge
+patch (RFC 7396) before validation, so an operator changes one key without a code change or rebuild. The overlay lives
+in the server's own data folder, never in the repo or the shipped game. The contact for the User-Agent is only ever
+put there: `{"global": {"user_agent_contact": "..."}}`; the header is then `geo2map/0.1 (+contact)`, empty contact means
+no contact. A player-side overlay (smaller budgets for the integrated server) uses the same mechanism.
+
+### `data/acquisition/sources.json`, format `g2m.acquisition_sources/1`
+
+One entry per source: `id`, `kind` (`pmtiles` or `osm_extract`), `index_url` (Mapterhorn `download_urls.json`,
+Geofabrik `index-v1.json`), `coverage` (`global` in this version), `raw_layer`, and per kind: Mapterhorn
+`attribution_url` and `max_zoom` (16); OSM `halo_m` (2000) and `epoch_rule` (`latest_january_first`: one world-wide
+epoch on the newest 1 January extract, a new epoch is an operator action and a new world id). Changing this file changes
+which tiles can be acquired, not the bytes of tiles already acquired.
+
+## Rules that apply to every increment
+
+- Fetched bytes are pinned by content hash at first fetch and never silently replaced (vault G2M-031).
+- `on_remote_changed` is `freeze`: a changed remote file never changes a tile already served; a new source pin is an
+  explicit operator action and gives a new world id.
+- No network in tests; fixtures are served from a local HTTP server.
