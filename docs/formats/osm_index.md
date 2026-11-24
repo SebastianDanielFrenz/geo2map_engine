@@ -5,7 +5,7 @@ The on-disk, tile-addressable index of one OSM extract file (docs/pipeline/acqui
 deleted and rebuilt at any time; a rebuilt index is byte-identical. Tiles are built from it on demand
 (`clip_osm(S_tile, key)`, the same bytes as a whole-extract import: the oracle).
 
-Status: increment 8.1 fixed the layout and the rules below; 8.2 (done) implements the node files and `tagged_nodes.*`, 8.3 ways
+Status: increment 8.1 fixed the layout and the rules below; 8.2 (done) implements the node files and `tagged_nodes.*`, 8.3 (done) ways
 and relations, 8.4 the tile build. Each increment updates this file together with its code.
 
 ## Location and lifetime
@@ -28,14 +28,26 @@ status and leaves no partial index.
 ## Files
 | File | Content | Sorted by |
 |---|---|---|
-| `index.json` | `{"format": "g2m.osm_index/1", "pbf_sha256", "pbf_size", "cell_e7": 100000, "counts": {"nodes","ways","relations"}, "files": {name: {"bytes", "sha256"}}}` | - |
+| `index.json` | `{"format": "g2m.osm_index/1", "pbf_sha256", "pbf_size", "cell_e7": 100000, "counts": {"nodes","tagged_nodes","ways","ways_incomplete","long_ways","relations"}, "files": {name: {"bytes", "sha256"}}}` | - |
 | `nodes_by_id.tbl` | header + records `{i64 id, i32 lat_e7, i32 lon_e7}` (16 B), one per node of the PBF. Lookup by id: a sparse directory (every 4096th id) is derived when the file is opened, then one binary search inside a page | id (the PBF order; a violation is `Malformed`) |
 | `nodes_by_cell.tbl` | header + the same 16 B records | (cell, id) |
 | `cells.dir` | header + records `{u32 cell, u32 count, u64 first_record}` for every non-empty cell of `nodes_by_cell.tbl` | cell |
 | `tagged_nodes.dir` | header + `{i64 id, u64 offset}` (16 B) per node that has tags | id |
 | `tagged_nodes.dat` | header (record size 1, count = bytes) + per tagged node `u32 n` then n times `u32 klen, key, u32 vlen, value` (UTF-8, inline strings, no string table) | file order = id order |
-| `ways.dat`, `way_by_cell.tbl`, `ways.dir` | 8.3: way records (id, delta-varint refs, tags), `{u32 cell, u64 way_offset}` pairs, id -> offset | id; (cell, id) |
-| `rels.dat`, `rel_members.tbl` | 8.3: relation records, reverse index `{u8 type, i64 member_id, i64 relation_id}` | id; (type, member, relation) |
+| `ways.dat` | header (record size 1) + per COMPLETE way a framed record `u32 len, i64 id, u32 nrefs, nrefs x zigzag-delta varint ref, u32 ntags, tags` (tags as in tagged_nodes.dat). A way with a ref the PBF lacks is dropped and counted (`ways_incomplete`); a way without refs is skipped | PBF order = id order |
+| `ways.dir` | header + `{i64 id, u64 offset}` (16 B) per stored way; offset = byte offset of its record in the file | id |
+| `way_by_cell.tbl` | header + `{u32 cell, u32 0, u64 way_offset}` (16 B): one record per (way, cell its polyline passes through) | (cell, way_offset) |
+| `way_cells.dir` | header + `{u32 cell, u32 count, u64 first_record}` for every non-empty cell of `way_by_cell.tbl` | cell |
+| `long_ways.tbl` | header + `u64 way_offset` (8 B) for every way with a segment spanning more than 64 cells (always candidates, additionally to their cells) | offset |
+| `rels.dat` | header (record size 1) + framed record `u32 len, i64 id, u32 nmembers, members (u8 type 0 node/1 way/2 relation, i64 ref, u32 rolelen, role), tags` | PBF order = id order |
+| `rels.dir` | header + `{i64 id, u64 offset}` per relation | id |
+| `rel_members.tbl` | header + `{i64 key, i64 relation_id}` with `key = (member_id << 2) \| type`, a member listed twice by one relation once | (key, relation_id) |
+
+Way cells: segments are sampled every quarter cell of their longer cell span in exact integer arithmetic (`floor_div`
+interpolation, both end cells always), so a cell a segment merely clips at a corner may be missing; every point of the polyline
+is within one sample step of a listed cell, and stage 2 reads a margin of two cells around a tile. A segment spanning more than
+64 cells (`kOsmLongSegmentCells`) is not rasterised: its way is a long way. The reverse member index finds the relations that
+contain a node, way or relation (stage 2 closes relations transitively over it).
 
 Every file starts with a 32-byte header: 8-byte magic (`G2MNID01` nodes_by_id, `G2MNCL01` nodes_by_cell, `G2MCDR01` cells.dir,
 ...), `u32 version` (= 1), `u32 record_size`, `u64 record_count`, 8 reserved zero bytes. A wrong magic, version, record size or a

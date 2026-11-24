@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -47,7 +48,36 @@ struct OsmIndexCounts {
     std::uint64_t nodes = 0;
     std::uint64_t tagged_nodes = 0;
     std::uint64_t ways = 0;
+    std::uint64_t ways_incomplete = 0;   // ways with a node ref the PBF does not contain: dropped (never in a tile)
+    std::uint64_t long_ways = 0;         // ways with a segment longer than kOsmLongSegmentCells: always candidates
     std::uint64_t relations = 0;
+};
+
+inline constexpr std::int64_t kOsmLongSegmentCells = 64;   // a segment spanning more cells than this makes its way a "long way"
+
+// The cells a way's polyline passes through (segments sampled every quarter cell in exact integer arithmetic, both
+// end cells always included), ascending and distinct. `long_way` is set when a segment spans more than
+// kOsmLongSegmentCells cells in latitude or longitude (the way is then also listed in long_ways.tbl). A way of one
+// node lists that node's cell. Exposed for tests.
+void osm_index_way_cells(std::span<const OsmIndexNode> points, std::vector<std::uint32_t>& cells, bool& long_way);
+
+// A way / relation as stored (tags are key/value pairs in file order).
+using OsmIndexTags = std::vector<std::pair<std::string, std::string>>;
+struct OsmIndexWay {
+    std::int64_t id = 0;
+    std::vector<std::int64_t> refs;
+    OsmIndexTags tags;
+};
+enum class OsmIndexMemberType : std::uint8_t { Node = 0, Way = 1, Relation = 2 };
+struct OsmIndexMember {
+    OsmIndexMemberType type = OsmIndexMemberType::Node;
+    std::int64_t ref = 0;
+    std::string role;
+};
+struct OsmIndexRelation {
+    std::int64_t id = 0;
+    std::vector<OsmIndexMember> members;
+    OsmIndexTags tags;
 };
 
 // Builds the index of `pbf` into `dir` (which must not exist or must be an unfinished build: it is replaced). The
@@ -65,15 +95,14 @@ public:
     const std::filesystem::path& dir() const { return dir_; }
     const OsmIndexCounts& counts() const { return counts_; }
     const std::string& pbf_sha256() const { return pbf_sha256_; }
-    // nodes_by_id: the first node id of every page of kPageRecords records (the sparse directory), in ascending order.
-    const std::vector<std::int64_t>& node_page_first_ids() const { return page_first_ids_; }
     // cells.dir (in memory: one entry per non-empty cell).
     struct CellEntry {
         std::uint32_t cell = 0;
         std::uint32_t count = 0;
         std::uint64_t first = 0;
     };
-    const std::vector<CellEntry>& cells() const { return cells_; }
+    const std::vector<CellEntry>& cells() const { return cells_; }               // cells.dir: cells with nodes
+    const std::vector<CellEntry>& way_cells() const { return way_cells_; }      // way_cells.dir: cells with ways
     std::uint64_t total_bytes() const { return total_bytes_; }
 
     static constexpr std::uint64_t kPageRecords = 1024;
@@ -83,8 +112,15 @@ private:
     std::filesystem::path dir_;
     OsmIndexCounts counts_;
     std::string pbf_sha256_;
-    std::vector<std::int64_t> page_first_ids_;
+    // The sparse directories of the id-sorted 16-byte-record tables: the key of the first record of every page.
+    struct TableMeta {
+        std::uint64_t count = 0;
+        std::vector<std::int64_t> firsts;
+    };
+    enum Table { NodesById = 0, TaggedDir, WaysDir, RelsDir, RelMembers, kTables };
+    TableMeta tables_[kTables];
     std::vector<CellEntry> cells_;
+    std::vector<CellEntry> way_cells_;
     std::uint64_t total_bytes_ = 0;
 };
 
@@ -100,7 +136,19 @@ public:
     // Appends the nodes of `cell` (ascending id); a cell without nodes appends nothing.
     Result<void> nodes_in_cell(std::uint32_t cell, std::vector<OsmIndexNode>& out);
     // Tags of a tagged node (key/value pairs); empty when the node has none.
-    Result<std::vector<std::pair<std::string, std::string>>> node_tags(std::int64_t id);
+    Result<OsmIndexTags> node_tags(std::int64_t id);
+
+    // Ways. A way is addressed by the byte offset of its record in ways.dat (the way_by_cell / long_ways entries).
+    Result<OsmIndexWay> way_at(std::uint64_t offset);
+    Result<std::optional<std::uint64_t>> way_offset(std::int64_t id);
+    // Appends the offsets of the ways listed in `cell` (ascending) / of every long way.
+    Result<void> way_offsets_in_cell(std::uint32_t cell, std::vector<std::uint64_t>& out);
+    Result<void> long_way_offsets(std::vector<std::uint64_t>& out);
+
+    // Relations.
+    Result<std::optional<OsmIndexRelation>> find_relation(std::int64_t id);
+    // Appends the ids (ascending) of the relations that have (type, ref) as a member.
+    Result<void> relations_with_member(OsmIndexMemberType type, std::int64_t ref, std::vector<std::int64_t>& out);
 
     std::uint64_t cache_hits() const;
     std::uint64_t cache_misses() const;

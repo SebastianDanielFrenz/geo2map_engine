@@ -15,6 +15,10 @@
 #include <cstring>
 #include <list>
 #include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
 #include <unordered_map>
 
 namespace g2m::import {
@@ -282,9 +286,246 @@ Result<void> external_sort(const fs::path& in, std::uint64_t in_offset, std::uin
     return {};
 }
 
-// ---- stage 1: nodes -----------------------------------------------------------------------------------------------
+// ---- more file names and magics (8.3) ---------------------------------------------------------------------------------
+
+constexpr char kMagicWays[8] = {'G', '2', 'M', 'W', 'A', 'Y', '0', '1'};
+constexpr char kMagicWaysDir[8] = {'G', '2', 'M', 'W', 'D', 'R', '0', '1'};
+constexpr char kMagicWayCell[8] = {'G', '2', 'M', 'W', 'C', 'L', '0', '1'};
+constexpr char kMagicWayCellDir[8] = {'G', '2', 'M', 'W', 'C', 'D', '0', '1'};
+constexpr char kMagicLongWays[8] = {'G', '2', 'M', 'L', 'W', 'Y', '0', '1'};
+constexpr char kMagicRels[8] = {'G', '2', 'M', 'R', 'E', 'L', '0', '1'};
+constexpr char kMagicRelsDir[8] = {'G', '2', 'M', 'R', 'D', 'R', '0', '1'};
+constexpr char kMagicRelMembers[8] = {'G', '2', 'M', 'R', 'M', 'B', '0', '1'};
+
+constexpr const char* kWaysDat = "ways.dat";
+constexpr const char* kWaysDir = "ways.dir";
+constexpr const char* kWayByCell = "way_by_cell.tbl";
+constexpr const char* kWayCellsDir = "way_cells.dir";
+constexpr const char* kLongWays = "long_ways.tbl";
+constexpr const char* kRelsDat = "rels.dat";
+constexpr const char* kRelsDir = "rels.dir";
+constexpr const char* kRelMembers = "rel_members.tbl";
+
+constexpr const char* kFiles[] = {kNodesById, kNodesByCell, kCellsDir, kTagDir, kTagDat, kWaysDat, kWaysDir,
+                                  kWayByCell, kWayCellsDir, kLongWays, kRelsDat, kRelsDir, kRelMembers};
+
+// ---- small codecs -----------------------------------------------------------------------------------------------
 
 void put_u32(std::string& s, std::uint32_t v) { s.append(reinterpret_cast<const char*>(&v), 4); }
+
+void put_varint(std::string& s, std::uint64_t v) {
+    while (v >= 0x80) {
+        s.push_back(static_cast<char>((v & 0x7F) | 0x80));
+        v >>= 7;
+    }
+    s.push_back(static_cast<char>(v));
+}
+std::uint64_t zigzag(std::int64_t v) { return (static_cast<std::uint64_t>(v) << 1) ^ static_cast<std::uint64_t>(v >> 63); }
+std::int64_t unzigzag(std::uint64_t v) { return static_cast<std::int64_t>(v >> 1) ^ -static_cast<std::int64_t>(v & 1); }
+
+struct Cursor {
+    const std::uint8_t* p;
+    const std::uint8_t* end;
+    bool bad = false;
+    std::uint32_t u32() {
+        std::uint32_t v = 0;
+        if (end - p < 4) { bad = true; return 0; }
+        std::memcpy(&v, p, 4);
+        p += 4;
+        return v;
+    }
+    std::uint64_t u64() {
+        std::uint64_t v = 0;
+        if (end - p < 8) { bad = true; return 0; }
+        std::memcpy(&v, p, 8);
+        p += 8;
+        return v;
+    }
+    std::uint8_t u8() {
+        if (p >= end) { bad = true; return 0; }
+        return *p++;
+    }
+    std::uint64_t varint() {
+        std::uint64_t v = 0;
+        for (int shift = 0; shift < 70; shift += 7) {
+            if (p >= end) { bad = true; return 0; }
+            const std::uint8_t b = *p++;
+            v |= static_cast<std::uint64_t>(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return v;
+        }
+        bad = true;
+        return 0;
+    }
+    std::string str() {
+        const std::uint32_t n = u32();
+        if (bad || static_cast<std::size_t>(end - p) < n) { bad = true; return {}; }
+        std::string s(reinterpret_cast<const char*>(p), n);
+        p += n;
+        return s;
+    }
+};
+
+void put_tag_list(std::string& blob, const std::vector<Tag>& tags) {
+    put_u32(blob, static_cast<std::uint32_t>(tags.size()));
+    for (const auto& t : tags) {
+        put_u32(blob, static_cast<std::uint32_t>(t.key.size()));
+        blob += t.key;
+        put_u32(blob, static_cast<std::uint32_t>(t.value.size()));
+        blob += t.value;
+    }
+}
+
+OsmIndexTags get_tag_list(Cursor& c) {
+    OsmIndexTags tags;
+    const std::uint32_t n = c.u32();
+    for (std::uint32_t i = 0; i < n && !c.bad; ++i) {
+        std::string k = c.str();
+        std::string v = c.str();
+        tags.emplace_back(std::move(k), std::move(v));
+    }
+    return tags;
+}
+
+// A framed record of ways.dat / rels.dat: u32 length, then the payload.
+Result<std::vector<std::uint8_t>> read_framed(InFile& f, std::uint64_t off) {
+    std::uint32_t len = 0;
+    if (auto r = f.read_at(off, &len, 4); !r) return r.error();
+    if (len > (1u << 30)) return make_error(ErrorCode::Malformed, "osm index: record too long");
+    std::vector<std::uint8_t> buf(len);
+    if (auto r = f.read_at(off + 4, buf.data(), len); !r) return r.error();
+    return buf;
+}
+
+// ---- sorted 16-byte tables with a sparse in-memory directory ------------------------------------------------------
+
+struct Rec16 {
+    std::int64_t key;
+    std::uint64_t val;
+};
+static_assert(sizeof(Rec16) == 16);
+
+class PageCache {
+public:
+    explicit PageCache(std::uint64_t capacity_pages) : cap_(std::max<std::uint64_t>(4, capacity_pages)) {}
+    const std::vector<Rec16>* find(std::uint64_t k) {
+        const auto it = map_.find(k);
+        if (it == map_.end()) { ++misses; return nullptr; }
+        ++hits;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return &lru_.front().recs;
+    }
+    const std::vector<Rec16>* put(std::uint64_t k, std::vector<Rec16>&& recs) {
+        lru_.push_front(Entry{k, std::move(recs)});
+        map_[k] = lru_.begin();
+        const std::vector<Rec16>* out = &lru_.front().recs;
+        while (lru_.size() > cap_) {
+            map_.erase(lru_.back().key);
+            lru_.pop_back();
+        }
+        return out;
+    }
+    std::uint64_t hits = 0, misses = 0;
+
+private:
+    struct Entry {
+        std::uint64_t key;
+        std::vector<Rec16> recs;
+    };
+    std::uint64_t cap_;
+    std::list<Entry> lru_;
+    std::unordered_map<std::uint64_t, std::list<Entry>::iterator> map_;
+};
+
+// The keys of the first record of every page, read straight from the file.
+Result<std::vector<std::int64_t>> read_page_firsts(const fs::path& path, std::uint64_t count) {
+    InFile f;
+    if (auto r = f.open(path); !r) return r.error();
+    std::vector<std::int64_t> firsts;
+    for (std::uint64_t p = 0; p * OsmIndex::kPageRecords < count; ++p) {
+        std::int64_t k = 0;
+        if (auto r = f.read_at(kHeaderBytes + p * OsmIndex::kPageRecords * 16, &k, 8); !r) return r.error();
+        firsts.push_back(k);
+    }
+    return firsts;
+}
+
+class Table16 {
+public:
+    Table16(std::uint32_t id, const fs::path& path, std::uint64_t count, const std::vector<std::int64_t>& firsts)
+        : id_(id), path_(path), count_(count), firsts_(&firsts) {}
+    Result<void> open() { return f_.open(path_); }
+    std::uint64_t count() const { return count_; }
+
+    Result<const std::vector<Rec16>*> page(PageCache& cache, std::uint64_t no) {
+        const std::uint64_t ck = (static_cast<std::uint64_t>(id_) << 48) | no;
+        if (const auto* hit = cache.find(ck)) return hit;
+        const std::uint64_t first = no * OsmIndex::kPageRecords;
+        const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(OsmIndex::kPageRecords, count_ - first));
+        std::vector<Rec16> recs(n);
+        if (auto r = f_.read_at(kHeaderBytes + first * 16, recs.data(), n * 16); !r) return r.error();
+        return cache.put(ck, std::move(recs));
+    }
+
+    // Index of the first record whose key is >= `key` (count() if none).
+    Result<std::uint64_t> lower_bound(PageCache& cache, std::int64_t key) {
+        if (count_ == 0) return std::uint64_t{0};
+        const auto& fr = *firsts_;
+        const std::uint64_t p = static_cast<std::uint64_t>(std::lower_bound(fr.begin(), fr.end(), key) - fr.begin());
+        for (std::uint64_t no = p > 0 ? p - 1 : 0; no * OsmIndex::kPageRecords < count_; ++no) {
+            auto pg = page(cache, no);
+            if (!pg) return pg.error();
+            const auto& recs = **pg;
+            const auto it = std::lower_bound(recs.begin(), recs.end(), key, [](const Rec16& a, std::int64_t v) { return a.key < v; });
+            if (it != recs.end()) return no * OsmIndex::kPageRecords + static_cast<std::uint64_t>(it - recs.begin());
+        }
+        return count_;
+    }
+
+    Result<Rec16> at(PageCache& cache, std::uint64_t idx) {
+        auto pg = page(cache, idx / OsmIndex::kPageRecords);
+        if (!pg) return pg.error();
+        return (**pg)[static_cast<std::size_t>(idx % OsmIndex::kPageRecords)];
+    }
+
+    // The record with exactly this key.
+    Result<std::optional<Rec16>> find(PageCache& cache, std::int64_t key) {
+        auto idx = lower_bound(cache, key);
+        if (!idx) return idx.error();
+        if (*idx >= count_) return std::optional<Rec16>{};
+        auto r = at(cache, *idx);
+        if (!r) return r.error();
+        if (r->key != key) return std::optional<Rec16>{};
+        return std::optional<Rec16>(*r);
+    }
+
+private:
+    std::uint32_t id_;
+    fs::path path_;
+    std::uint64_t count_;
+    const std::vector<std::int64_t>* firsts_;
+    InFile f_;
+};
+
+OsmIndexNode node_of(const Rec16& r) {
+    OsmIndexNode n;
+    n.id = r.key;
+    n.lat_e7 = static_cast<std::int32_t>(static_cast<std::uint32_t>(r.val & 0xFFFFFFFFu));
+    n.lon_e7 = static_cast<std::int32_t>(static_cast<std::uint32_t>(r.val >> 32));
+    return n;
+}
+
+// ---- way cells ----------------------------------------------------------------------------------------------------
+
+struct WayCell {
+    std::uint32_t cell;
+    std::uint32_t reserved;
+    std::uint64_t offset;
+};
+static_assert(sizeof(WayCell) == 16);
+
+std::int64_t abs64(std::int64_t v) { return v < 0 ? -v : v; }
+
+// ---- stage 1: nodes -----------------------------------------------------------------------------------------------
 
 class NodePass final : public PbfHandler {
 public:
@@ -304,13 +545,7 @@ public:
         ++nodes_;
         if (!n.tags.empty()) {
             std::string blob;
-            put_u32(blob, static_cast<std::uint32_t>(n.tags.size()));
-            for (const auto& t : n.tags) {
-                put_u32(blob, static_cast<std::uint32_t>(t.key.size()));
-                blob += t.key;
-                put_u32(blob, static_cast<std::uint32_t>(t.value.size()));
-                blob += t.value;
-            }
+            put_tag_list(blob, n.tags);
             const std::int64_t id = n.id;
             const std::uint64_t off = tag_dat_.pos();
             if (auto r = tag_dir_.write(&id, 8); !r) { err_ = r.error().message; return; }
@@ -336,28 +571,62 @@ private:
     std::string err_;
 };
 
-Result<void> stage_nodes(const std::string& pbf, const fs::path& dir, const OsmIndexOptions& opt, OsmIndexCounts& counts) {
-    OutFile by_id, tag_dat, tag_dir;
-    if (auto r = by_id.open(dir / kNodesById); !r) return r;
-    if (auto r = tag_dat.open(dir / kTagDat); !r) return r;
-    if (auto r = tag_dir.open(dir / kTagDir); !r) return r;
-    if (auto r = write_header(by_id, kMagicNodesById, 16); !r) return r;
-    if (auto r = write_header(tag_dat, kMagicTagDat, 1); !r) return r;
-    if (auto r = write_header(tag_dir, kMagicTagDir, 16); !r) return r;
-    NodePass pass(by_id, tag_dat, tag_dir, opt);
-    try {
-        read_pbf(pbf, pass, nullptr, PbfEntities::Nodes);
-    } catch (const std::exception& e) {
-        return make_error(ErrorCode::Io, std::string("osm index: reading the PBF: ") + e.what());
+// Writes the records of an external sort to `data` and the run-length directory of their cells to `dir_file`.
+class CellRunWriter {
+public:
+    explicit CellRunWriter(OutFile& dir_file) : dir_(dir_file) {}
+    Result<void> add_cell(std::uint32_t cell) {
+        if (len_ == 0 || cell != cur_) {
+            if (auto r = close(); !r) return r;
+            cur_ = cell;
+            first_ = written_;
+            len_ = 0;
+        }
+        ++len_;
+        ++written_;
+        return {};
     }
-    if (!pass.sorted()) return make_error(ErrorCode::Malformed, "osm index: PBF not sorted");
-    if (!pass.error().empty()) return make_error(ErrorCode::Io, "osm index: " + pass.error());
-    counts.nodes = pass.nodes();
-    counts.tagged_nodes = pass.tagged();
-    if (auto r = finish_file(by_id, counts.nodes); !r) return r;
-    if (auto r = finish_file(tag_dir, counts.tagged_nodes); !r) return r;
-    if (auto r = finish_file(tag_dat, tag_dat.pos() - kHeaderBytes); !r) return r;
+    Result<void> close() {
+        if (len_ == 0) return {};
+        const std::uint32_t c = cur_, n = static_cast<std::uint32_t>(len_);
+        ++cells_;
+        if (auto r = dir_.write(&c, 4); !r) return r;
+        if (auto r = dir_.write(&n, 4); !r) return r;
+        len_ = 0;
+        return dir_.write(&first_, 8);
+    }
+    std::uint64_t written() const { return written_; }
+    std::uint64_t cells() const { return cells_; }
 
+private:
+    OutFile& dir_;
+    std::uint32_t cur_ = 0;
+    std::uint64_t first_ = 0, len_ = 0, written_ = 0, cells_ = 0;
+};
+
+Result<void> stage_nodes(const std::string& pbf, const fs::path& dir, const OsmIndexOptions& opt, OsmIndexCounts& counts) {
+    {
+        OutFile by_id, tag_dat, tag_dir;
+        if (auto r = by_id.open(dir / kNodesById); !r) return r;
+        if (auto r = tag_dat.open(dir / kTagDat); !r) return r;
+        if (auto r = tag_dir.open(dir / kTagDir); !r) return r;
+        if (auto r = write_header(by_id, kMagicNodesById, 16); !r) return r;
+        if (auto r = write_header(tag_dat, kMagicTagDat, 1); !r) return r;
+        if (auto r = write_header(tag_dir, kMagicTagDir, 16); !r) return r;
+        NodePass pass(by_id, tag_dat, tag_dir, opt);
+        try {
+            read_pbf(pbf, pass, nullptr, PbfEntities::Nodes);
+        } catch (const std::exception& e) {
+            return make_error(ErrorCode::Io, std::string("osm index: reading the PBF: ") + e.what());
+        }
+        if (!pass.sorted()) return make_error(ErrorCode::Malformed, "osm index: PBF not sorted");
+        if (!pass.error().empty()) return make_error(ErrorCode::Io, "osm index: " + pass.error());
+        counts.nodes = pass.nodes();
+        counts.tagged_nodes = pass.tagged();
+        if (auto r = finish_file(by_id, counts.nodes); !r) return r;
+        if (auto r = finish_file(tag_dir, counts.tagged_nodes); !r) return r;
+        if (auto r = finish_file(tag_dat, tag_dat.pos() - kHeaderBytes); !r) return r;
+    }
     // nodes_by_cell.tbl + cells.dir: external sort of nodes_by_id by (cell, id)
     if (opt.progress) opt.progress("sorting nodes", counts.nodes);
     OutFile by_cell, cells;
@@ -365,43 +634,272 @@ Result<void> stage_nodes(const std::string& pbf, const fs::path& dir, const OsmI
     if (auto r = cells.open(dir / kCellsDir); !r) return r;
     if (auto r = write_header(by_cell, kMagicNodesByCell, 16); !r) return r;
     if (auto r = write_header(cells, kMagicCells, 16); !r) return r;
-    std::uint64_t written = 0, cell_count = 0;
-    std::uint32_t cur_cell = 0;
-    std::uint64_t run_first = 0, run_len = 0;
-    const auto close_run = [&]() -> Result<void> {
-        if (run_len == 0) return {};
-        const std::uint32_t c = cur_cell, n = static_cast<std::uint32_t>(run_len);
-        ++cell_count;
-        if (auto r = cells.write(&c, 4); !r) return r;
-        if (auto r = cells.write(&n, 4); !r) return r;
-        return cells.write(&run_first, 8);
-    };
+    CellRunWriter runs(cells);
     const auto cell_of = [](const OsmIndexNode& n) { return osm_index_cell(n.lat_e7, n.lon_e7); };
     const auto less = [](const OsmIndexNode& a, const OsmIndexNode& b) { return a.id < b.id; };
     auto sorted = external_sort<OsmIndexNode>(
         dir / kNodesById, kHeaderBytes, counts.nodes, dir / "nodes.part", opt.sort_chunk_bytes, opt.spill_buffer_bytes, cell_of, less,
         [&](const OsmIndexNode* recs, std::size_t n) -> Result<void> {
-            for (std::size_t i = 0; i < n; ++i) {
-                const std::uint32_t c = cell_of(recs[i]);
-                if (run_len == 0 || c != cur_cell) {
-                    if (auto r = close_run(); !r) return r;
-                    cur_cell = c;
-                    run_first = written + i;
-                    run_len = 0;
-                }
-                ++run_len;
+            for (std::size_t i = 0; i < n; ++i)
+                if (auto r = runs.add_cell(cell_of(recs[i])); !r) return r;
+            return by_cell.write(recs, n * sizeof(OsmIndexNode));
+        });
+    if (!sorted) return sorted;
+    if (auto r = runs.close(); !r) return r;
+    if (auto r = finish_file(by_cell, runs.written()); !r) return r;
+    return finish_file(cells, runs.cells());
+}
+
+// ---- stage 1: ways ------------------------------------------------------------------------------------------------
+
+class WayPass final : public PbfHandler {
+public:
+    WayPass(Table16& nodes, PageCache& cache, OutFile& dat, OutFile& dir, OutFile& cells_tmp, OutFile& long_tbl, const OsmIndexOptions& opt)
+        : nodes_(nodes), cache_(cache), dat_(dat), dir_(dir), cells_tmp_(cells_tmp), long_(long_tbl), opt_(opt) {}
+
+    void on_way(const OsmWay& w) override {
+        if (!err_.empty()) return;
+        if (seen_ && w.id <= last_id_) {
+            err_ = "PBF not sorted (ways)";
+            sorted_ = false;
+            return;
+        }
+        seen_ = true;
+        last_id_ = w.id;
+        if (w.node_refs.empty()) return;   // no geometry: never includable
+        pts_.clear();
+        for (const std::int64_t ref : w.node_refs) {
+            auto n = nodes_.find(cache_, ref);
+            if (!n) { err_ = n.error().message; return; }
+            if (!n->has_value()) {
+                ++incomplete_;
+                return;
             }
-            if (auto r = by_cell.write(recs, n * sizeof(OsmIndexNode)); !r) return r;
-            written += n;
+            pts_.push_back(node_of(**n));
+        }
+        std::string blob;
+        std::string body;
+        body.append(reinterpret_cast<const char*>(&w.id), 8);
+        put_u32(body, static_cast<std::uint32_t>(w.node_refs.size()));
+        std::int64_t prev = 0;
+        for (const std::int64_t ref : w.node_refs) {
+            put_varint(body, zigzag(ref - prev));
+            prev = ref;
+        }
+        put_tag_list(body, w.tags);
+        put_u32(blob, static_cast<std::uint32_t>(body.size()));
+        blob += body;
+        const std::uint64_t off = dat_.pos();
+        if (auto r = dat_.write(blob.data(), blob.size()); !r) { err_ = r.error().message; return; }
+        const std::int64_t id = w.id;
+        if (auto r = dir_.write(&id, 8); !r) { err_ = r.error().message; return; }
+        if (auto r = dir_.write(&off, 8); !r) { err_ = r.error().message; return; }
+        bool long_way = false;
+        osm_index_way_cells(pts_, cells_, long_way);
+        for (const std::uint32_t c : cells_) {
+            const WayCell wc{c, 0, off};
+            if (auto r = cells_tmp_.write(&wc, sizeof wc); !r) { err_ = r.error().message; return; }
+            ++cell_records_;
+        }
+        if (long_way) {
+            if (auto r = long_.write(&off, 8); !r) { err_ = r.error().message; return; }
+            ++long_ways_;
+        }
+        ++ways_;
+        if (opt_.progress && (ways_ & 0x3FFFF) == 0) opt_.progress("ways", ways_);
+    }
+    const std::string& error() const { return err_; }
+    bool sorted() const { return sorted_; }
+    std::uint64_t ways() const { return ways_; }
+    std::uint64_t incomplete() const { return incomplete_; }
+    std::uint64_t long_ways() const { return long_ways_; }
+    std::uint64_t cell_records() const { return cell_records_; }
+
+private:
+    Table16& nodes_;
+    PageCache& cache_;
+    OutFile& dat_;
+    OutFile& dir_;
+    OutFile& cells_tmp_;
+    OutFile& long_;
+    const OsmIndexOptions& opt_;
+    std::vector<OsmIndexNode> pts_;
+    std::vector<std::uint32_t> cells_;
+    std::int64_t last_id_ = 0;
+    bool seen_ = false, sorted_ = true;
+    std::uint64_t ways_ = 0, incomplete_ = 0, long_ways_ = 0, cell_records_ = 0;
+    std::string err_;
+};
+
+Result<void> stage_ways(const std::string& pbf, const fs::path& dir, const OsmIndexOptions& opt, OsmIndexCounts& counts) {
+    auto firsts = read_page_firsts(dir / kNodesById, counts.nodes);
+    if (!firsts) return firsts.error();
+    Table16 nodes(0, dir / kNodesById, counts.nodes, *firsts);
+    if (auto r = nodes.open(); !r) return r;
+    PageCache cache(opt.node_cache_bytes / (OsmIndex::kPageRecords * 16));
+    std::uint64_t cell_records = 0;
+    {
+        OutFile dat, wdir, tmp, long_tbl;
+        if (auto r = dat.open(dir / kWaysDat); !r) return r;
+        if (auto r = wdir.open(dir / kWaysDir); !r) return r;
+        if (auto r = tmp.open(dir / "way_cells.tmp"); !r) return r;
+        if (auto r = long_tbl.open(dir / kLongWays); !r) return r;
+        if (auto r = write_header(dat, kMagicWays, 1); !r) return r;
+        if (auto r = write_header(wdir, kMagicWaysDir, 16); !r) return r;
+        if (auto r = write_header(long_tbl, kMagicLongWays, 8); !r) return r;
+        WayPass pass(nodes, cache, dat, wdir, tmp, long_tbl, opt);
+        try {
+            read_pbf(pbf, pass, nullptr, PbfEntities::Ways);
+        } catch (const std::exception& e) {
+            return make_error(ErrorCode::Io, std::string("osm index: reading the PBF (ways): ") + e.what());
+        }
+        if (!pass.sorted()) return make_error(ErrorCode::Malformed, "osm index: PBF not sorted (ways)");
+        if (!pass.error().empty()) return make_error(ErrorCode::Io, "osm index: " + pass.error());
+        counts.ways = pass.ways();
+        counts.ways_incomplete = pass.incomplete();
+        counts.long_ways = pass.long_ways();
+        cell_records = pass.cell_records();
+        if (auto r = finish_file(dat, dat.pos() - kHeaderBytes); !r) return r;
+        if (auto r = finish_file(wdir, counts.ways); !r) return r;
+        if (auto r = finish_file(long_tbl, counts.long_ways); !r) return r;
+        if (auto r = tmp.close(); !r) return r;
+    }
+    if (opt.progress) opt.progress("sorting ways", counts.ways);
+    OutFile by_cell, cells;
+    if (auto r = by_cell.open(dir / kWayByCell); !r) return r;
+    if (auto r = cells.open(dir / kWayCellsDir); !r) return r;
+    if (auto r = write_header(by_cell, kMagicWayCell, 16); !r) return r;
+    if (auto r = write_header(cells, kMagicWayCellDir, 16); !r) return r;
+    CellRunWriter runs(cells);
+    const auto cell_of = [](const WayCell& w) { return w.cell; };
+    const auto less = [](const WayCell& a, const WayCell& b) { return a.offset < b.offset; };
+    auto sorted = external_sort<WayCell>(
+        dir / "way_cells.tmp", 0, cell_records, dir / "way_cells.part", opt.sort_chunk_bytes, opt.spill_buffer_bytes, cell_of, less,
+        [&](const WayCell* recs, std::size_t n) -> Result<void> {
+            for (std::size_t i = 0; i < n; ++i)
+                if (auto r = runs.add_cell(recs[i].cell); !r) return r;
+            return by_cell.write(recs, n * sizeof(WayCell));
+        });
+    if (!sorted) return sorted;
+    std::error_code ec;
+    fs::remove(dir / "way_cells.tmp", ec);
+    if (auto r = runs.close(); !r) return r;
+    if (auto r = finish_file(by_cell, runs.written()); !r) return r;
+    return finish_file(cells, runs.cells());
+}
+
+// ---- stage 1: relations -------------------------------------------------------------------------------------------
+
+std::int64_t member_key(OsmMemberType t, std::int64_t ref) { return (ref << 2) | static_cast<std::int64_t>(t); }
+std::uint32_t member_cell(const Rec16& r) {   // "cell" of the generic sort = the band only
+    const std::uint64_t band = std::min<std::uint64_t>(static_cast<std::uint64_t>(r.key) >> 22, 18000);
+    return static_cast<std::uint32_t>(band) << 16;   // monotone in the key; the sort's `less` orders within a band
+}
+
+class RelPass final : public PbfHandler {
+public:
+    RelPass(OutFile& dat, OutFile& dir, OutFile& members_tmp, const OsmIndexOptions& opt)
+        : dat_(dat), dir_(dir), members_(members_tmp), opt_(opt) {}
+
+    void on_relation(const OsmRelation& r) override {
+        if (!err_.empty()) return;
+        if (rels_ > 0 && r.id <= last_id_) {
+            err_ = "PBF not sorted (relations)";
+            sorted_ = false;
+            return;
+        }
+        last_id_ = r.id;
+        std::string body;
+        body.append(reinterpret_cast<const char*>(&r.id), 8);
+        put_u32(body, static_cast<std::uint32_t>(r.members.size()));
+        for (const auto& m : r.members) {
+            if (m.ref < 0) { err_ = "negative member id in a relation"; return; }
+            body.push_back(static_cast<char>(m.type));
+            body.append(reinterpret_cast<const char*>(&m.ref), 8);
+            put_u32(body, static_cast<std::uint32_t>(m.role.size()));
+            body += m.role;
+        }
+        put_tag_list(body, r.tags);
+        std::string blob;
+        put_u32(blob, static_cast<std::uint32_t>(body.size()));
+        blob += body;
+        const std::uint64_t off = dat_.pos();
+        if (auto w = dat_.write(blob.data(), blob.size()); !w) { err_ = w.error().message; return; }
+        const std::int64_t id = r.id;
+        if (auto w = dir_.write(&id, 8); !w) { err_ = w.error().message; return; }
+        if (auto w = dir_.write(&off, 8); !w) { err_ = w.error().message; return; }
+        for (const auto& m : r.members) {
+            const Rec16 rec{member_key(m.type, m.ref), static_cast<std::uint64_t>(r.id)};
+            if (auto w = members_.write(&rec, sizeof rec); !w) { err_ = w.error().message; return; }
+            ++member_records_;
+        }
+        ++rels_;
+        if (opt_.progress && (rels_ & 0xFFFF) == 0) opt_.progress("relations", rels_);
+    }
+    const std::string& error() const { return err_; }
+    bool sorted() const { return sorted_; }
+    std::uint64_t relations() const { return rels_; }
+    std::uint64_t member_records() const { return member_records_; }
+
+private:
+    OutFile& dat_;
+    OutFile& dir_;
+    OutFile& members_;
+    const OsmIndexOptions& opt_;
+    std::int64_t last_id_ = 0;
+    std::uint64_t rels_ = 0, member_records_ = 0;
+    bool sorted_ = true;
+    std::string err_;
+};
+
+Result<void> stage_relations(const std::string& pbf, const fs::path& dir, const OsmIndexOptions& opt, OsmIndexCounts& counts) {
+    std::uint64_t member_records = 0;
+    {
+        OutFile dat, rdir, tmp;
+        if (auto r = dat.open(dir / kRelsDat); !r) return r;
+        if (auto r = rdir.open(dir / kRelsDir); !r) return r;
+        if (auto r = tmp.open(dir / "rel_members.tmp"); !r) return r;
+        if (auto r = write_header(dat, kMagicRels, 1); !r) return r;
+        if (auto r = write_header(rdir, kMagicRelsDir, 16); !r) return r;
+        RelPass pass(dat, rdir, tmp, opt);
+        try {
+            read_pbf(pbf, pass, nullptr, PbfEntities::Relations);
+        } catch (const std::exception& e) {
+            return make_error(ErrorCode::Io, std::string("osm index: reading the PBF (relations): ") + e.what());
+        }
+        if (!pass.sorted()) return make_error(ErrorCode::Malformed, "osm index: PBF not sorted (relations)");
+        if (!pass.error().empty()) return make_error(ErrorCode::Malformed, "osm index: " + pass.error());
+        counts.relations = pass.relations();
+        member_records = pass.member_records();
+        if (auto r = finish_file(dat, dat.pos() - kHeaderBytes); !r) return r;
+        if (auto r = finish_file(rdir, counts.relations); !r) return r;
+        if (auto r = tmp.close(); !r) return r;
+    }
+    if (opt.progress) opt.progress("sorting relations", counts.relations);
+    OutFile members;
+    if (auto r = members.open(dir / kRelMembers); !r) return r;
+    if (auto r = write_header(members, kMagicRelMembers, 16); !r) return r;
+    std::uint64_t written = 0;
+    bool have_last = false;
+    Rec16 last{};
+    const auto less = [](const Rec16& a, const Rec16& b) { return a.key != b.key ? a.key < b.key : a.val < b.val; };
+    auto sorted = external_sort<Rec16>(
+        dir / "rel_members.tmp", 0, member_records, dir / "rel_members.part", opt.sort_chunk_bytes, opt.spill_buffer_bytes, member_cell, less,
+        [&](const Rec16* recs, std::size_t n) -> Result<void> {
+            for (std::size_t i = 0; i < n; ++i) {
+                if (have_last && recs[i].key == last.key && recs[i].val == last.val) continue;   // a member listed twice
+                last = recs[i];
+                have_last = true;
+                if (auto r = members.write(&recs[i], sizeof(Rec16)); !r) return r;
+                ++written;
+            }
             return {};
         });
     if (!sorted) return sorted;
-    if (auto r = close_run(); !r) return r;
-    if (auto r = finish_file(by_cell, written); !r) return r;
-    return finish_file(cells, cell_count);
+    std::error_code ec;
+    fs::remove(dir / "rel_members.tmp", ec);
+    return finish_file(members, written);
 }
-
-constexpr const char* kFiles[] = {kNodesById, kNodesByCell, kCellsDir, kTagDir, kTagDat};
 
 Result<void> write_manifest(const fs::path& dir, const std::string& pbf_sha, std::uint64_t pbf_size, const OsmIndexCounts& c) {
     nlohmann::json j;
@@ -409,7 +907,8 @@ Result<void> write_manifest(const fs::path& dir, const std::string& pbf_sha, std
     j["pbf_sha256"] = pbf_sha;
     j["pbf_size"] = pbf_size;
     j["cell_e7"] = kOsmCellE7;
-    j["counts"] = {{"nodes", c.nodes}, {"tagged_nodes", c.tagged_nodes}, {"ways", c.ways}, {"relations", c.relations}};
+    j["counts"] = {{"nodes", c.nodes},   {"tagged_nodes", c.tagged_nodes}, {"ways", c.ways}, {"ways_incomplete", c.ways_incomplete},
+                   {"long_ways", c.long_ways}, {"relations", c.relations}};
     nlohmann::json files = nlohmann::json::object();
     for (const char* name : kFiles) {
         std::error_code ec;
@@ -444,6 +943,33 @@ std::uint32_t osm_index_cell(std::int32_t lat_e7, std::int32_t lon_e7) {
     return (static_cast<std::uint32_t>(la) << 16) | static_cast<std::uint32_t>(lo);
 }
 
+void osm_index_way_cells(std::span<const OsmIndexNode> pts, std::vector<std::uint32_t>& cells, bool& long_way) {
+    cells.clear();
+    long_way = false;
+    if (pts.empty()) return;
+    cells.push_back(osm_index_cell(pts[0].lat_e7, pts[0].lon_e7));
+    for (std::size_t k = 0; k + 1 < pts.size(); ++k) {
+        const OsmIndexNode& a = pts[k];
+        const OsmIndexNode& b = pts[k + 1];
+        const std::int64_t span_lat = abs64(floor_div(b.lat_e7, kOsmCellE7) - floor_div(a.lat_e7, kOsmCellE7));
+        const std::int64_t span_lon = abs64(floor_div(b.lon_e7, kOsmCellE7) - floor_div(a.lon_e7, kOsmCellE7));
+        const std::int64_t m = std::max(span_lat, span_lon);
+        cells.push_back(osm_index_cell(b.lat_e7, b.lon_e7));
+        if (m > kOsmLongSegmentCells) {
+            long_way = true;
+            continue;
+        }
+        const std::int64_t steps = 4 * m;
+        for (std::int64_t i = 1; i < steps; ++i) {
+            const std::int64_t lat = a.lat_e7 + floor_div((static_cast<std::int64_t>(b.lat_e7) - a.lat_e7) * i, steps);
+            const std::int64_t lon = a.lon_e7 + floor_div((static_cast<std::int64_t>(b.lon_e7) - a.lon_e7) * i, steps);
+            cells.push_back(osm_index_cell(static_cast<std::int32_t>(lat), static_cast<std::int32_t>(lon)));
+        }
+    }
+    std::sort(cells.begin(), cells.end());
+    cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+}
+
 Result<OsmIndexCounts> build_osm_index(const std::string& pbf, const fs::path& dir, const OsmIndexOptions& options) {
     const fs::path work = fs::path(dir.string() + ".building");
     std::error_code ec;
@@ -457,6 +983,8 @@ Result<OsmIndexCounts> build_osm_index(const std::string& pbf, const fs::path& d
         return e;
     };
     if (auto r = stage_nodes(pbf, work, options, counts); !r) return fail(r.error());
+    if (auto r = stage_ways(pbf, work, options, counts); !r) return fail(r.error());
+    if (auto r = stage_relations(pbf, work, options, counts); !r) return fail(r.error());
     auto ph = hash_pbf(pbf);
     if (!ph) return fail(ph.error());
     if (auto r = write_manifest(work, ph->first, ph->second, counts); !r) return fail(r.error());
@@ -467,6 +995,16 @@ Result<OsmIndexCounts> build_osm_index(const std::string& pbf, const fs::path& d
 }
 
 // ---- the opened index ---------------------------------------------------------------------------------------------
+
+namespace {
+
+struct Spec {
+    const char* name;
+    const char (*magic)[8];
+    std::uint32_t record_size;
+};
+
+}  // namespace
 
 Result<std::shared_ptr<const OsmIndex>> OsmIndex::open(const fs::path& dir, bool verify_hashes) {
     InFile mf;
@@ -489,6 +1027,8 @@ Result<std::shared_ptr<const OsmIndex>> OsmIndex::open(const fs::path& dir, bool
     idx->counts_.nodes = c.value("nodes", std::uint64_t{0});
     idx->counts_.tagged_nodes = c.value("tagged_nodes", std::uint64_t{0});
     idx->counts_.ways = c.value("ways", std::uint64_t{0});
+    idx->counts_.ways_incomplete = c.value("ways_incomplete", std::uint64_t{0});
+    idx->counts_.long_ways = c.value("long_ways", std::uint64_t{0});
     idx->counts_.relations = c.value("relations", std::uint64_t{0});
     for (const char* name : kFiles) {
         if (!j["files"].contains(name)) return make_error(ErrorCode::Malformed, std::string("osm index: index.json lacks ") + name);
@@ -502,42 +1042,51 @@ Result<std::shared_ptr<const OsmIndex>> OsmIndex::open(const fs::path& dir, bool
             if (*h != j["files"][name].value("sha256", std::string())) return make_error(ErrorCode::HashMismatch, std::string("osm index: hash mismatch: ") + name);
         }
     }
-    // headers and the sizes they imply
-    struct Spec { const char* name; const char (*magic)[8]; std::uint32_t rs; std::uint64_t count; };
-    const Spec specs[] = {{kNodesById, &kMagicNodesById, 16, idx->counts_.nodes},
-                          {kNodesByCell, &kMagicNodesByCell, 16, idx->counts_.nodes},
-                          {kTagDir, &kMagicTagDir, 16, idx->counts_.tagged_nodes}};
-    for (const Spec& s : specs) {
+    // headers, counts and the sizes they imply; the sparse directory of every id-sorted table
+    struct TableSpec { Spec s; Table which; std::uint64_t count; bool count_from_header; };
+    const TableSpec tables[] = {{{kNodesById, &kMagicNodesById, 16}, NodesById, idx->counts_.nodes, false},
+                                {{kTagDir, &kMagicTagDir, 16}, TaggedDir, idx->counts_.tagged_nodes, false},
+                                {{kWaysDir, &kMagicWaysDir, 16}, WaysDir, idx->counts_.ways, false},
+                                {{kRelsDir, &kMagicRelsDir, 16}, RelsDir, idx->counts_.relations, false},
+                                {{kRelMembers, &kMagicRelMembers, 16}, RelMembers, 0, true}};
+    for (const TableSpec& t : tables) {
+        InFile f;
+        if (auto r = f.open(dir / t.s.name); !r) return r.error();
+        auto h = read_header(f, *t.s.magic, t.s.record_size, dir / t.s.name);
+        if (!h) return h.error();
+        const std::uint64_t count = t.count_from_header ? h->count : t.count;
+        if (h->count != count || fs::file_size(dir / t.s.name, ec) != kHeaderBytes + count * t.s.record_size)
+            return make_error(ErrorCode::Malformed, std::string("osm index: count or size mismatch: ") + t.s.name);
+        idx->tables_[t.which].count = count;
+        auto firsts = read_page_firsts(dir / t.s.name, count);
+        if (!firsts) return firsts.error();
+        idx->tables_[t.which].firsts = std::move(*firsts);
+    }
+    const Spec others[] = {{kNodesByCell, &kMagicNodesByCell, 16}, {kWayByCell, &kMagicWayCell, 16}, {kLongWays, &kMagicLongWays, 8}};
+    for (const Spec& s : others) {
         InFile f;
         if (auto r = f.open(dir / s.name); !r) return r.error();
-        auto h = read_header(f, *s.magic, s.rs, dir / s.name);
+        auto h = read_header(f, *s.magic, s.record_size, dir / s.name);
         if (!h) return h.error();
-        if (h->count != s.count || fs::file_size(dir / s.name, ec) != kHeaderBytes + s.count * s.rs)
-            return make_error(ErrorCode::Malformed, std::string("osm index: count or size mismatch: ") + s.name);
+        if (fs::file_size(dir / s.name, ec) != kHeaderBytes + h->count * s.record_size) return make_error(ErrorCode::Malformed, std::string("osm index: size mismatch: ") + s.name);
+        if (s.name == std::string(kNodesByCell) && h->count != idx->counts_.nodes) return make_error(ErrorCode::Malformed, "osm index: nodes_by_cell count mismatch");
+        if (s.name == std::string(kLongWays) && h->count != idx->counts_.long_ways) return make_error(ErrorCode::Malformed, "osm index: long_ways count mismatch");
     }
-    // cells.dir in memory
-    {
+    const auto load_cells = [&](const char* name, const char (&magic)[8], std::vector<CellEntry>& out) -> Result<void> {
         InFile f;
-        if (auto r = f.open(dir / kCellsDir); !r) return r.error();
-        auto h = read_header(f, kMagicCells, 16, dir / kCellsDir);
+        if (auto r = f.open(dir / name); !r) return r;
+        auto h = read_header(f, magic, 16, dir / name);
         if (!h) return h.error();
-        if (fs::file_size(dir / kCellsDir, ec) != kHeaderBytes + h->count * 16) return make_error(ErrorCode::Malformed, "osm index: cells.dir size mismatch");
-        idx->cells_.resize(static_cast<std::size_t>(h->count));
+        if (fs::file_size(dir / name, ec) != kHeaderBytes + h->count * 16) return make_error(ErrorCode::Malformed, std::string("osm index: size mismatch: ") + name);
+        out.resize(static_cast<std::size_t>(h->count));
         if (h->count > 0)
-            if (auto r = f.read_at(kHeaderBytes, idx->cells_.data(), idx->cells_.size() * sizeof(CellEntry)); !r) return r.error();
-        for (std::size_t i = 1; i < idx->cells_.size(); ++i)
-            if (idx->cells_[i].cell <= idx->cells_[i - 1].cell) return make_error(ErrorCode::Malformed, "osm index: cells.dir not sorted");
-    }
-    // the sparse directory of nodes_by_id
-    {
-        InFile f;
-        if (auto r = f.open(dir / kNodesById); !r) return r.error();
-        for (std::uint64_t p = 0; p * kPageRecords < idx->counts_.nodes; ++p) {
-            std::int64_t id = 0;
-            if (auto r = f.read_at(kHeaderBytes + p * kPageRecords * 16, &id, 8); !r) return r.error();
-            idx->page_first_ids_.push_back(id);
-        }
-    }
+            if (auto r = f.read_at(kHeaderBytes, out.data(), out.size() * sizeof(CellEntry)); !r) return r;
+        for (std::size_t i = 1; i < out.size(); ++i)
+            if (out[i].cell <= out[i - 1].cell) return make_error(ErrorCode::Malformed, std::string("osm index: not sorted: ") + name);
+        return {};
+    };
+    if (auto r = load_cells(kCellsDir, kMagicCells, idx->cells_); !r) return r.error();
+    if (auto r = load_cells(kWayCellsDir, kMagicWayCellDir, idx->way_cells_); !r) return r.error();
     return std::shared_ptr<const OsmIndex>(idx);
 }
 
@@ -545,74 +1094,49 @@ Result<std::shared_ptr<const OsmIndex>> OsmIndex::open(const fs::path& dir, bool
 
 struct OsmIndexReader::Impl {
     std::shared_ptr<const OsmIndex> index;
-    InFile by_id, by_cell, tag_dir, tag_dat;
+    PageCache cache;
+    Table16 nodes, tagged, ways, rels, members;
+    InFile by_cell, tag_dat, ways_dat, way_by_cell, long_ways, rels_dat;
     bool opened = false;
-    std::uint64_t capacity_pages = 4;
-    std::uint64_t hits = 0, misses = 0;
-    // LRU of node pages
-    struct Page {
-        std::uint64_t no;
-        std::vector<OsmIndexNode> recs;
-    };
-    std::list<Page> lru;
-    std::unordered_map<std::uint64_t, std::list<Page>::iterator> map;
+
+    Impl(std::shared_ptr<const OsmIndex> ix, std::uint64_t cache_bytes)
+        : index(std::move(ix)),
+          cache(cache_bytes / (OsmIndex::kPageRecords * 16)),
+          nodes(0, index->dir() / kNodesById, index->tables_[OsmIndex::NodesById].count, index->tables_[OsmIndex::NodesById].firsts),
+          tagged(1, index->dir() / kTagDir, index->tables_[OsmIndex::TaggedDir].count, index->tables_[OsmIndex::TaggedDir].firsts),
+          ways(2, index->dir() / kWaysDir, index->tables_[OsmIndex::WaysDir].count, index->tables_[OsmIndex::WaysDir].firsts),
+          rels(3, index->dir() / kRelsDir, index->tables_[OsmIndex::RelsDir].count, index->tables_[OsmIndex::RelsDir].firsts),
+          members(4, index->dir() / kRelMembers, index->tables_[OsmIndex::RelMembers].count, index->tables_[OsmIndex::RelMembers].firsts) {}
 
     Result<void> ensure_open() {
         if (opened) return {};
         const fs::path& d = index->dir();
-        if (auto r = by_id.open(d / kNodesById); !r) return r;
+        for (Table16* t : {&nodes, &tagged, &ways, &rels, &members})
+            if (auto r = t->open(); !r) return r;
         if (auto r = by_cell.open(d / kNodesByCell); !r) return r;
-        if (auto r = tag_dir.open(d / kTagDir); !r) return r;
         if (auto r = tag_dat.open(d / kTagDat); !r) return r;
+        if (auto r = ways_dat.open(d / kWaysDat); !r) return r;
+        if (auto r = way_by_cell.open(d / kWayByCell); !r) return r;
+        if (auto r = long_ways.open(d / kLongWays); !r) return r;
+        if (auto r = rels_dat.open(d / kRelsDat); !r) return r;
         opened = true;
         return {};
     }
-
-    Result<const std::vector<OsmIndexNode>*> page(std::uint64_t no) {
-        const auto it = map.find(no);
-        if (it != map.end()) {
-            ++hits;
-            lru.splice(lru.begin(), lru, it->second);
-            return &lru.front().recs;
-        }
-        ++misses;
-        const std::uint64_t total = index->counts().nodes;
-        const std::uint64_t first = no * OsmIndex::kPageRecords;
-        const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(OsmIndex::kPageRecords, total - first));
-        Page p;
-        p.no = no;
-        p.recs.resize(n);
-        if (auto r = by_id.read_at(kHeaderBytes + first * 16, p.recs.data(), n * 16); !r) return r.error();
-        lru.push_front(std::move(p));
-        map[no] = lru.begin();
-        while (lru.size() > capacity_pages) {
-            map.erase(lru.back().no);
-            lru.pop_back();
-        }
-        return &lru.front().recs;
-    }
 };
 
-OsmIndexReader::OsmIndexReader(std::shared_ptr<const OsmIndex> index, std::uint64_t node_cache_bytes) : impl_(std::make_unique<Impl>()) {
-    impl_->index = std::move(index);
-    impl_->capacity_pages = std::max<std::uint64_t>(4, node_cache_bytes / (OsmIndex::kPageRecords * 16));
-}
+OsmIndexReader::OsmIndexReader(std::shared_ptr<const OsmIndex> index, std::uint64_t node_cache_bytes)
+    : impl_(std::make_unique<Impl>(std::move(index), node_cache_bytes)) {}
 OsmIndexReader::~OsmIndexReader() = default;
 
-std::uint64_t OsmIndexReader::cache_hits() const { return impl_->hits; }
-std::uint64_t OsmIndexReader::cache_misses() const { return impl_->misses; }
+std::uint64_t OsmIndexReader::cache_hits() const { return impl_->cache.hits; }
+std::uint64_t OsmIndexReader::cache_misses() const { return impl_->cache.misses; }
 
 Result<std::optional<OsmIndexNode>> OsmIndexReader::find_node(std::int64_t id) {
     if (auto r = impl_->ensure_open(); !r) return r.error();
-    const auto& firsts = impl_->index->node_page_first_ids();
-    if (firsts.empty() || id < firsts.front()) return std::optional<OsmIndexNode>{};
-    const std::uint64_t no = static_cast<std::uint64_t>(std::upper_bound(firsts.begin(), firsts.end(), id) - firsts.begin()) - 1;
-    auto pg = impl_->page(no);
-    if (!pg) return pg.error();
-    const auto& recs = **pg;
-    const auto it = std::lower_bound(recs.begin(), recs.end(), id, [](const OsmIndexNode& a, std::int64_t v) { return a.id < v; });
-    if (it == recs.end() || it->id != id) return std::optional<OsmIndexNode>{};
-    return std::optional<OsmIndexNode>(*it);
+    auto rec = impl_->nodes.find(impl_->cache, id);
+    if (!rec) return rec.error();
+    if (!rec->has_value()) return std::optional<OsmIndexNode>{};
+    return std::optional<OsmIndexNode>(node_of(**rec));
 }
 
 Result<void> OsmIndexReader::nodes_in_cell(std::uint32_t cell, std::vector<OsmIndexNode>& out) {
@@ -625,25 +1149,14 @@ Result<void> OsmIndexReader::nodes_in_cell(std::uint32_t cell, std::vector<OsmIn
     return impl_->by_cell.read_at(kHeaderBytes + it->first * 16, out.data() + at, static_cast<std::size_t>(it->count) * 16);
 }
 
-Result<std::vector<std::pair<std::string, std::string>>> OsmIndexReader::node_tags(std::int64_t id) {
+Result<OsmIndexTags> OsmIndexReader::node_tags(std::int64_t id) {
     if (auto r = impl_->ensure_open(); !r) return r.error();
-    // binary search of tagged_nodes.dir on disk (16 B entries, ~log2(n) reads; the caller asks only for nodes it keeps)
-    const std::uint64_t count = impl_->index->counts().tagged_nodes;
-    std::uint64_t lo = 0, hi = count;
-    while (lo < hi) {
-        const std::uint64_t mid = lo + (hi - lo) / 2;
-        std::int64_t key = 0;
-        if (auto r = impl_->tag_dir.read_at(kHeaderBytes + mid * 16, &key, 8); !r) return r.error();
-        if (key < id) lo = mid + 1;
-        else hi = mid;
-    }
-    std::vector<std::pair<std::string, std::string>> tags;
-    if (lo >= count) return tags;
-    std::int64_t key = 0;
-    std::uint64_t off = 0;
-    if (auto r = impl_->tag_dir.read_at(kHeaderBytes + lo * 16, &key, 8); !r) return r.error();
-    if (key != id) return tags;
-    if (auto r = impl_->tag_dir.read_at(kHeaderBytes + lo * 16 + 8, &off, 8); !r) return r.error();
+    auto rec = impl_->tagged.find(impl_->cache, id);
+    if (!rec) return rec.error();
+    OsmIndexTags tags;
+    if (!rec->has_value()) return tags;
+    // tagged_nodes.dat is unframed: read the count, then each string by its length.
+    std::uint64_t off = (**rec).val;
     std::uint32_t n = 0;
     if (auto r = impl_->tag_dat.read_at(off, &n, 4); !r) return r.error();
     off += 4;
@@ -664,6 +1177,93 @@ Result<std::vector<std::pair<std::string, std::string>>> OsmIndexReader::node_ta
         tags.emplace_back(std::move(k), std::move(v));
     }
     return tags;
+}
+
+Result<OsmIndexWay> OsmIndexReader::way_at(std::uint64_t offset) {
+    if (auto r = impl_->ensure_open(); !r) return r.error();
+    auto buf = read_framed(impl_->ways_dat, offset);
+    if (!buf) return buf.error();
+    Cursor c{buf->data(), buf->data() + buf->size()};
+    OsmIndexWay w;
+    w.id = static_cast<std::int64_t>(c.u64());
+    const std::uint32_t n = c.u32();
+    if (c.bad || n > buf->size()) return make_error(ErrorCode::Malformed, "osm index: bad way record");
+    w.refs.reserve(n);
+    std::int64_t prev = 0;
+    for (std::uint32_t i = 0; i < n && !c.bad; ++i) {
+        prev += unzigzag(c.varint());
+        w.refs.push_back(prev);
+    }
+    w.tags = get_tag_list(c);
+    if (c.bad) return make_error(ErrorCode::Malformed, "osm index: bad way record");
+    return w;
+}
+
+Result<std::optional<std::uint64_t>> OsmIndexReader::way_offset(std::int64_t id) {
+    if (auto r = impl_->ensure_open(); !r) return r.error();
+    auto rec = impl_->ways.find(impl_->cache, id);
+    if (!rec) return rec.error();
+    if (!rec->has_value()) return std::optional<std::uint64_t>{};
+    return std::optional<std::uint64_t>((**rec).val);
+}
+
+Result<void> OsmIndexReader::way_offsets_in_cell(std::uint32_t cell, std::vector<std::uint64_t>& out) {
+    if (auto r = impl_->ensure_open(); !r) return r;
+    const auto& cells = impl_->index->way_cells();
+    const auto it = std::lower_bound(cells.begin(), cells.end(), cell, [](const OsmIndex::CellEntry& e, std::uint32_t c) { return e.cell < c; });
+    if (it == cells.end() || it->cell != cell) return {};
+    std::vector<WayCell> recs(it->count);
+    if (auto r = impl_->way_by_cell.read_at(kHeaderBytes + it->first * sizeof(WayCell), recs.data(), recs.size() * sizeof(WayCell)); !r) return r;
+    for (const WayCell& w : recs) out.push_back(w.offset);
+    return {};
+}
+
+Result<void> OsmIndexReader::long_way_offsets(std::vector<std::uint64_t>& out) {
+    if (auto r = impl_->ensure_open(); !r) return r;
+    const std::size_t n = static_cast<std::size_t>(impl_->index->counts().long_ways);
+    const std::size_t at = out.size();
+    out.resize(at + n);
+    return impl_->long_ways.read_at(kHeaderBytes, out.data() + at, n * 8);
+}
+
+Result<std::optional<OsmIndexRelation>> OsmIndexReader::find_relation(std::int64_t id) {
+    if (auto r = impl_->ensure_open(); !r) return r.error();
+    auto rec = impl_->rels.find(impl_->cache, id);
+    if (!rec) return rec.error();
+    if (!rec->has_value()) return std::optional<OsmIndexRelation>{};
+    auto buf = read_framed(impl_->rels_dat, (**rec).val);
+    if (!buf) return buf.error();
+    Cursor c{buf->data(), buf->data() + buf->size()};
+    OsmIndexRelation rel;
+    rel.id = static_cast<std::int64_t>(c.u64());
+    const std::uint32_t n = c.u32();
+    if (c.bad || n > buf->size()) return make_error(ErrorCode::Malformed, "osm index: bad relation record");
+    for (std::uint32_t i = 0; i < n && !c.bad; ++i) {
+        OsmIndexMember m;
+        const std::uint8_t t = c.u8();
+        if (t > 2) return make_error(ErrorCode::Malformed, "osm index: bad member type");
+        m.type = static_cast<OsmIndexMemberType>(t);
+        m.ref = static_cast<std::int64_t>(c.u64());
+        m.role = c.str();
+        rel.members.push_back(std::move(m));
+    }
+    rel.tags = get_tag_list(c);
+    if (c.bad) return make_error(ErrorCode::Malformed, "osm index: bad relation record");
+    return std::optional<OsmIndexRelation>(std::move(rel));
+}
+
+Result<void> OsmIndexReader::relations_with_member(OsmIndexMemberType type, std::int64_t ref, std::vector<std::int64_t>& out) {
+    if (auto r = impl_->ensure_open(); !r) return r;
+    const std::int64_t key = (ref << 2) | static_cast<std::int64_t>(type);
+    auto idx = impl_->members.lower_bound(impl_->cache, key);
+    if (!idx) return idx.error();
+    for (std::uint64_t i = *idx; i < impl_->members.count(); ++i) {
+        auto rec = impl_->members.at(impl_->cache, i);
+        if (!rec) return rec.error();
+        if (rec->key != key) break;
+        out.push_back(static_cast<std::int64_t>(rec->val));
+    }
+    return {};
 }
 
 } // namespace g2m::import

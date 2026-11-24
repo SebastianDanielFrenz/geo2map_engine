@@ -1,10 +1,14 @@
 // tests/unit/test_osm_index.cpp - the on-disk OSM index (g2m/import/osm_index.h, docs/formats/osm_index.md),
-// increment 8.2: stage 1 nodes and the node reader, against the committed fixture PBFs.
+// increments 8.2/8.3: stage 1 nodes, ways, relations and their readers, against the committed fixture PBFs.
 //
 // Recorded sabotages (verified by hand, each fails the named case):
 //   - external_sort without the id tie-break (`less` returning false)       -> "osm index: nodes_by_cell is (cell, id) sorted"
 //   - find_node searching the page before the right one                      -> "osm index: find_node finds every node and nothing else"
 //     (the tie-break sabotage also fails "the files are the same bytes for any chunk sizes")
+//   8.3:
+//   - way_cells sampling steps = m instead of 4*m                        -> "way cells: a diagonal segment lists every cell it crosses"
+//   - way refs delta not accumulated                                       -> "ways round trip ..."
+//   - rel_members duplicate removal dropped                               -> "relations round trip and the reverse member index ..."
 
 #include "g2m/decode/osm/pbf_reader.h"
 #include "g2m/import/osm_index.h"
@@ -185,7 +189,7 @@ TEST_CASE("osm index: the files are the same bytes for any chunk sizes", "[impor
     REQUIRE(build_osm_index(pbf, a).ok());
     { const auto r = build_osm_index(pbf, b, small); INFO((r.ok() ? std::string() : r.error().message)); REQUIRE(r.ok()); }
     REQUIRE(build_osm_index(pbf, c, mid).ok());
-    for (const char* f : {"index.json", "nodes_by_id.tbl", "nodes_by_cell.tbl", "cells.dir", "tagged_nodes.dir", "tagged_nodes.dat"}) {
+    for (const char* f : {"index.json", "nodes_by_id.tbl", "nodes_by_cell.tbl", "cells.dir", "tagged_nodes.dir", "tagged_nodes.dat", "ways.dat", "ways.dir", "way_by_cell.tbl", "way_cells.dir", "long_ways.tbl", "rels.dat", "rels.dir", "rel_members.tbl"}) {
         CHECK(slurp(a / f) == slurp(b / f));
         CHECK(slurp(a / f) == slurp(c / f));
     }
@@ -268,4 +272,181 @@ TEST_CASE("osm index: one latitude band larger than the sort chunk is refused", 
     REQUIRE_FALSE(r.ok());
     CHECK(r.error().code == ErrorCode::LimitExceeded);
     CHECK_FALSE(fs::exists(dir));
+}
+
+// ---- 8.3: ways and relations ------------------------------------------------------------------------------------
+
+namespace {
+
+struct FullTruth {
+    std::map<std::int64_t, decode::osm::OsmNode> nodes;
+    std::vector<decode::osm::OsmWay> ways;
+    std::vector<decode::osm::OsmRelation> rels;
+};
+class CollectAll final : public decode::osm::PbfHandler {
+public:
+    explicit CollectAll(FullTruth& t) : t_(t) {}
+    void on_node(const decode::osm::OsmNode& n) override { t_.nodes[n.id] = n; }
+    void on_way(const decode::osm::OsmWay& w) override { t_.ways.push_back(w); }
+    void on_relation(const decode::osm::OsmRelation& r) override { t_.rels.push_back(r); }
+
+private:
+    FullTruth& t_;
+};
+FullTruth full_truth(const std::string& pbf) {
+    FullTruth t;
+    CollectAll c(t);
+    decode::osm::read_pbf(pbf, c, nullptr, decode::osm::PbfEntities::All);
+    return t;
+}
+std::vector<OsmIndexNode> points_of(const FullTruth& t, const decode::osm::OsmWay& w) {
+    std::vector<OsmIndexNode> pts;
+    for (const auto ref : w.node_refs) {
+        const auto& n = t.nodes.at(ref);
+        pts.push_back({n.id, n.lat_1e7, n.lon_1e7});
+    }
+    return pts;
+}
+bool complete(const FullTruth& t, const decode::osm::OsmWay& w) {
+    if (w.node_refs.empty()) return false;
+    for (const auto ref : w.node_refs)
+        if (!t.nodes.count(ref)) return false;
+    return true;
+}
+
+} // namespace
+
+TEST_CASE("osm index: way cells: a diagonal segment lists every cell it crosses", "[import][osm][index]") {
+    std::vector<std::uint32_t> cells;
+    bool long_way = true;
+    const OsmIndexNode a{1, 50'123'456, 8'765'432};
+    osm_index_way_cells(std::span<const OsmIndexNode>(&a, 1), cells, long_way);
+    CHECK(cells == std::vector<std::uint32_t>{osm_index_cell(a.lat_e7, a.lon_e7)});
+    CHECK_FALSE(long_way);
+    const OsmIndexNode p[] = {{1, 0, 0}, {2, 10 * kOsmCellE7 - 1, 7 * kOsmCellE7 + 54321}};
+    osm_index_way_cells(p, cells, long_way);
+    CHECK_FALSE(long_way);
+    CHECK(std::is_sorted(cells.begin(), cells.end()));
+    CHECK(std::adjacent_find(cells.begin(), cells.end()) == cells.end());
+    CHECK(cells.size() >= 14);
+    int unlisted = 0;
+    for (int i = 0; i <= 4000; ++i) {
+        const std::int32_t lat = static_cast<std::int32_t>((static_cast<std::int64_t>(p[1].lat_e7) * i) / 4000);
+        const std::int32_t lon = static_cast<std::int32_t>((static_cast<std::int64_t>(p[1].lon_e7) * i) / 4000);
+        // Sampling is every quarter cell, so a corner a segment merely clips may be unlisted - the way is then within one
+        // sample step of a listed cell (stage 2 reads a margin of cells around a tile for exactly this).
+        if (!std::binary_search(cells.begin(), cells.end(), osm_index_cell(lat, lon))) {
+            ++unlisted;
+            bool near_listed = false;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                    near_listed = near_listed || std::binary_search(cells.begin(), cells.end(), osm_index_cell(lat + dy * kOsmCellE7, lon + dx * kOsmCellE7));
+            CHECK(near_listed);
+        }
+    }
+    CHECK(unlisted <= 60);   // a sampler with one sample per cell leaves ~900 unlisted
+    const OsmIndexNode q[] = {{1, 0, 0}, {2, 0, 70 * kOsmCellE7}};
+    osm_index_way_cells(q, cells, long_way);
+    CHECK(long_way);
+    CHECK(std::binary_search(cells.begin(), cells.end(), osm_index_cell(0, 0)));
+    CHECK(std::binary_search(cells.begin(), cells.end(), osm_index_cell(0, 70 * kOsmCellE7)));
+    const OsmIndexNode r[] = {{1, -1, -1}, {2, -250'000, -1}};
+    osm_index_way_cells(r, cells, long_way);
+    CHECK(std::binary_search(cells.begin(), cells.end(), osm_index_cell(-1, -1)));
+    CHECK(std::binary_search(cells.begin(), cells.end(), osm_index_cell(-100'001, -1)));
+    CHECK(std::binary_search(cells.begin(), cells.end(), osm_index_cell(-250'000, -1)));
+}
+
+TEST_CASE("osm index: ways round trip and every way is listed in every cell its nodes lie in", "[import][osm][index]") {
+    for (const char* name : {"frankfurt_hoechst.osm.pbf", "hoechst_a66.osm.pbf"}) {
+        const std::string pbf = fixture(name);
+        const FullTruth t = full_truth(pbf);
+        const fs::path dir = fresh_dir("ways");
+        const auto idx = build_and_open(pbf, dir);
+        std::uint64_t want = 0, want_incomplete = 0;
+        for (const auto& w : t.ways) {
+            if (w.node_refs.empty()) continue;
+            complete(t, w) ? ++want : ++want_incomplete;
+        }
+        CHECK(idx->counts().ways == want);
+        CHECK(idx->counts().ways_incomplete == want_incomplete);
+        auto rdp = std::make_unique<OsmIndexReader>(idx, 1 << 20);
+        auto& rd = *rdp;
+        std::uint64_t seen_long = 0;
+        for (const auto& w : t.ways) {
+            auto off = rd.way_offset(w.id);
+            REQUIRE(off.ok());
+            if (!complete(t, w)) {
+                CHECK_FALSE(off->has_value());
+                continue;
+            }
+            REQUIRE(off->has_value());
+            auto got = rd.way_at(**off);
+            REQUIRE(got.ok());
+            CHECK(got->id == w.id);
+            CHECK(got->refs == w.node_refs);
+            REQUIRE(got->tags.size() == w.tags.size());
+            for (std::size_t i = 0; i < w.tags.size(); ++i) {
+                CHECK(got->tags[i].first == w.tags[i].key);
+                CHECK(got->tags[i].second == w.tags[i].value);
+            }
+            std::vector<std::uint32_t> cells;
+            bool lw = false;
+            osm_index_way_cells(points_of(t, w), cells, lw);
+            if (lw) ++seen_long;
+            for (const auto n : points_of(t, w)) {
+                std::vector<std::uint64_t> offs;
+                REQUIRE(rd.way_offsets_in_cell(osm_index_cell(n.lat_e7, n.lon_e7), offs).ok());
+                CHECK(std::binary_search(offs.begin(), offs.end(), **off));
+            }
+        }
+        CHECK(idx->counts().long_ways == seen_long);
+        std::vector<std::uint64_t> lw;
+        REQUIRE(rd.long_way_offsets(lw).ok());
+        CHECK(lw.size() == seen_long);
+        auto none = rd.way_offset(-12345);
+        REQUIRE(none.ok());
+        CHECK_FALSE(none->has_value());
+        rdp.reset();
+        fs::remove_all(dir);
+    }
+}
+
+TEST_CASE("osm index: relations round trip and the reverse member index equals brute force", "[import][osm][index]") {
+    const std::string pbf = fixture("frankfurt_hoechst.osm.pbf");
+    const FullTruth t = full_truth(pbf);
+    const fs::path dir = fresh_dir("rels");
+    const auto idx = build_and_open(pbf, dir);
+    CHECK(idx->counts().relations == t.rels.size());
+    auto rdp = std::make_unique<OsmIndexReader>(idx, 1 << 20);
+        auto& rd = *rdp;
+    std::map<std::pair<int, std::int64_t>, std::vector<std::int64_t>> brute;
+    for (const auto& r : t.rels) {
+        auto got = rd.find_relation(r.id);
+        REQUIRE(got.ok());
+        REQUIRE(got->has_value());
+        CHECK((*got)->id == r.id);
+        REQUIRE((*got)->members.size() == r.members.size());
+        for (std::size_t i = 0; i < r.members.size(); ++i) {
+            CHECK(static_cast<int>((*got)->members[i].type) == static_cast<int>(r.members[i].type));
+            CHECK((*got)->members[i].ref == r.members[i].ref);
+            CHECK((*got)->members[i].role == r.members[i].role);
+            auto& v = brute[{static_cast<int>(r.members[i].type), r.members[i].ref}];
+            if (v.empty() || v.back() != r.id) v.push_back(r.id);
+        }
+        REQUIRE((*got)->tags.size() == r.tags.size());
+    }
+    for (const auto& [key, ids] : brute) {
+        std::vector<std::int64_t> out;
+        REQUIRE(rd.relations_with_member(static_cast<OsmIndexMemberType>(key.first), key.second, out).ok());
+        CHECK(out == ids);
+    }
+    std::vector<std::int64_t> none;
+    REQUIRE(rd.relations_with_member(OsmIndexMemberType::Node, 999'999'999'999ll, none).ok());
+    CHECK(none.empty());
+    auto missing = rd.find_relation(-7);
+    REQUIRE(missing.ok());
+    CHECK_FALSE(missing->has_value());
+    rdp.reset();
+    fs::remove_all(dir);
 }
