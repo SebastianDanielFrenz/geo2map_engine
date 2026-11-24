@@ -14,7 +14,8 @@ supplied by the caller. `raw_key` is `TileKey::packed()`, which **includes the l
 | `world_pin(world, source_id, pin)` | one pin per source per world; triggers forbid insert/update/delete once sealed |
 | `acquisition(seq, source_id, raw_key, pin, kind, reason, created_at)` | the **append-only ledger**, `UNIQUE(source_id, raw_key)`: a key is acquired once. `kind` 0 = data, 1 = tombstone (definitive absence, `reason` required, no origins). Triggers forbid UPDATE and DELETE |
 | `acquisition_origin(seq, hash)` | the origin blobs a data row was built from (append-only); inserting one sets `origin.pinned` in the same transaction |
-| `served(world, layer, key, etag, first_served_at)` | created now, written from increment 5 (served-tile ledger) |
+| `served(world, layer, key, etag, first_served_at)` | the served-tile ledger (increment 5): written the first time a tile of a SEALED world is handed out; `etag` = the body hash; append-only (triggers), a served key is never changed |
+| `served_source(world, layer, key, source_id)` | the acquisition sources whose data went into a served tile (credits query); append-only; created on open if missing (`CREATE ... IF NOT EXISTS`, no schema version change) |
 
 ## Crash order
 

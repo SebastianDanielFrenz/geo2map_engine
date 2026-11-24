@@ -161,3 +161,38 @@ by CI) fetches a handful of real keys through the acquirer, under a hard total-b
 the limits file's `user_agent` with an empty contact. With `--local-store` the keys are taken from a local source store
 and 20 heights per key are compared with that store's tile; the run prints requests, bytes, time, the pin identity hash
 and the comparison. `--rewrite-from/--rewrite-to` and `--index-url` point it at an `http://` proxy that terminates TLS.
+
+## Per-tile identity (increment 5)
+
+The world has no content id that moves while it is explored. Its **world id** (`seal_world`) is SHA-256 over the layer
+versions, the settings and the source pins the world started with, so it changes when a layer version, a setting or a
+pin changes and does not change when tiles are added or served. What is handed out is tracked per tile instead:
+
+- **Served ledger** (`AcquisitionStore::record_served`, table `served` + `served_source`, docs/formats/acquisition_db.md):
+  the first time a tile of a sealed world is handed out, its body hash is recorded. The same hash again is
+  `AlreadyServed`; another hash for a served key is `HashMismatch` and nothing changes (append-only triggers also forbid
+  an UPDATE/DELETE behind the API). `list_served` gives the rows in (layer, key) order.
+- **Serve only complete tiles** (`ServedGate`, `g2m/server/served_gate.h`): `serve(layer, key, body_hash, inputs, sources, at)`
+  answers `Pending` (nothing recorded, with the list of inputs that are not final; the server answers 503 Retry-After and
+  the client degrades) while any input the tile reads, its halo neighbours included (`halo_keys(key, ring)`), has no
+  ledger row; a tombstone counts as final. When everything is final the tile is recorded and answers `Serve`; an already
+  served key answers `Serve` (same hash) or `Refused` (different hash, the served hash is returned so the caller keeps
+  handing out the served bytes) whatever happened to its inputs since. A race between workers that propose different
+  bytes for one key records exactly one of them.
+- **ETag and revalidation** already exist in the protocol (`Server::tile`: ETag = body hash, `If-None-Match` -> 304); the
+  served ledger is what makes the hash stable for the life of the world.
+- **Credits** (`ServedGate::credits(layer, keys)`): the distinct source ids behind the served tiles asked for (all served
+  tiles of the layer when `keys` is empty); none for an area that was never served. The licence texts per source and the
+  loading-screen presentation are increment 9.
+
+Wiring `ServedGate` into `Server::tile` (503 for Pending, the acquirer behind the request path) is increment 8's server
+status work; this increment is the library and its guarantees.
+
+Tests (`[acquisition][served]`, tests/server/test_served_gate.cpp): record once / refuse a different hash / unsealed world;
+no UPDATE or DELETE on the ledger; a 3x3 halo pending until the last neighbour is acquired or tombstoned, then served,
+then immutable (a "re-imported" different body is refused, later neighbours change nothing); the world id moves with a
+version, setting or pin and stays put while 20 tiles are acquired and served; credits for asked keys only; 1 vs 12
+racing workers record identical served hashes, and 12 workers that disagree about every body produce exactly one winner
+per key. Recorded sabotages: answering `AlreadyServed` without the hash comparison and skipping the missing-inputs check
+each fail their cases.
+

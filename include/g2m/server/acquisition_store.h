@@ -66,6 +66,20 @@ struct WorldInfo {
 
 enum class AcquisitionKind : std::uint8_t { Data = 0, Tombstone = 1 };
 
+// The served-tile ledger (plan 5.4): the first time a tile of a sealed world is handed out its body hash (the HTTP ETag)
+// is recorded, and from then on that key is that hash for the life of the world.
+struct ServedRecord {
+    std::int64_t world = 0;
+    std::string layer;
+    std::uint64_t key = 0;                 // TileKey::packed()
+    OriginHash etag{};
+    std::int64_t first_served_at = 0;
+    std::vector<std::string> sources;      // acquisition source ids whose data went into the tile, sorted, distinct
+    friend bool operator==(const ServedRecord&, const ServedRecord&) = default;
+};
+
+enum class ServedOutcome : std::uint8_t { Recorded = 0, AlreadyServed = 1 };
+
 struct LedgerEntry {
     std::int64_t seq = 0;
     std::string source_id;
@@ -149,6 +163,17 @@ public:
     // (ErrorCode::HashMismatch).
     Result<Reconciliation> reconcile(const std::function<bool(const LedgerEntry&)>& source_has,
                                      std::span<const SourceRowKey> source_rows);
+
+    // ---- served-tile ledger -------------------------------------------------------------------------------------
+    // One transaction. The world must exist and be sealed (InvalidArgument otherwise). The same etag again is
+    // AlreadyServed (nothing changes); another etag for a served key is HashMismatch: a served key is never changed.
+    Result<ServedOutcome> record_served(std::int64_t world, const std::string& layer, std::uint64_t key, const OriginHash& etag,
+                                        std::span<const std::string> sources, std::int64_t at);
+    Result<std::optional<ServedRecord>> find_served(std::int64_t world, const std::string& layer, std::uint64_t key);
+    // Every served tile of a world, ascending (layer, key).
+    Result<std::vector<ServedRecord>> list_served(std::int64_t world);
+    // The distinct, sorted source ids behind the served tiles of `layer` listed in `keys` (empty = all of that layer).
+    Result<std::vector<std::string>> served_sources(std::int64_t world, const std::string& layer, std::span<const std::uint64_t> keys);
 
     // Whole-store checks: schema version, sealed worlds' ids recompute, every ledger origin present and hash-true.
     Result<void> check_consistency();

@@ -89,6 +89,20 @@ CREATE TABLE served(
 PRAGMA user_version = 1;
 )sql";
 
+// Added with the served-tile ledger (increment 5); idempotent, run on every open so a store created before it gets them.
+const char* const kServedSchema = R"sql(
+CREATE TABLE IF NOT EXISTS served_source(
+  world INTEGER NOT NULL,
+  layer TEXT NOT NULL,
+  key INTEGER NOT NULL,
+  source_id TEXT NOT NULL,
+  PRIMARY KEY(world, layer, key, source_id)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS served_no_update BEFORE UPDATE ON served BEGIN SELECT RAISE(ABORT, 'served ledger is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS served_no_delete BEFORE DELETE ON served BEGIN SELECT RAISE(ABORT, 'served ledger is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS served_source_no_update BEFORE UPDATE ON served_source BEGIN SELECT RAISE(ABORT, 'served ledger is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS served_source_no_delete BEFORE DELETE ON served_source BEGIN SELECT RAISE(ABORT, 'served ledger is append-only'); END;
+)sql";
+
 std::string path_utf8(const std::filesystem::path& p) {
     const std::u8string u = p.u8string();
     return std::string(u.begin(), u.end());
@@ -363,6 +377,7 @@ Result<std::unique_ptr<AcquisitionStore>> AcquisitionStore::open(const Acquisiti
         } else if (version != kSchemaVersion) {
             return make_error(ErrorCode::Unsupported, "acquisition store: schema version " + std::to_string(version));
         }
+        if (auto r = impl->exec(kServedSchema); !r) return r.error();
         if (auto r = txn.commit(); !r) return r.error();
     }
     return std::unique_ptr<AcquisitionStore>(new AcquisitionStore(std::move(impl)));
@@ -689,6 +704,130 @@ Result<Reconciliation> AcquisitionStore::reconcile(const std::function<bool(cons
             return make_error(ErrorCode::Malformed, "acquisition store: source-store row (" + row.source_id + ", " + std::to_string(row.raw_key) +
                                                         ") has no ledger entry");
     }
+    return out;
+}
+
+// ---- served-tile ledger -----------------------------------------------------------------------------------------
+
+Result<ServedOutcome> AcquisitionStore::record_served(std::int64_t world, const std::string& layer, std::uint64_t key, const OriginHash& etag,
+                                                      std::span<const std::string> sources, std::int64_t at) {
+    std::lock_guard lock(impl_->mu);
+    Impl::Txn txn(*impl_);
+    if (auto r = txn.begin(); !r) return r.error();
+    {
+        Impl::Stmt q(*impl_, "SELECT sealed FROM world WHERE id = ?1");
+        q.i64(1, world);
+        const int rc = q.step();
+        if (rc == SQLITE_DONE) return make_error(ErrorCode::NotFound, "acquisition store: no such world");
+        if (rc != SQLITE_ROW) return impl_->db_error(rc, "world read");
+        if (q.col_i64(0) == 0) return make_error(ErrorCode::InvalidArgument, "acquisition store: tiles are served only from a sealed world");
+    }
+    {
+        Impl::Stmt q(*impl_, "SELECT etag FROM served WHERE world = ?1 AND layer = ?2 AND key = ?3");
+        q.i64(1, world).text(2, layer).i64(3, static_cast<std::int64_t>(key));
+        const int rc = q.step();
+        if (rc == SQLITE_ROW) {
+            if (q.col_hash(0) == etag) return ServedOutcome::AlreadyServed;
+            return make_error(ErrorCode::HashMismatch, "acquisition store: key " + std::to_string(key) + " of layer '" + layer +
+                                                           "' was served with different content; a served key is never changed");
+        }
+        if (rc != SQLITE_DONE) return impl_->db_error(rc, "served read");
+    }
+    {
+        Impl::Stmt q(*impl_, "INSERT INTO served(world, layer, key, etag, first_served_at) VALUES(?1, ?2, ?3, ?4, ?5)");
+        q.i64(1, world).text(2, layer).i64(3, static_cast<std::int64_t>(key)).hash(4, etag).i64(5, at);
+        if (auto r = impl_->run(q, "served insert"); !r) return r.error();
+    }
+    std::vector<std::string> sorted(sources.begin(), sources.end());
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    for (const auto& src : sorted) {
+        Impl::Stmt q(*impl_, "INSERT INTO served_source(world, layer, key, source_id) VALUES(?1, ?2, ?3, ?4)");
+        q.i64(1, world).text(2, layer).i64(3, static_cast<std::int64_t>(key)).text(4, src);
+        if (auto r = impl_->run(q, "served source insert"); !r) return r.error();
+    }
+    if (auto r = txn.commit(); !r) return r.error();
+    return ServedOutcome::Recorded;
+}
+
+Result<std::optional<ServedRecord>> AcquisitionStore::find_served(std::int64_t world, const std::string& layer, std::uint64_t key) {
+    std::lock_guard lock(impl_->mu);
+    ServedRecord r;
+    {
+        Impl::Stmt q(*impl_, "SELECT etag, first_served_at FROM served WHERE world = ?1 AND layer = ?2 AND key = ?3");
+        q.i64(1, world).text(2, layer).i64(3, static_cast<std::int64_t>(key));
+        const int rc = q.step();
+        if (rc == SQLITE_DONE) return std::optional<ServedRecord>{};
+        if (rc != SQLITE_ROW) return impl_->db_error(rc, "served read");
+        r.world = world;
+        r.layer = layer;
+        r.key = key;
+        r.etag = q.col_hash(0);
+        r.first_served_at = q.col_i64(1);
+    }
+    Impl::Stmt q(*impl_, "SELECT source_id FROM served_source WHERE world = ?1 AND layer = ?2 AND key = ?3 ORDER BY source_id");
+    q.i64(1, world).text(2, layer).i64(3, static_cast<std::int64_t>(key));
+    int rc;
+    while ((rc = q.step()) == SQLITE_ROW) r.sources.push_back(q.col_text(0));
+    if (rc != SQLITE_DONE) return impl_->db_error(rc, "served sources read");
+    return std::optional<ServedRecord>(std::move(r));
+}
+
+Result<std::vector<ServedRecord>> AcquisitionStore::list_served(std::int64_t world) {
+    std::lock_guard lock(impl_->mu);
+    std::vector<ServedRecord> out;
+    {
+        Impl::Stmt q(*impl_, "SELECT layer, key, etag, first_served_at FROM served WHERE world = ?1 ORDER BY layer, key");
+        q.i64(1, world);
+        int rc;
+        while ((rc = q.step()) == SQLITE_ROW) {
+            ServedRecord r;
+            r.world = world;
+            r.layer = q.col_text(0);
+            r.key = static_cast<std::uint64_t>(q.col_i64(1));
+            r.etag = q.col_hash(2);
+            r.first_served_at = q.col_i64(3);
+            out.push_back(std::move(r));
+        }
+        if (rc != SQLITE_DONE) return impl_->db_error(rc, "served list");
+    }
+    Impl::Stmt q(*impl_, "SELECT layer, key, source_id FROM served_source WHERE world = ?1 ORDER BY layer, key, source_id");
+    q.i64(1, world);
+    std::size_t at = 0;
+    int rc;
+    while ((rc = q.step()) == SQLITE_ROW) {
+        const std::string layer = q.col_text(0);
+        const auto key = static_cast<std::uint64_t>(q.col_i64(1));
+        while (at < out.size() && (out[at].layer != layer || out[at].key != key)) ++at;
+        if (at == out.size()) return make_error(ErrorCode::Malformed, "acquisition store: served source row without a served row");
+        out[at].sources.push_back(q.col_text(2));
+    }
+    if (rc != SQLITE_DONE) return impl_->db_error(rc, "served sources list");
+    return out;
+}
+
+Result<std::vector<std::string>> AcquisitionStore::served_sources(std::int64_t world, const std::string& layer, std::span<const std::uint64_t> keys) {
+    std::lock_guard lock(impl_->mu);
+    std::vector<std::string> out;
+    const auto collect = [&](Impl::Stmt& q) -> Result<void> {
+        int rc;
+        while ((rc = q.step()) == SQLITE_ROW) out.push_back(q.col_text(0));
+        if (rc != SQLITE_DONE) return impl_->db_error(rc, "served sources");
+        return {};
+    };
+    if (keys.empty()) {
+        Impl::Stmt q(*impl_, "SELECT DISTINCT source_id FROM served_source WHERE world = ?1 AND layer = ?2");
+        q.i64(1, world).text(2, layer);
+        if (auto r = collect(q); !r) return r.error();
+    } else {
+        for (const std::uint64_t k : keys) {
+            Impl::Stmt q(*impl_, "SELECT source_id FROM served_source WHERE world = ?1 AND layer = ?2 AND key = ?3");
+            q.i64(1, world).text(2, layer).i64(3, static_cast<std::int64_t>(k));
+            if (auto r = collect(q); !r) return r.error();
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
 
