@@ -142,6 +142,7 @@ const char* profile_fallback_name(ProfileFallback f) {
     case ProfileFallback::Angle: return "angle";
     case ProfileFallback::Shear: return "shear";
     case ProfileFallback::Mesh: return "mesh";
+    case ProfileFallback::NoseOutsideComponent: return "nose_outside_component";
     case ProfileFallback::Length: return "length";
     }
     return "?";
@@ -1117,8 +1118,13 @@ struct LaneProfileSolver::Impl {
     // data_view (ROADS ruling Z2, 2026-11-23): g_cur as rule 3's pointwise data reads it - the secondary without the parts anchored
     // at the far end of the sample's way that rule 4 compresses (W1's far_compressible; read parts and transitions stay). After rule 4
     // those ramps are gone from the data stretch, so the data must not compensate them.
+    // ROADS ruling Z4 (2026-11-24): "free" for rule 3 - and for every check that classifies a pair as overlapping or open on free
+    // geometry (ruling Z4-verify, the same function) - is the secondary's raw edge against the primary as the interval finds it: the
+    // primary's FROZEN edge (every part it carries when rule 3 reads it; frozen primaries take no later parts, so the verifier reads
+    // the same edge). g_free, g_cur and d_shift read it; d_shift is then 0. raw_ref: the primary's raw edge instead (the surface
+    // plan's reference, used only to measure the primary's shift at the plan's nose).
     GapAt gap_at(const SharedInterval& si, const std::vector<ChainPt>& pc, double dd, const Profiles& pr,
-                 const std::vector<std::int64_t>* closed = nullptr, bool data_view = false) const {
+                 const std::vector<std::int64_t>* closed = nullptr, bool data_view = false, bool raw_ref = false) const {
         GapAt r;
         const LegPos lp = leg_at(si.secondary_legs, dd);
         if (!lp.leg || pc.empty()) return r;
@@ -1145,18 +1151,19 @@ struct LaneProfileSolver::Impl {
         const double w = p.leaves ? 1.0 : -1.0;
         const double tpf = w * driving_edge(pd, nullptr, p.s, pface_ref_left);
         const double tps = w * driving_edge(pd, pp, p.s, pface_ref_left);
+        const double tref = raw_ref ? tpf : tps;
         const double sx = pose->x - te_sol * sn, sy = pose->y + te_sol * cs;
         const double ts = (sx - p.x) * -p.dy + (sy - p.y) * p.dx;
-        r.g_free = sigma * (pj.t - tpf);
+        r.g_free = sigma * (pj.t - tref);
         // the plan's invalid projection (measure, R2d P1): a gap below minus both paved widths
         r.valid = r.g_free >= -(paved_width(pd, p.s) + paved_width(d, lp.s));
-        r.d_shift = sigma * (tps - tpf);
+        r.d_shift = sigma * (tps - tref);
         if (pp) {
             std::vector<double> sl(pd.xs->bands.size() + 1);
-            if (pp->boundary_slopes_at(p.s, sl)) r.d_shift_slope = sigma * (pface_ref_left ? sl[pd.first_band] : sl[pd.last_band + 1]);
+            if (raw_ref && pp->boundary_slopes_at(p.s, sl)) r.d_shift_slope = sigma * (pface_ref_left ? sl[pd.first_band] : sl[pd.last_band + 1]);
         }
         r.g_solved = sigma * (ts - tps);
-        r.g_cur = sigma * (ts - tpf);   // the secondary edge with every part placed so far, against the free primary edge
+        r.g_cur = sigma * (ts - tref);   // the secondary edge with every part placed so far, against the reference
         if (data_view && sp) {
             const int near = lp.leg->leaves ? 0 : 1;   // the end the chain enters the way by
             const auto far = [&](const ProfilePart& x) { return far_compressible(x, near, d.length, lp.s); };
@@ -1168,7 +1175,7 @@ struct LaneProfileSolver::Impl {
                 for (auto& wb : q.width) wb.erase(std::remove_if(wb.begin(), wb.end(), far), wb.end());
                 const double te_cur = driving_edge(d, &q, lp.s, face_ref_left);
                 const double cx = pose->x - te_cur * sn, cy = pose->y + te_cur * cs;
-                r.g_cur = sigma * ((cx - p.x) * -p.dy + (cy - p.y) * p.dx - tpf);
+                r.g_cur = sigma * ((cx - p.x) * -p.dy + (cy - p.y) * p.dx - tref);
             }
         }
         const double wl = lp.leg->leaves ? 1.0 : -1.0;
@@ -1204,6 +1211,9 @@ struct LaneProfileSolver::Impl {
         bool open_junction = false;        // census (P2'): junction by the open rate (c)
         bool angle_junction = false;       // census (P2'): the plan's node-angle flag
         double g_free0 = 0, open_m = -1, open_rate = 0;   // ROADS ruling (c), see IntervalNote
+        double nose_m = -1, nose_beyond_claim_m = 0;      // ROADS ruling Z4, see IntervalNote
+        int nose_status = 0;
+        bool nose_outside_component = false;              // ROADS ruling Z4-claim
         double g_free_mean = 0;            // census: the mean free gap over the valid samples up to the open end
         double d_last_coarse = -1, d_last_loc = -1;   // census: the last g_free < 0 nose_step_m sample and the located d_last'
         double push_coarse = 0, push_loc = 0;          // census: the overlap part at those two stations (the ramp-out start)
@@ -1219,7 +1229,72 @@ struct LaneProfileSolver::Impl {
     // d_p part up to the open end, then ramped out at the class rate. A sample with g < 0 and cos(theta) < shared_min_cos marks the
     // interval `angle` (no shared surface). An invalid projection holds the previous values. With linked lanes at the node c(0) is
     // their alignment (I2 exact there).
+    // ROADS ruling Z4 (2026-11-24): a reached interval's nose for rule 3 and I5 lies where the gap on rule 3's reference is nose_gap_m.
+    // The surface plan located it on raw geometry; the two differ by the primary's own shift there. Searched within +-(that shift,
+    // rounded up to nose_step_m) of the plan's station, on the shared_knot_min_step_m grid, the first crossing linear between samples;
+    // no crossing keeps the plan's station. The plan's station stays what it claimed with. Ruling Z4-claim: a nose located past the
+    // plan's claim is only counted while every way between the two stations belongs to the component; otherwise it is a fallback.
+    struct NoseFix { double m = -1, beyond_claim = 0; int status = 0; bool outside = false; };
+    NoseFix locate_nose(const SharedInterval& si, const std::vector<std::int64_t>& comp_ways, const Profiles& pr) const {
+        NoseFix nf;
+        if (!si.reached || si.secondary_open_m <= 0.0) return nf;
+        const auto pc = chain_samples(si.primary_legs);
+        const double open = si.secondary_open_m;
+        const GapAt graw = gap_at(si, pc, open, pr, nullptr, false, true);
+        const GapAt gref = gap_at(si, pc, open, pr);
+        if (!graw.valid || !gref.valid) return nf;
+        const double step = static_cast<double>(sr.nose_step_m);
+        const double shift = std::abs(gref.g_free - graw.g_free);
+        if (shift <= 0.0) return nf;
+        const double win = std::ceil(shift / step) * step;
+        const double ng = static_cast<double>(sr.nose_gap_m), hf = rules.shared_knot_min_step_m;
+        const double total = si.secondary_legs.empty() ? 0.0 : si.secondary_legs.back().to_m;
+        const double a = std::max(0.0, open - win), b = std::min(total, open + win);
+        std::vector<double> xs{a};
+        for (auto i = static_cast<std::int64_t>(std::floor(a / hf)) + 1;; ++i) {
+            const double x = static_cast<double>(i) * hf;
+            if (x >= b - 1e-9) break;
+            xs.push_back(x);
+        }
+        if (b > a + 1e-9) xs.push_back(b);
+        nf.status = 2;
+        bool have = false;
+        double x0 = 0, g0 = 0;
+        for (const double x : xs) {
+            const GapAt g = gap_at(si, pc, x, pr);
+            if (!g.valid) continue;
+            if (have && g0 < ng && g.g_free >= ng) { nf.m = x0 + (x - x0) * (ng - g0) / (g.g_free - g0); nf.status = 1; break; }
+            have = true; x0 = x; g0 = g.g_free;
+        }
+        if (nf.status != 1) return nf;
+        // the plan's claim along the chain: each leg's claim at the end the chain enters it by, from the legs reached by the plan's station
+        double reach = 0;
+        for (const auto& L : si.secondary_legs) {
+            if (L.from_m > open + 1e-9) break;
+            if (const SurfaceWay* w = surface_way(L.way_id)) reach = std::max(reach, L.from_m + (L.leaves ? w->start.claim_m : w->end.claim_m));
+        }
+        if (nf.m > reach) nf.beyond_claim = nf.m - reach;
+        // outside the component: the located station's way, and - moved forward - every way the nose now reaches past the plan's
+        // station (a backward move places nothing new; the plan's own station is the plan's business)
+        for (const auto& L : si.secondary_legs) {
+            const bool at = L.from_m <= nf.m && nf.m <= L.to_m;
+            const bool past = nf.m > open && L.to_m > open && L.from_m < nf.m;
+            if ((at || past) && !std::binary_search(comp_ways.begin(), comp_ways.end(), L.way_id)) nf.outside = true;
+        }
+        return nf;
+    }
     Rule3Out rule3(const SharedInterval& si, const std::vector<std::int64_t>& comp_ways, Profiles& pr) const {
+        const NoseFix nf = locate_nose(si, comp_ways, pr);
+        Rule3Out out;
+        if (nf.status == 1 && !nf.outside) {
+            SharedInterval sl = si;
+            sl.secondary_open_m = nf.m;
+            out = rule3_body(sl, comp_ways, pr);
+        } else out = rule3_body(si, comp_ways, pr);
+        out.nose_m = nf.m; out.nose_status = nf.status; out.nose_beyond_claim_m = nf.beyond_claim; out.nose_outside_component = nf.outside;
+        return out;
+    }
+    Rule3Out rule3_body(const SharedInterval& si, const std::vector<std::int64_t>& comp_ways, Profiles& pr) const {
         Rule3Out out;
         const auto& sd = way(si.secondary.way_id);
         const NodeLaneGraph& g = graph(si.node_id);
@@ -1925,6 +2000,7 @@ struct LaneProfileSolver::Impl {
         std::vector<std::int64_t> frozen;
         const auto is_frozen = [&](std::int64_t w) { return std::binary_search(frozen.begin(), frozen.end(), w); };
         bool angle = false;
+        bool nose_outside = false;   // ROADS ruling Z4-claim
         std::vector<const SharedInterval*> placed, junction;
         struct ReadSnap { std::int64_t way; std::int64_t band; std::size_t i; KnotFunction f; };   // band -1: offset part
         std::vector<ReadSnap> read_snap;
@@ -2029,6 +2105,10 @@ struct LaneProfileSolver::Impl {
             nt.junction = o.junction;
             nt.open_junction = o.open_junction;
             nt.angle_junction = o.angle_junction;
+            nt.nose_m = o.nose_m; nt.nose_status = o.nose_status; nt.nose_beyond_claim_m = o.nose_beyond_claim_m;
+            if (o.nose_outside_component) nose_outside = true;
+            if (o.nose_status == 1) ++cp.nose_moved;
+            if (o.nose_beyond_claim_m > 0.0) { ++cp.nose_beyond_claim; cp.nose_beyond_claim_max_m = std::max(cp.nose_beyond_claim_max_m, o.nose_beyond_claim_m); }
             nt.g_free0 = o.g_free0; nt.open_m = o.open_m; nt.open_rate = o.open_rate; nt.g_free_mean = o.g_free_mean;
             nt.d_last_coarse = o.d_last_coarse; nt.d_last_loc = o.d_last_loc; nt.push_coarse = o.push_coarse; nt.push_loc = o.push_loc;
             nt.g_max = o.g_max; nt.fo_end = o.fo_end; nt.fp_end = o.fp_end; nt.fp_v = o.fp_v;
@@ -2078,6 +2158,7 @@ struct LaneProfileSolver::Impl {
         }
         if (angle) cp.fallback = ProfileFallback::Angle;
         else if (length_fail) cp.fallback = ProfileFallback::Length;
+        else if (nose_outside) cp.fallback = ProfileFallback::NoseOutsideComponent;
         else if (cp.max_offset_knots > static_cast<std::size_t>(rules.max_knots)) cp.fallback = ProfileFallback::Knots;
         cp.begin_ends = tl_begin_ends();
         return cp;
@@ -2605,31 +2686,35 @@ struct LaneProfileSolver::Impl {
                     }
                     ld.live = true;
                     for (const auto& nt : cp.notes) if (nt.node_id == n && nt.secondary_way == e.way_id && nt.clamped) ld.rate_clamped = true;
-                    ld.open_m = si->secondary_open_m;
+                    // ROADS ruling Z4: the nose rule 3 used
+                    double vopen = si->secondary_open_m;
+                    for (const auto& nz : cp.notes)
+                        if (nz.node_id == n && nz.secondary_way == e.way_id && nz.nose_status == 1) vopen = nz.nose_m;
+                    ld.open_m = vopen;
                     const auto pc = chain_samples(si->primary_legs);
                     bool first = true;
                     // ruling I5 (ii) and d_last' (2026-11-23): the nose_step_m samples before the located open end and, for a reached
                     // nose, the located station itself (dd <= open)
                     std::vector<double> at;
-                    for (double dd = 0.0; dd < si->secondary_open_m - 1e-9; dd += step) at.push_back(dd);
-                    if (si->reached && si->secondary_open_m > 0) at.push_back(si->secondary_open_m);
+                    for (double dd = 0.0; dd < vopen - 1e-9; dd += step) at.push_back(dd);
+                    if (si->reached && vopen > 0) at.push_back(vopen);
                     for (const double dd : at) {
                         const GapAt ga = gap_at(*si, pc, dd, pr);
                         // ROADS ruling d_last' (2026-11-23): I5 includes the nose station (dd <= open)
-                        if (si->reached && dd == si->secondary_open_m && ga.valid) {
+                        if (si->reached && dd == vopen && ga.valid) {
                             ld.nose_valid = true; ld.nose_residual_m = ga.g_solved - sr.nose_gap_m; ld.nose_free_m = ga.g_free; ld.nose_dshift_m = ga.d_shift;
                         }
                         if (!ga.valid) { ++ld.invalid; wr.note(4, -static_cast<double>(sr.nose_gap_m) - 1.0, e.way_id, dd); continue; }
                         if (first || ga.g_solved < ld.min_gap_m) ld.min_gap_m = ga.g_solved;
                         if (first || ga.g_solved > ld.max_gap_m) { ld.max_gap_m = ga.g_solved; ld.max_gap_at_m = dd; ld.max_gap_free_m = ga.g_free; ld.max_gap_dshift_m = ga.d_shift; }
-                        if (si->reached && dd == si->secondary_open_m) { ld.nose_valid = true; ld.nose_residual_m = ga.g_solved - sr.nose_gap_m; }
+                        if (si->reached && dd == vopen) { ld.nose_valid = true; ld.nose_residual_m = ga.g_solved - sr.nose_gap_m; }
                         first = false;
                         ld.gap_valid = true;
                         const double m1 = otol + ga.g_solved;
                         if (!r.measured[0] || m1 < r.margin[0]) i1_rate_worst = m1 < 0 && ld.rate_clamped;
                         wr.note(0, m1, e.way_id, dd, dd == 0.0 ? 3 : 4);
                         // ROADS ruling M2 (2026-11-23): the upper bound widens by nose_gap_excess_max_m at the nose and one step before it
-                        wr.note(4, i5_station_margin(sr, otol, ga.g_solved, dd, si->secondary_open_m, si->reached), e.way_id, dd);
+                        wr.note(4, i5_station_margin(sr, otol, ga.g_solved, dd, vopen, si->reached), e.way_id, dd);
                     }
                     // I1 (c) over the last metre before L_ov too (ROADS 2026-11-23: no holes in an invariant; the ramp-out from d_last'
                     // joins the data there), 0.1 m samples, tag 5; the census keeps its worst one per landing
@@ -2674,7 +2759,7 @@ struct LaneProfileSolver::Impl {
                         if (sdw.cls) band = std::max(band, static_cast<double>(sdw.cls->taper.edge_band_m));
                         if (pdw.cls) band = std::max(band, static_cast<double>(pdw.cls->taper.edge_band_m));
                         const double total = si->secondary_legs.empty() ? 0.0 : si->secondary_legs.back().to_m;
-                        const double open = si->secondary_open_m;
+                        const double open = vopen;
                         if (open > 0.0)
                             for (double dd = open; dd <= std::min(total, open + band) + 1e-9; dd += 0.5) {
                                 const GapAt ga = gap_at(*si, pc, dd, pr, &closed);

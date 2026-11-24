@@ -135,7 +135,7 @@ struct WayProfile {
 // Rule 4: a way's length budget over its anchored parts (see road_lane_profile.cpp). False: fallback `length`. Exposed for tests.
 bool apply_length_budget(WayProfile& p);
 
-enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11, Length = 12, Mesh = 13 };
+enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11, Length = 12, Mesh = 13, NoseOutsideComponent = 14 };
 const char* profile_fallback_name(ProfileFallback f);
 
 // The one invariant checker's result. margin[k] (I1..I5 at k = 0..4): the bound minus the worst measured value (I1 / I2 / I5 metres,
@@ -238,6 +238,10 @@ struct ComponentProfile {
     struct BeginEndRecord { std::int64_t way_id = 0; std::int8_t end = 0; std::uint8_t band = 0; std::int64_t node_id = 0; std::uint32_t degree = 0; std::int8_t via = -1; };
     std::vector<BeginEndRecord> begin_ends;
     std::size_t outer_overlap_landings = 0;   // census (ROADS ruling Q2, I1 (d) report only): placed landings with served outer overlap past the nose
+    // census (ROADS ruling Z4-claim): reached intervals whose nose rule 3 located away from the plan's station, those located beyond the
+    // plan's claim (not a fallback while on a way of the component) and the largest such forward move past the claim (metres)
+    std::size_t nose_moved = 0, nose_beyond_claim = 0;
+    double nose_beyond_claim_max_m = 0;
     // one per live interval rule 3 placed, ascending (node, secondary way)
     struct IntervalNote {
         std::int64_t node_id = 0, secondary_way = 0;
@@ -260,6 +264,12 @@ struct ComponentProfile {
         // ROADS ruling (c): the free opening of the end. g_free(0) < 0: L_ov = the first g_free >= 0 crossing (linear between the
         // nose_step_m samples), open_rate = |g_free(0)| / L_ov (-1: no crossing up to the open end); g_free(0) >= 0: open_rate 0
         double g_free0 = 0, open_m = -1, open_rate = 0;
+        // ROADS ruling Z4: the nose rule 3 and I5 use - located on rule 3's reference (the secondary's raw edge against the primary's
+        // frozen edge) at nose_gap_m, near the plan's station (-1: the plan's station). nose_status 0 the plan's station (no primary
+        // shift there), 1 located, 2 no crossing in the window (the plan's station kept); nose_beyond_claim_m > 0: located that far
+        // past the plan's claim
+        double nose_m = -1, nose_beyond_claim_m = 0;
+        int nose_status = 0;
         double g_free_mean = 0;   // census only: the mean free gap over the valid rule-3 samples up to the open end
         // census only: the last g_free < 0 nose_step_m sample, the located d_last' (the data end of the overlap part) and the overlap
         // part's value at each (the ramp-out start on the coarse sample, and as built)

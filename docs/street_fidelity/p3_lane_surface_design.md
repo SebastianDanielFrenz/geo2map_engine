@@ -239,6 +239,41 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    36140661 I1 -0.518 -> +0.161 and I5 -0.518 -> +0.244, 507009 I5 -0.563 -> +0.246. Both still fail on their I4
    (-1.954 on way 62227915, -2.449), so 36140661 now reports I4 and 507009 stays I1: its I1 -0.646 at dd 40 (tag 5) is
    the primary way-switch case, untouched by Z2. The only margin loss: 61147614 I1 0.2211 -> 0.2176 (passing).
+   **What "free" means for rule 3 (ROADS ruling Z4, 2026-11-24).** "Free" for rule 3 is the secondary's raw edge against
+   the primary as the interval finds it: the primary's FROZEN edge tpF, i.e. its solved edge with every part it carries when
+   rule 3 reads it (a primary read by rule 3 takes no later parts). g_free, g and d_shift below read tpF, so d_shift is 0 and
+   the d_p terms vanish: the primary's own rule-2 steps, its rule-3 parts as an earlier interval's secondary and its way
+   switches are part of the reference, not data rule 3 carries. In an interval-order cycle tpF is the previous sweep's edge.
+   Rejected: the raw surface-plan edge with d_shift carrying the primary's shift (Z2; a rule-2 step at a primary way switch
+   past the overlap reached the secondary's data as a step, I4 -4.83 on 286895830); the primary's edge with its rule-2 parts
+   only (Z3 tp2; it leaves out the rule-3 parts of a primary that was an earlier interval's secondary, 507110 I4 -7.90, and
+   it still steps at a way switch, 507147 I4 -4.29).
+   **The nose on that reference (ruling Z4).** For a reached interval the nose rule 3 and I5 use is located on tpF: the
+   first crossing of g_free = `nose_gap_m` on the `shared_knot_min_step_m` grid, linear between samples, inside
+   +-(the primary's shift at the plan's nose station, |g_free(tpF) - g_free(raw)|, rounded up to `nose_step_m`) of the
+   plan's station. No shift there: the plan's station; no crossing in the window: the plan's station is kept. The plan's
+   station itself is unchanged (it is the surface plan's business).
+   **The claim (ruling Z4-claim).** A located nose beyond the plan's claim (the claim of every secondary leg the plan's
+   station reaches, max(relax, nose) + taper; a plain reached nose's claim ends exactly at the plan's nose) is not a
+   fallback while its station lies on a way of the interval's own component (after the J2b merges). It is counted
+   (ComponentProfile::nose_beyond_claim and the largest forward move past the claim). Only when the located station's way,
+   or - moved forward - a way the nose now reaches past the plan's station, lies outside the component: fallback
+   `nose_outside_component`. No tolerance key. Rejected: a fallback for any move past the claim (the Z4 experiment's
+   nose_outside_claim): it fired on noise, 7 of 12 such intervals moved forward by less than 0.1 m, and 5 passing
+   components became fallbacks.
+   **The verifier on the same reference (ruling Z4-verify).** Every check that classifies a sample pair as overlapping
+   or open on free geometry (I4 (ii)'s pair gate, I5's stations up to the located nose, the landing figures) reads the
+   same gap function with the same reference as rule 3, so solver and verifier classify a pair identically.
+   Region home-r1 (home-2026-09r1, against 64275f0): fm 677 -> 691, failing 34 -> 29 (fm fallback 5.02 % -> 4.20 %),
+   none 643 -> 662, I1 5 -> 3, I4 15 -> 9, I5 4 -> 7; nose_outside_component 0; 356 noses located away from the plan's
+   station, 11 beyond the claim (largest forward move 1.990 m). Cured: 286895830, 471124, 507147, 640907, 24639450,
+   27240581, 296038838, 3873520224 (I4) and 61153424, 601576693 (I1); 507110 I4 -4.958 -> -0.106, 560732 I4 -4.94 -> -1.06.
+   New failures: 552866, 558215, 1038636375 I5 -0.30..-0.37 and 1949135149 I4 -0.465.
+   **Known and accepted for now (ROADS, 2026-11-24):** the three I5 cases are the secondary's own node-push ramp-out,
+   which the located nose does not touch: the SOLVED gap reaches `nose_gap_m` 3.6-4.3 m before the located nose (552866
+   at 6.36 m vs nose 9.95 m, 558215 6.24 vs 9.93, 1038636375 6.99 vs 11.28) and is 4.80-4.84 at the nose, above the
+   upper bound. 1949135149 is I4 (i) (tag 4, the last knot segment of the secondary's rule-3 part on a ~9 m way at a
+   junction interval), not a pair classification, so ruling Z4-verify does not reach it.
 3. **Secondary end (R3 ruling Q4, rewritten by ruling A, 2026-11-22)**: the secondary's lanes are placed against the
    primary carriageway's solved boundary. The facing edge is the outer edge of the primary's outermost DRIVING lane on
    the facing side (on an open side the lanes abut, no shoulder, verge or edge line between them). At the node each

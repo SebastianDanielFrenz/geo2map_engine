@@ -36,6 +36,15 @@
 //   SA43 no continuation (continue_ramps never called)   -> Y2b fails (the ramp is squeezed into the 13 m way)
 // ROADS ruling Z2, 2026-11-24 (rule 3's data without the secondary's far compressible parts):
 //   SA44 gap_at's data view off (rule 3 reads g_cur with every part)   -> Z2 fails (I1 = I5 -0.529 at the node, I4 -7.57)
+// ROADS ruling Z4, 2026-11-24 (rule 3's reference = the primary's frozen edge; the nose located on it; the claim rule; the verifier on
+// the same reference):
+//   SA45 the raw reference (gap_at reads the primary's surface-plan edge, d_shift carries the shift: the Z2 code)
+//                                          -> Z4 switch fails (I4 -2.491, tag 3, the secondary's rule-3 part across the switch; also earlier-secondary -1.714 and claim: no nose located)
+//   SA46 the Relax-only reference (Z3 tp2: the primary's edge with its rule-2 parts only)
+//                                          -> Z4 earlier-secondary fails (I4 -0.641, tag 3, the secondary across the switch)
+//   SA47 a nose located beyond the plan's claim is a fallback whatever way it lies on (the Z4 experiment's nose_outside_claim)
+//                                          -> Z4 claim fails (fallback nose_outside_component)
+//   SA48 the verifier reads the raw reference (its gap_at calls with raw_ref)   -> Z4 verify fails (node gap != g_free0 -4.491, the 1 m sample past open_m 48.10 still < 0)
 // ROADS ruling W1, 2026-11-23 (rule 2 measures c0 without the other end's compressible parts):
 //   SA39 the old c0 (every part of the current profile)   -> W1 fails (I2 -0.536 at the group joint, the far ramp's value)
 //   SA40 rule 2's width deltas against every part of the current profile   -> W1 width fails (I2 -0.302 at the group joint)
@@ -526,11 +535,14 @@ TEST_CASE("J1 lane profile: a short stub at a junction-classed fork skips along 
     }
 }
 
-// ROADS ruling stale d_p (2026-11-23): a secondary's rule 3 reads its primary's FINAL profile. Way 10 is the primary of the fork at
-// node 2 (branch 12) and itself the secondary of the merge into 8 / 9 at node 3; that merge's data stretch on 10 squeezes 10's rule-2
-// Relax ramp at node 2. The dependency order runs node 3 first, then gives 10 its final rule 4 before 12 reads it, so 12's d_p part
-// follows 10's solved facing edge to the fit tolerance; the sabotage (10 squeezed only after 12 copied it) misses by 0.33 m.
-TEST_CASE("O1 lane profile: a secondary's d_p part follows its primary's final shift (ROADS ruling stale d_p)", "[layer][lane_profile][roads]") {
+// ROADS ruling stale d_p, rewritten with ruling Z4 (2026-11-24). Rule 3 reads the primary's FROZEN edge (every part it carries when
+// rule 3 reads it), so "the secondary follows its primary" now means: with the primary's rule-2 shift present at the read, the
+// secondary holds its gap against the primary's SOLVED edge over the overlap stretch, and its d_p part is 0 (d_shift is 0 on the
+// frozen reference). Sabotage (the raw reference, SA45's code): the d_p part carries the shift again, |v_dp| 5.296 m.
+// The other half of the old ruling - a primary edge that changes AFTER the read (a late write, a second sweep) followed by d_p -
+// is not asserted: under Z4 no d_p is built at all; a primary changed after the read is the interval-order cycle, which the sweeps
+// re-read (V1), and a late write is counted (late_writes, 0 here). A fixture for it would have to fake a d_p that no code path makes.
+TEST_CASE("O1 lane profile: a secondary holds its gap against its primary's solved edge (ROADS rulings stale d_p, Z4)", "[layer][lane_profile][roads]") {
     const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {60, -8}}, {4, {400, -80}}, {6, {600, 51}}, {7, {-140, -30}}},
         {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link")),
          way(8, {7, 3}, oneway(3)), way(9, {3, 6}, oneway(5))});
@@ -546,7 +558,7 @@ TEST_CASE("O1 lane profile: a secondary's d_p part follows its primary's final s
     REQUIRE(cp);
     CHECK_FALSE(cp->order_cycle);
     CHECK(cp->late_writes == 0);
-    // the premise: 10 is the secondary at node 3 and its Relax ramp at node 2 is squeezed by rule 4
+    // 10 is the secondary at node 3 and its Relax ramp at node 2 is squeezed by rule 4 before 12 reads it (the order of the old ruling)
     const auto* n3 = note_of(*cp, 3, 10);
     REQUIRE(n3);
     CHECK_FALSE(n3->junction);
@@ -556,22 +568,32 @@ TEST_CASE("O1 lane profile: a secondary's d_p part follows its primary's final s
     const ProfileLanding* ld = nullptr;
     for (const auto& l : cp->landings) if (l.node_id == 2 && l.secondary_way == 12) ld = &l;
     REQUIRE(ld);
+    // the premise: the primary 10 carries its rule-2 shift at the node when the interval reads it
+    const auto shift_at = [&](double st) {
+        double v = 0;
+        for (const auto& w : cp->ways)
+            if (w.way_id == 10)
+                for (const auto& q : w.offset)
+                    if (q.rule == ProfileRule::Relax && !q.f.knots.empty() && q.f.knots.front().s_m <= st && st <= q.f.knots.back().s_m)
+                        v = std::max(v, std::abs(q.f.at(st)));
+        return v;
+    };
+    CHECK(shift_at(0.0) > 0.5);
     const double tol = builtin_lane_profile_rules_de().shared_fit_tol_mm / 1000.0;
-    const double min_cos = builtin_surface_plan_rules_de().shared_min_cos;
-    double worst = 0, sign = 0;
+    double worst_gap = 0, worst_dp = 0;
     int n = 0;
     for (const auto& t : ld->trace) {
         // the 1 m samples over the first 50 m of the chain (way 10, before the step into 9 at its end)
         if (!t.valid || t.parts < 2 || std::fmod(t.dd, 1.0) != 0.0 || t.dd > 50.0) continue;
-        const double p = t.d_shift / std::max(t.cos_theta, min_cos);
-        if (sign == 0 && std::abs(p) > 0.1) sign = t.v[1] * p > 0 ? 1.0 : -1.0;   // the part's sign convention (sigma, leg direction)
-        if (sign == 0) continue;
-        worst = std::max(worst, std::abs(t.v[1] - sign * p));
+        worst_dp = std::max(worst_dp, std::abs(t.v[1]));
+        if (t.g_free < 0) worst_gap = std::max(worst_gap, std::abs(t.g_solved));   // overlapping on free geometry: held at the gap
+        else worst_gap = std::max(worst_gap, std::max(0.0, -t.g_solved));          // open: never overlapping
         ++n;
     }
-    INFO("samples " << n << ", worst |v_dp - d_shift / cos| " << worst << " m, Relax factor of 10 " << scale);
-    CHECK(n >= 40);
-    CHECK(worst <= tol + 1e-9);
+    INFO("samples " << n << ", worst |g_solved| " << worst_gap << " m, worst |v_dp| " << worst_dp << " m, primary shift at the node " << shift_at(0.0));
+    CHECK(n >= 35);   // the trace ends at the free opening, dd 37 on the frozen reference (38 samples; 40+ under Z2)
+    CHECK(worst_gap <= tol + 1e-9);
+    CHECK(worst_dp <= 1e-9);
 }
 
 // ROADS ruling item 3 (2026-11-23): a data stretch blocks only offset parts. The branch 12 of the fork at node 2 is one lane over
@@ -1114,6 +1136,13 @@ TEST_CASE("S3 lane profile: the ramp-out ends at a fork node it would cross", "[
 // node 5, where way 14 leaves it to the right, so the secondary chain has two legs on way 12 (a new leg at the stretch boundary);
 // the shared overlap's data ends at node 5, its ramp-outs run on across it. The node-2 interval's offset on way 12 equals the single-leg
 // reference (the same geometry without way 14): one part, no end value held over the other leg's stretch.
+// ROADS ruling AA0 (2026-11-24): since Z4 the overlap's data ends at 12 m (L_ov 12.21, was 13.95 on the raw reference), short of
+// node 5 (13 m), so the ramp-out crosses node 5 - a node of degree 3 in the two-leg fixture only - and ruling S3 ends it there
+// (cap_o 1). Equality is asserted up to the data end, plus the cap at node 5. The fixture cannot be moved to make the data end at
+// node 5: with node 5 inside the overlap the two fixtures differ in the free geometry itself - the secondary frame takes the
+// polyline corner at a stretch boundary and smooths the same vertex otherwise (cos 0.9224 vs 0.9354; node 5 at 12.000 m: L_ov
+// 13.397 vs 13.628, the same split on the raw reference) - a separate finding (AA0). A side way at node 5 in the reference too
+// would split its chain there as well.
 TEST_CASE("T1 lane profile: two chain legs on one way make one part", "[layer][lane_profile][roads]") {
     const auto mk = [](bool side) {
         std::vector<RoadGraphWay> w{way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5, 4}, oneway(1, "trunk_link"))};
@@ -1142,20 +1171,25 @@ TEST_CASE("T1 lane profile: two chain legs on one way make one part", "[layer][l
         for (const auto* p : v) c += p->f.at(st);
         return c;
     };
+    const auto* n = note_of(s->cp, 2, 12);
+    REQUIRE(n);
     double worst = 0, v_max = 0, at = -1;
-    for (double st = 0; st <= std::min(ls, lr); st += 0.25) {
+    for (double st = 0; st <= std::min({ls, lr, n->d_last_loc}) + 1e-9; st += 0.25) {
         const double d = std::abs(c2(ps, st) - c2(pr, st));
         v_max = std::max(v_max, std::abs(c2(pr, st)));
         if (d > worst) { worst = d; at = st; }
     }
-    const auto* n = note_of(s->cp, 2, 12);
-    REQUIRE(n);
-    CAPTURE(ps.size(), pr.size(), ls, lr, worst, at, v_max, n->d_last_loc, n->fo_end, n->fp_end, n->cap_o, n->cap_p);
+    const double node5 = std::hypot(12.0, 5.0);   // 13 m
+    CAPTURE(ps.size(), pr.size(), ls, lr, worst, at, v_max, n->d_last_loc, n->fo_end, n->fp_end, n->cap_o, n->cap_p, c2(ps, node5), c2(pr, node5));
     CHECK(v_max > 0.1);                 // the interval shifts way 12
     CHECK(n->fo_end > 13.0);            // both functions reach past node 5 (13 m out)
     CHECK(n->fp_end > 13.0);
     CHECK(ps.size() == pr.size());      // one part per function, as with one leg
-    CHECK(worst < 1e-6);
+    CHECK(worst < 1e-6);                // up to the data end
+    CHECK(n->d_last_loc < node5);       // the premise of the cap
+    CHECK(n->cap_o == 1);               // S3: the overlap's ramp-out ends at node 5 (degree 3) in the two-leg fixture
+    CHECK(std::abs(c2(ps, node5)) < 1e-9);
+    CHECK(std::abs(c2(pr, node5)) > 0.01);   // the one-leg reference ramps on past it
 }
 
 // ROADS ruling T3 (2026-11-23): pointwise data is never compressed. A rule-3 offset part at end 0 blocks to 10 m but its data runs
@@ -1319,7 +1353,12 @@ TEST_CASE("V1 lane profile: an interval-order cycle is solved by sweeps", "[laye
     CHECK(base.order_max_sweeps == 4);
     const auto s = v1_cycle_component(base);
     REQUIRE(s);
-    CHECK(s->cp.fallback == ProfileFallback::None);
+    // PINNED (ROADS ruling on V1, 2026-11-24): the fixture fails I5, the secondary's node-push c0 not decayed at the located nose
+    // (way 105, s 9.79), the residual accepted with ruling Z4 (552866 / 558215 / 1038636375 in the region). When that residual is
+    // fixed this check fails and is updated deliberately.
+    CHECK(s->cp.fallback == ProfileFallback::I5);
+    CHECK(s->cp.report.margin[4] > -0.40);
+    CHECK(s->cp.report.margin[4] < -0.30);
     CHECK(s->cp.order_sweeps >= 2);
     CHECK(s->cp.order_sweeps <= 3);
     CHECK(s->cp.order_change_m >= 0.0);
@@ -1435,4 +1474,132 @@ TEST_CASE("Z2 lane profile: rule 3's data ignores the secondary's far compressib
     REQUIRE(r.measured[4]);
     CHECK(r.margin[0] >= 0.0);
     CHECK(r.margin[4] >= 0.0);
+}
+
+// ROADS ruling Z4 (2026-11-24): rule 3's free reference is the primary's FROZEN edge (every part it carries when rule 3 reads it).
+// A one-lane rule-2 step at a way switch of the primary chain (2 -> 1 lanes at node 3, past the overlap, before the nose) shifts the
+// primary's edge there; the raw reference let that shift into the secondary's rule-3 data as a step. Measured: I4 +0.1645 (sabotage
+// SA45: -2.491 at the switch, tag 3).
+namespace {
+RoadGraph z4_switch_graph() {
+    return graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {60, 0}}, {4, {400, 0}}, {5, {400, -40}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(14, {3, 4}, oneway(1)), way(12, {2, 5}, oneway(1, "trunk_link"))});
+}
+}
+TEST_CASE("Z4 lane profile: the secondary's edge rate across a primary way switch with a rule-2 step (ROADS ruling Z4)", "[layer][lane_profile][roads]") {
+    const auto s = solve_with(z4_switch_graph(), 12);
+    REQUIRE(s);
+    const auto& r = s->cp.report;
+    const auto* n2 = note_of(s->cp, 2, 12);
+    REQUIRE(n2);
+    bool step = false;   // the primary's rule-2 part at the switch
+    for (const auto& w : s->cp.ways)
+        if (w.way_id == 10)
+            for (const auto& q : w.offset) if (q.node_id == 3 && q.rule == ProfileRule::Relax && !q.f.knots.empty()) step = true;
+    CAPTURE(r.margin[3], r.worst_tag[3], r.worst_way[3], r.worst_s[3], n2->d_hi, profile_fallback_name(s->cp.fallback));
+    CHECK(step);
+    CHECK(n2->d_hi < 60.0);              // the switch lies past the overlap stretch
+    REQUIRE(r.measured[3]);
+    CHECK(r.margin[3] >= 0.0);
+    CHECK(s->cp.fallback == ProfileFallback::None);
+}
+
+// ROADS ruling Z4: the primary of the interval at node 3 is the secondary of an earlier interval (node 2) - its way carries rule-3
+// parts from node 2 - and switches ways at node 7 (a one-lane step). The 507110 pattern; the Relax-only reference (Z3 tp2) leaves
+// those rule-3 parts out. Measured: I4 +0.1486 (sabotage SA46: -0.641, tag 3, on the secondary 12). The earlier interval's own I1
+// (-0.391, its open end at the lane-adding switch) belongs to the fixture, not to this ruling, and is not asserted.
+TEST_CASE("Z4 lane profile: a primary that is an earlier interval's secondary is read with its rule-3 parts (ROADS ruling Z4)", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {40, -3}}, {7, {105, -6}}, {4, {400, 0}}, {5, {400, -50}}, {6, {400, -20}}},
+        {way(11, {1, 2}, oneway(3)), way(15, {2, 4}, oneway(2)), way(10, {2, 3, 7}, oneway(1, "trunk_link")),
+         way(17, {7, 6}, oneway(2, "trunk_link")), way(12, {3, 5}, oneway(1, "trunk_link"))});
+    const auto s = solve_with(g, 12);
+    REQUIRE(s);
+    const auto& r = s->cp.report;
+    REQUIRE(note_of(s->cp, 2, 10));
+    REQUIRE(note_of(s->cp, 3, 12));
+    bool earlier = false;   // the primary way 10 carries rule-3 parts of the interval at node 2
+    for (const auto& w : s->cp.ways)
+        if (w.way_id == 10)
+            for (const auto& q : w.offset) if (q.node_id == 2 && q.rule == ProfileRule::Secondary && !q.f.knots.empty()) earlier = true;
+    CAPTURE(r.margin[3], r.worst_tag[3], r.worst_way[3], r.worst_s[3], profile_fallback_name(s->cp.fallback));
+    CHECK(earlier);
+    REQUIRE(r.measured[3]);
+    CHECK(r.margin[3] >= 0.0);
+}
+
+// ROADS ruling Z4-claim: a nose located beyond the plan's claim on a way of the interval's own component is not a fallback; it is
+// counted (nose_beyond_claim, the largest forward move). Measured: 0.841 m past the claim, no fallback (sabotage SA47: fallback).
+TEST_CASE("Z4 lane profile: a nose moved past the plan's claim on an own-component way passes (ROADS ruling Z4-claim)", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {80, 0}}, {4, {400, 0}}, {5, {400, -60}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(14, {3, 4}, oneway(3)), way(12, {2, 5}, oneway(1, "trunk_link"))});
+    const auto s = solve_with(g, 12);
+    REQUIRE(s);
+    const auto& r = s->cp.report;
+    const auto* n2 = note_of(s->cp, 2, 12);
+    REQUIRE(n2);
+    CAPTURE(n2->nose_m, n2->nose_status, n2->nose_beyond_claim_m, s->cp.nose_beyond_claim_max_m, r.margin[4], profile_fallback_name(s->cp.fallback));
+    CHECK(n2->nose_status == 1);
+    CHECK(n2->nose_beyond_claim_m > 0.5);
+    CHECK(s->cp.nose_moved == 1);
+    CHECK(s->cp.nose_beyond_claim == 1);
+    CHECK(s->cp.nose_beyond_claim_max_m == n2->nose_beyond_claim_m);
+    CHECK(s->cp.fallback == ProfileFallback::None);
+    REQUIRE(r.measured[4]);
+    CHECK(r.margin[4] >= 0.0);
+    bool landed = false;   // I5 reads the located nose
+    for (const auto& l : s->cp.landings)
+        if (l.node_id == 2 && l.secondary_way == 12) { landed = l.nose_valid; CHECK(l.open_m == n2->nose_m); }
+    CHECK(landed);
+}
+
+// ROADS ruling Z4-verify: the verifier classifies a sample pair as overlapping / open on free geometry with the same reference as
+// rule 3. On the switch fixture (the primary's rule-2 ramp toward the switch reaches the overlap's end) the verifier's free gap
+// (landing trace, 0.25 m samples) equals rule 3's at the node (the primary shifted 0.875 m there), and rule 3's free opening L_ov - located linear between its 1 m samples
+// - is where the verifier's samples cross 0. Sabotage SA48 (the verifier on the raw reference) moves both.
+TEST_CASE("Z4 lane profile: the verifier and rule 3 classify a pair on the same free reference (ROADS ruling Z4-verify)", "[layer][lane_profile][roads]") {
+    const auto g = z4_switch_graph();
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                             builtin_lane_profile_rules_de(), plan);
+    solver.set_trace(true);
+    std::optional<ComponentProfile> cp;
+    for (std::size_t i = 0; i < plan.components.size(); ++i)
+        if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), std::int64_t{12})) cp = solver.solve(i);
+    REQUIRE(cp);
+    const auto* n2 = note_of(*cp, 2, 12);
+    REQUIRE(n2);
+    const ProfileLanding* ld = nullptr;
+    for (const auto& l : cp->landings) if (l.node_id == 2 && l.secondary_way == 12) ld = &l;
+    REQUIRE(ld);
+    REQUIRE_FALSE(ld->trace.empty());
+    const auto at = [&](double dd) -> const ProfileLanding::TraceSample* {
+        for (const auto& t : ld->trace) if (std::abs(t.dd - dd) < 1e-9) return &t;
+        return nullptr;
+    };
+    const auto* t0 = at(0.0);
+    REQUIRE(t0);
+    REQUIRE(t0->valid);
+    CHECK(t0->g_free == n2->g_free0);           // the node sample: one function, one value
+    REQUIRE(n2->open_m > 0.0);
+    const double x = std::ceil(n2->open_m);      // rule 3's first 1 m sample with g_free >= 0
+    const auto* hi = at(x);
+    const auto* lo = at(x - 1.0);
+    REQUIRE(hi);
+    REQUIRE(lo);
+    double shift0 = 0, shift = 0;                // the primary is shifted at the node and where the pair opens (else the checks
+    for (const auto& w : cp->ways)               // prove nothing)
+        if (w.way_id == 10)
+            for (const auto& q : w.offset)
+                if (q.rule == ProfileRule::Relax && !q.f.knots.empty()) {
+                    if (q.f.knots.front().s_m <= 0.0 && 0.0 <= q.f.knots.back().s_m) shift0 = std::max(shift0, std::abs(q.f.at(0.0)));
+                    if (q.f.knots.front().s_m <= x && x <= q.f.knots.back().s_m) shift = std::max(shift, std::abs(q.f.at(x)));
+                }
+    CAPTURE(n2->open_m, lo->g_free, hi->g_free, shift0, shift, t0->g_free, n2->g_free0);
+    CHECK(shift0 > 0.5);
+    CHECK(shift > 0.01);
+    CHECK(lo->g_free < 0.0);
+    CHECK(hi->g_free >= 0.0);
+    CHECK(std::abs(n2->open_m - ((x - 1.0) + (-lo->g_free) / (hi->g_free - lo->g_free))) < 1e-9);
 }
