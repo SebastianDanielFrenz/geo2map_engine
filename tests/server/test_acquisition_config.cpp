@@ -93,6 +93,8 @@ TEST_CASE("acquisition limits: the shipped file equals the documented defaults",
     CHECK(osm.circuit_open_after_failures == 3);
     CHECK(osm.circuit_open_s == 900);
     CHECK(osm.prefetch_radius_m == 20000);
+    CHECK(osm.import_peak_rss_warn_bytes == 8ll * 1024 * 1024 * 1024);   // [AS] warning threshold, 8 GB
+    CHECK(l.defaults.import_peak_rss_warn_bytes == 0);
     CHECK(osm.max_file_bytes == l.defaults.max_file_bytes);   // not overridden: inherited
 
     // An unknown source id gets the defaults.

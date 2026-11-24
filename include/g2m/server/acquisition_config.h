@@ -34,6 +34,9 @@ struct SourceLimits {
     std::int32_t circuit_open_s = 0;
     std::int64_t directory_cache_bytes = 0;
     std::int32_t prefetch_radius_m = 0;
+    // Peak resident memory of one import of this source above which a measurement tool warns (acquire_smoke). A
+    // warning threshold only, nothing is refused; 0 = none.
+    std::int64_t import_peak_rss_warn_bytes = 0;
     friend bool operator==(const SourceLimits&, const SourceLimits&) = default;
 };
 

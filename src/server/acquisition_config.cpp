@@ -23,7 +23,7 @@ bool read_source_limits(Reader& rd, const json& o, const std::string& path, Sour
                              "max_bytes_per_hour_per_source", "max_bytes_per_day_per_source", "range_merge_gap_bytes",
                              "max_range_bytes", "max_file_bytes", "request_timeout_s", "retry_max_attempts",
                              "retry_base_s", "retry_max_s", "circuit_open_after_failures", "circuit_open_s",
-                             "directory_cache_bytes", "prefetch_radius_m"}) &&
+                             "directory_cache_bytes", "prefetch_radius_m", "import_peak_rss_warn_bytes"}) &&
            rd.integer(o, path, "max_concurrent_requests_per_host", 1, 64, out.max_concurrent_requests_per_host) &&
            rd.integer(o, path, "max_requests_per_second_per_host", 1, 1000, out.max_requests_per_second_per_host) &&
            rd.integer64(o, path, "max_bytes_per_hour_per_source", 1, kPiB, out.max_bytes_per_hour_per_source) &&
@@ -38,7 +38,8 @@ bool read_source_limits(Reader& rd, const json& o, const std::string& path, Sour
            rd.integer(o, path, "circuit_open_after_failures", 1, 1000, out.circuit_open_after_failures) &&
            rd.integer(o, path, "circuit_open_s", 1, 86400, out.circuit_open_s) &&
            rd.integer64(o, path, "directory_cache_bytes", 0, kTiB, out.directory_cache_bytes) &&
-           rd.integer(o, path, "prefetch_radius_m", 0, 200000, out.prefetch_radius_m);
+           rd.integer(o, path, "prefetch_radius_m", 0, 200000, out.prefetch_radius_m) &&
+           rd.integer64(o, path, "import_peak_rss_warn_bytes", 0, kTiB, out.import_peak_rss_warn_bytes);
 }
 
 bool check_source_limits(Reader& rd, const std::string& path, const SourceLimits& s) {

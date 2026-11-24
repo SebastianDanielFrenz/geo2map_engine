@@ -28,9 +28,25 @@
 #include <sstream>
 #include <thread>
 
+#if defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 using namespace g2m;
 
 namespace {
+
+// Peak resident set (working set) of this process in bytes; 0 where unsupported.
+std::uint64_t peak_rss_bytes() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return static_cast<std::uint64_t>(pmc.PeakWorkingSetSize);
+#endif
+    return 0;
+}
 
 // IFetcher wrapper: a hard total-bytes cap and a minimum spacing between requests.
 class Limited final : public IFetcher {
@@ -168,6 +184,11 @@ int main(int argc, char** argv) {
             std::printf("ledger: %zu data tiles, %zu tombstones\n", data, tomb);
         }
         std::printf("frozen: %s\n", (*acq)->frozen() ? "yes" : "no");
+        const std::uint64_t rss = peak_rss_bytes();
+        std::printf("peak RSS %.0f MB\n", static_cast<double>(rss) / 1048576.0);
+        const std::int64_t warn = lim->for_source("osm").import_peak_rss_warn_bytes;
+        if (warn > 0 && rss > static_cast<std::uint64_t>(warn))
+            std::printf("WARNING: peak RSS above import_peak_rss_warn_bytes (%lld)\n", static_cast<long long>(warn));
         return r ? 0 : 1;
     }
 

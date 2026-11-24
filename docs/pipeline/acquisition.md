@@ -410,3 +410,17 @@ the directories (lengths are known before any tile byte moves) and calls `ReadPl
 Tests: `[http][acquisition]` (exact JSON over a real socket, base path, 405 on POST, HEAD, 404 outside the base path, a real
 Server as the source) and `[mapterhorn][status]`. Recorded sabotages: dropping the method check, dropping the first
 progress call.
+
+### Measured: OSM import memory and time (increment 8, live, 2026-11-24)
+
+One live run per extract with `tools/acquire_smoke --source osm` (release build, Windows, one key, whole-extract import, the
+byte cap set just above the file). Peak RSS is the process peak working set.
+
+| Extract | File | Requests | Wall time | Tiles written | Peak RSS |
+|---|---|---|---|---|---|
+| Bremen | 24.3 MB | 4 | 19.3 s | 84 | 462 MB |
+| Hessen (home region) | 331.3 MB | 22 | 429.5 s | 17763 | **11,697 MB** |
+
+Hessen's peak is above the `import_peak_rss_warn_bytes` warning threshold of 8 GiB (`limits.json`, osm block, [AS]; the
+smoke tool prints a WARNING, nothing is refused). Peak memory is roughly 35x the file size at this size, so a larger extract
+(e.g. a country) would need a different import strategy; no change made, owner/coordinator decision.

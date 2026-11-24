@@ -25,7 +25,8 @@
     "circuit_open_after_failures": 5,
     "circuit_open_s": 120,
     "directory_cache_bytes": 268435456,
-    "prefetch_radius_m": 3000
+    "prefetch_radius_m": 3000,
+    "import_peak_rss_warn_bytes": 0
   },
   "sources": {
     "mapterhorn": {},
@@ -39,7 +40,8 @@
       "retry_max_s": 600,
       "circuit_open_after_failures": 3,
       "circuit_open_s": 900,
-      "prefetch_radius_m": 20000
+      "prefetch_radius_m": 20000,
+      "import_peak_rss_warn_bytes": 8589934592
     }
   },
   "pmtiles": {
