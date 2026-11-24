@@ -140,10 +140,11 @@ A key whose tiles are absent, or whose samples are all NoData, gets a ledger tom
 request when repeated). A remote change (412, a 200 to a range request, an ETag or size that differs) freezes the
 source: acquired tiles stay, a known key still answers `AlreadyPresent`, every other key answers `Frozen` with no request.
 
-**HTTP and a TLS proxy.** The acquirer only talks to an `IFetcher`; `http://` URLs work everywhere. While HTTPS is
-terminated by a proxy, set `MapterhornConfig::url_rewrite_from` / `url_rewrite_to` (archive URLs that start with the first
-are fetched from the second; the index URL itself is whatever `sources.json`/overlay says, and `http://` archive URLs are
-accepted). Pins record the URL of the index, not the rewritten one.
+**Transport.** Outbound requests go directly over HTTPS with the built TLS path (verification always on); there is no
+outbound proxy and no URL rewriting (a config that could swap the origin behind a pinned https URL does not exist). The
+acquirer only talks to an `IFetcher`; the fetcher accepts `http://` for the local fixture servers of the tests, but a
+source in `sources.json` must be `https://` (the loader rejects `http://`). The *inbound* side is separate: `g2m::Server`
+speaks plain HTTP and a reverse proxy in front terminates HTTPS for clients.
 
 Tests (`[acquisition][mapterhorn]`, tests/acquire/test_mapterhorn.cpp): an in-memory fetcher double (Range, If-Match,
 ETag, request log) serves a PMTiles v3 archive the test builds itself from lossless WebP Terrarium tiles of a terrain
@@ -160,7 +161,7 @@ by CI) fetches a handful of real keys through the acquirer, under a hard total-b
 (`--max-requests-per-s`, default 2). It refuses to start without `--i-understand-this-uses-the-network`. The User-Agent is
 the limits file's `user_agent` with an empty contact. With `--local-store` the keys are taken from a local source store
 and 20 heights per key are compared with that store's tile; the run prints requests, bytes, time, the pin identity hash
-and the comparison. `--rewrite-from/--rewrite-to` and `--index-url` point it at an `http://` proxy that terminates TLS.
+and the comparison. `--index-url` overrides the index URL (default the shipped Mapterhorn one, over HTTPS).
 
 ## Per-tile identity (increment 5)
 

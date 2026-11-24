@@ -60,13 +60,9 @@ struct MapterhornConfig {
     std::string scope;               // source-store scope the raw tiles go into
     std::string layer;               // "g2m.src.elev.mapterhorn"
     std::uint32_t layer_version = 1;
-    // Archive URLs that start with url_rewrite_from are fetched from url_rewrite_to + the rest (e.g. an http:// proxy that
-    // terminates TLS in front of download.mapterhorn.com). Pins keep the index URL. Empty = no rewrite.
     // The pins this world started with, by archive name (from AcquisitionStore::world_pins, pin source ids are
     // "mapterhorn:<archive name>"): an archive whose identity differs, or whose ETag/size differ, freezes the source.
     std::map<std::string, SourcePin> expected_pins;
-    std::string url_rewrite_from;
-    std::string url_rewrite_to;
     double sampling_margin_m = 8.0;  // box margin so bilinear sampling at the key's edge has all four pixels
 };
 

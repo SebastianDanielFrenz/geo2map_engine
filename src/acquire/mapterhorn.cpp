@@ -144,8 +144,6 @@ struct MapterhornAcquirer::Impl {
         Open o;
         RangeSourceConfig rc;
         rc.url = a.url;
-        if (!cfg.url_rewrite_from.empty() && rc.url.rfind(cfg.url_rewrite_from, 0) == 0)
-            rc.url = cfg.url_rewrite_to + rc.url.substr(cfg.url_rewrite_from.size());
         rc.user_agent = cfg.limits.user_agent_header();
         rc.timeout_s = static_cast<std::uint32_t>(lim.request_timeout_s);
         rc.max_range_bytes = static_cast<std::uint64_t>(lim.max_range_bytes);

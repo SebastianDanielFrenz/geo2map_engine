@@ -176,7 +176,6 @@ public:
 const char* kIndexUrl = "http://source.test/download_urls.json";
 const char* kAttrUrl = "http://source.test/attribution.json";
 const char* kArchiveUrl = "https://download.test/region.pmtiles";   // as the index names it
-const char* kArchiveHttp = "http://proxy.test/download.test/region.pmtiles";   // where the proxy serves it
 
 TileKey home_key(int dx = 0, int dy = 0) {
     const geo::Utm utm;
@@ -206,7 +205,7 @@ struct Rig {
             << R"(,"min_lon":8.0,"min_lat":49.5,"max_lon":9.0,"max_lat":50.5,"min_zoom":0,"max_zoom":)" << kZoom << "}]}";
         fake.put(kIndexUrl, idx.str(), "\"idx\"");
         fake.put(kAttrUrl, "[]", "\"att\"");
-        fake.put(kArchiveHttp, archive, "\"arch-1\"");
+        fake.put(kArchiveUrl, archive, "\"arch-1\"");
 
         auto lim = load_acquisition_limits(read_bytes(std::filesystem::path(G2M_SOURCE_DIR) / "data" / "acquisition" / "limits.json"));
         REQUIRE(lim.ok());
@@ -220,8 +219,6 @@ struct Rig {
         cfg.source.raw_layer = "g2m.src.elev.mapterhorn";
         cfg.scope = "world";
         cfg.layer = "g2m.src.elev.mapterhorn";
-        cfg.url_rewrite_from = "https://download.test/";
-        cfg.url_rewrite_to = "http://proxy.test/download.test/";
 
         AcquisitionStoreConfig sc;
         sc.dir = dir / "acq";
@@ -310,7 +307,7 @@ TEST_CASE("mapterhorn: a key is built from byte ranges, heights match the analyt
     // The first read (header + root window) learns the ETag; every later one sends it.
     std::size_t range_reads = 0, with_if_match = 0;
     for (const auto& s : rig.fake.seen)
-        if (s.url == kArchiveHttp) {
+        if (s.url == kArchiveUrl) {
             CHECK(s.range);
             ++range_reads;
             if (s.if_match.empty()) continue;
@@ -369,7 +366,7 @@ TEST_CASE("mapterhorn: a changed archive freezes the source; acquired tiles stay
     REQUIRE(*a->acquire(k1, 2000) == AcquireOutcome::Imported);
     const auto kept = (*rig.raw->get(TileAddress{rig.cfg.scope, rig.cfg.layer, k1}))->container();
 
-    rig.fake.set_etag(kArchiveHttp, "\"arch-2\"");   // the remote archive was replaced
+    rig.fake.set_etag(kArchiveUrl, "\"arch-2\"");   // the remote archive was replaced
     const TileKey k2 = home_key(1, 0);
     auto r = a->acquire(k2, 3000);
     REQUIRE(r.ok());
@@ -399,7 +396,7 @@ TEST_CASE("mapterhorn: a freeze is recorded, survives a restart, and leaves the 
     auto id = rig.store->seal_world(w->id);
     REQUIRE(id.ok());
 
-    rig.fake.set_etag(kArchiveHttp, "\"arch-2\"");
+    rig.fake.set_etag(kArchiveUrl, "\"arch-2\"");
     REQUIRE(*a->acquire(home_key(1, 0), 3000) == AcquireOutcome::Frozen);
     auto ev = rig.store->source_events("mapterhorn");
     REQUIRE(ev.ok());
@@ -435,12 +432,12 @@ TEST_CASE("mapterhorn: an archive that no longer matches the world's pin freezes
         auto a = rig.acquirer();
         REQUIRE(*a->acquire(home_key(1, 0), 3000) == AcquireOutcome::Imported);   // same archive: fine, validators sent from the first read
         for (std::size_t i = seen_before; i < rig.fake.seen.size(); ++i)
-            if (rig.fake.seen[i].url == kArchiveHttp) CHECK_FALSE(rig.fake.seen[i].if_match.empty());   // even the first read carried If-Match
+            if (rig.fake.seen[i].url == kArchiveUrl) CHECK_FALSE(rig.fake.seen[i].if_match.empty());   // even the first read carried If-Match
     }
     // the archive is rebuilt behind the same URL, the same ETag and size (validators that do not change): only the identity
     // (header + root directory + metadata) notices; here the header's maximum zoom differs
     const int cx = static_cast<int>(std::floor(gx_of(kLon) / kTile)), cy = static_cast<int>(std::floor(gy_of(kLat) / kTile));
-    rig.fake.put(kArchiveHttp, build_archive(cx - 1, cx + 1, cy - 1, cy + 1, rig.terrain, kZoom + 1), "\"arch-1\"");
+    rig.fake.put(kArchiveUrl, build_archive(cx - 1, cx + 1, cy - 1, cy + 1, rig.terrain, kZoom + 1), "\"arch-1\"");
     auto a = rig.acquirer();
     auto r = a->acquire(home_key(0, 1), 5000);
     REQUIRE(r.ok());
@@ -458,7 +455,7 @@ struct Flaky final : IFetcher {
     int archive_calls = 0;
     Flaky(IFetcher& i, int n, int s) : inner(i), fail_first(n), status(s) {}
     Result<FetchResponse> fetch(const FetchRequest& r) override {
-        if (r.url == kArchiveHttp && archive_calls++ < fail_first) {
+        if (r.url == kArchiveUrl && archive_calls++ < fail_first) {
             FetchResponse x;
             x.http_status = status;
             x.retry_after_s = 3;

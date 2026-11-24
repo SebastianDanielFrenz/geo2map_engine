@@ -297,10 +297,7 @@ TEST_CASE("acquisition sources: rejections", "[server][acquisition]") {
     // Not JSON.
     const std::string bad = "[";
     CHECK_FALSE(load_acquisition_sources(as_bytes(bad)).ok());
-    // A local http URL is allowed (fixture servers).
-    {
-        json j = base;
-        j["sources"][0]["index_url"] = "http://127.0.0.1:8080/download_urls.json";
-        CHECK(load(j).ok());
-    }
+    // A source must be https: plain http is refused in the data file (index and attribution URL alike).
+    rejects([](json& j) { j["sources"][0]["index_url"] = "http://download.mapterhorn.com/download_urls.json"; }, "invalid URL");
+    rejects([](json& j) { j["sources"][0]["attribution_url"] = "http://download.mapterhorn.com/attribution.json"; }, "invalid URL");
 }

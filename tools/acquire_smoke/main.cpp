@@ -1,7 +1,7 @@
 // g2m_acquire_smoke - ONE manual live run of the Mapterhorn acquirer (docs/pipeline/acquisition.md "Live smoke run").
 //
 //   g2m_acquire_smoke --i-understand-this-uses-the-network --out DIR --limits data/acquisition/limits.json
-//       [--index-url U] [--attribution-url U] [--rewrite-from P --rewrite-to Q]   (HTTP proxy in front of https)
+//       [--index-url U] [--attribution-url U]
 //       [--max-total-bytes 52428800] [--max-requests-per-s 2] [--keys N]
 //       [--local-store DIR --local-scope S --local-layer L]  keys are taken from that store (level 2), heights compared
 //       [--lon L --lat B]                                    else N keys around this point
@@ -128,8 +128,6 @@ int main(int argc, char** argv) {
     cfg.source.raw_layer = "g2m.src.elev.mapterhorn";
     cfg.scope = "smoke";
     cfg.layer = "g2m.src.elev.mapterhorn";
-    cfg.url_rewrite_from = get("rewrite-from", "");
-    cfg.url_rewrite_to = get("rewrite-to", "");
 
     std::vector<TileKey> keys;
     std::unique_ptr<TileStore> local;

@@ -48,8 +48,10 @@ bool check_source_limits(Reader& rd, const std::string& path, const SourceLimits
     return true;
 }
 
+// A source in sources.json is fetched from the open internet: https only (verification is always on). Plain http is
+// accepted by the fetcher for local fixture servers, never by the data file.
 bool valid_url(const std::string& u) {
-    const bool scheme = u.rfind("https://", 0) == 0 || u.rfind("http://", 0) == 0;
+    const bool scheme = u.rfind("https://", 0) == 0;
     return scheme && u.size() > 8 && u.size() <= 512 && printable_ascii(u) && u.find(' ') == std::string::npos;
 }
 
