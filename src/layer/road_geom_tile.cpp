@@ -391,8 +391,12 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
 }
 Result<void> validate_road_geom_tile(const RoadGeomTile& tile) {
     const auto graph_valid = validate_road_graph_tile(tile.source); if (!graph_valid) return graph_valid.error();
-    if (tile.encoding != kRoadGeomEncoding && tile.encoding != kRoadGeomEncodingUnderpass && tile.encoding != kRoadGeomEncodingTunnels &&
-        tile.encoding != kRoadGeomEncodingJunctions && tile.encoding != kRoadGeomEncodingPrevious && tile.encoding != kRoadGeomEncodingLegacy) return invalid("encoding");
+    if (tile.encoding != kRoadGeomEncodingLaneSurfaces && tile.encoding != kRoadGeomEncoding && tile.encoding != kRoadGeomEncodingUnderpass &&
+        tile.encoding != kRoadGeomEncodingTunnels && tile.encoding != kRoadGeomEncodingJunctions && tile.encoding != kRoadGeomEncodingPrevious &&
+        tile.encoding != kRoadGeomEncodingLegacy) return invalid("encoding");
+    if (tile.encoding == kRoadGeomEncodingLaneSurfaces) {
+        const auto lanes = validate_lane_surface_section(tile.lane_surfaces, lane_surface_shapes(tile)); if (!lanes) return lanes.error();
+    } else if (tile.lane_surfaces != LaneSurfaceSection{}) return invalid("lane surfaces before encoding 11");
     // `current`: encodings 10 to 7 (junctions, furniture, provenance); provenance 4 (TunnelFloor) only in 10 to 8;
     // underpass decks only in 10 and 9.
     const bool legacy = tile.encoding == kRoadGeomEncodingLegacy, with_decks = has_underpass_section(tile.encoding),
@@ -510,9 +514,11 @@ Result<void> validate_road_geom_tile(const RoadGeomTile& tile) {
     return validate_underpasses(tile);
 }
 Result<TileBody> encode_road_geom(const RoadGeomTile& tile) {
-    if (tile.encoding != kRoadGeomEncoding && tile.encoding != kRoadGeomEncodingUnderpass && tile.encoding != kRoadGeomEncodingTunnels &&
-        tile.encoding != kRoadGeomEncodingJunctions && tile.encoding != kRoadGeomEncodingPrevious)
-        return make_error(ErrorCode::InvalidArgument, "roads.geom: only encodings 10, 9, 8, 7 and 6 are written");
+    if (tile.encoding != kRoadGeomEncodingLaneSurfaces && tile.encoding != kRoadGeomEncoding && tile.encoding != kRoadGeomEncodingUnderpass &&
+        tile.encoding != kRoadGeomEncodingTunnels && tile.encoding != kRoadGeomEncodingJunctions && tile.encoding != kRoadGeomEncodingPrevious)
+        return make_error(ErrorCode::InvalidArgument, "roads.geom: only encodings 11, 10, 9, 8, 7 and 6 are written");
+    if (tile.encoding != kRoadGeomEncodingLaneSurfaces && tile.lane_surfaces != LaneSurfaceSection{})
+        return make_error(ErrorCode::InvalidArgument, "roads.geom: lane surfaces need encoding 11");
     if (tile.encoding == kRoadGeomEncodingJunctions) for (const auto& o : tile.origins) if (o.provenance == ProfileProvenance::TunnelFloor)
         return make_error(ErrorCode::InvalidArgument, "roads.geom: encoding 7 cannot carry a tunnel floor");
     if (tile.encoding == kRoadGeomEncodingPrevious) for (const auto& o : tile.origins) if (o.provenance != ProfileProvenance::Strict)
@@ -625,17 +631,23 @@ Result<TileBody> encode_road_geom(const RoadGeomTile& tile) {
     }
     if (dw.size() > kMaxSectionRawSize) return make_error(ErrorCode::LimitExceeded, "roads.geom: underpass budget");
     body.sections.push_back({8, SectionCodec::Zstd, dw.take()});
+    if (tile.encoding != kRoadGeomEncodingLaneSurfaces) return body;
+    // Section 9 (encoding 11, R5): the served lane surfaces (road_lane_surface.h).
+    auto lanes = encode_lane_surface_section(tile.lane_surfaces, lane_surface_shapes(tile)); if (!lanes) return lanes.error();
+    if (lanes->size() > kMaxSectionRawSize) return make_error(ErrorCode::LimitExceeded, "roads.geom: lane surface budget");
+    body.sections.push_back({9, SectionCodec::Zstd, std::move(*lanes)});
     return body;
 }
 Result<RoadGeomTile> decode_road_geom(const TileBody& body) {
-    if ((body.encoding != kRoadGeomEncoding && body.encoding != kRoadGeomEncodingUnderpass && body.encoding != kRoadGeomEncodingTunnels &&
+    if ((body.encoding != kRoadGeomEncodingLaneSurfaces && body.encoding != kRoadGeomEncoding && body.encoding != kRoadGeomEncodingUnderpass && body.encoding != kRoadGeomEncodingTunnels &&
          body.encoding != kRoadGeomEncodingJunctions && body.encoding != kRoadGeomEncodingPrevious && body.encoding != kRoadGeomEncodingLegacy) ||
         body.encoding_version != 1)
         return make_error(ErrorCode::Unsupported, "roads.geom: encoding/version");
     const bool legacy = body.encoding == kRoadGeomEncodingLegacy, with_decks = has_underpass_section(body.encoding),
         current = with_decks || body.encoding == kRoadGeomEncodingTunnels || body.encoding == kRoadGeomEncodingJunctions;
     const unsigned max_provenance = with_decks || body.encoding == kRoadGeomEncodingTunnels ? 4 : 3;
-    const std::size_t section_count = legacy ? 2 : with_decks ? 8 : current ? 7 : 4;
+    const bool with_lanes = body.encoding == kRoadGeomEncodingLaneSurfaces;
+    const std::size_t section_count = legacy ? 2 : with_lanes ? 9 : with_decks ? 8 : current ? 7 : 4;
     if (body.sections.size() != section_count) return invalid("sections");
     for (std::size_t i = 0; i < section_count; ++i) if (body.sections[i].type != i + 1) return invalid("sections");
     for (const auto& section : body.sections) if (section.data.size() > kMaxSectionRawSize) return invalid("section size");
@@ -826,6 +838,18 @@ Result<RoadGeomTile> decode_road_geom(const TileBody& body) {
         }
         if (!dr.at_end()) return invalid("truncated or trailing underpass bytes");
     }
+    if (with_lanes) {
+        auto lanes = decode_lane_surface_section(body.sections[8].data, lane_surface_shapes(tile)); if (!lanes) return lanes.error();
+        tile.lane_surfaces = std::move(*lanes);
+    }
     const auto valid = validate_road_geom_tile(tile); if (!valid) return valid.error(); return tile;
+}
+std::vector<LaneSurfaceEntryShape> lane_surface_shapes(const RoadGeomTile& tile) {
+    std::vector<LaneSurfaceEntryShape> out; out.reserve(tile.entries.size());
+    for (const auto& e : tile.entries)
+        out.push_back(e.cross_section && e.profile
+            ? LaneSurfaceEntryShape{e.cross_section->bands.size(), std::llround(e.profile->reference.length_m * 1000.0)}
+            : LaneSurfaceEntryShape{});
+    return out;
 }
 }

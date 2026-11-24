@@ -1,4 +1,4 @@
-# g2m.roads.geom encoding 10 / version 1
+# g2m.roads.geom encoding 10 / version 1 (encoding 11: section 9)
 
 Level-2 baked geometry, explicitly selected. Complete original topology and
 midpoint ownership are retained. Every canonical graph stretch has exactly
@@ -209,6 +209,70 @@ ascending by entry and, within one entry, disjoint and ascending by station
 rejected by the writer. The profile of the entry over the deck is the masked
 fit (D54); a consumer builds the deck mesh and collider from that profile and
 leaves the terrain under it uncarved by the upper road (D58).
+
+## Section 9: lane surfaces (encoding 11, not yet written by the deriver)
+
+Encoding 11 (street fidelity P3 layer 5, phase R5, design
+`docs/street_fidelity/p3_lane_surface_design.md` 2.7, vault G2M-037) is encoding
+10 plus section 9. Sections 1-8 are byte-identical to encoding 10's. The decoder
+requires exactly sections 1 to 9 for encoding 11. Encoding 10 and older reject
+a tile with lane surfaces, and an encoding-10 decoder rejects 11. As of R5 part 1
+only the codec exists: the deriver still writes 10 (goldens unchanged).
+
+All values are integers: stations, values and lengths in mm, Hermite slopes in
+nm/m. The solver truncates its slopes to 1e-9 m/m, so the slopes are stored
+exactly.
+
+Layout:
+- `varint component_count`, then per component `svarint id` (a delta from the
+  previous id, starting at 0) and `u8 fallback` (`ProfileFallback`; 0 = none).
+- `varint entry_count`. It must equal section 1's entry count.
+- Per entry, `u8 kind`:
+  - 0: no record. Section 3's cross-section serves the entry (a fallback
+    component, or a way with no linked end).
+  - 1: a lane-profile record:
+    - `svarint component`;
+    - the offset parts;
+    - the width parts of each band of the entry's section-3 cross-section;
+    - `varint open_count`, then per open interval: `u8 side` (1 left),
+      `varint from_mm`, `varint length_mm`, `varint node_count`, `svarint`
+      nodes;
+    - `varint boundary_count`, then per interior boundary: `u16 boundary`,
+      `varint run_count`, then per run `varint length_mm`, `u8 MarkingKind`.
+- Parts: `varint part_count`, then per part:
+  - `u8 flags`: bit 0 = Hermite (else step), bit 1 = secondary rule, bit 2 = taper;
+  - `svarint node`;
+  - `varint knot_count`;
+  - per knot: `varint ds_mm` (a delta from the previous station, starting at 0),
+    `svarint v_mm`, and `svarint slope_nm_per_m` for a Hermite part only.
+- `varint gore_count`, then per gore: `svarint node`, `svarint secondary_way`,
+  `u8 hatched`, `varint widest_mm`, `varint vertex_count`, and the vertices as
+  `svarint` x/y deltas in world mm, starting at (0, 0).
+
+Validation (hard errors, `tests/layer/test_road_lane_surface.cpp` LS3):
+- Knots:
+  - 1..256 per part, strictly ascending in [0, round(length)];
+  - |value| <= 100 m;
+  - no slope on a step part.
+- Parts: at most 64 per function.
+- Bands: a record has exactly one width function per band, and only an entry
+  with a cross-section and a profile may carry one.
+- Open intervals:
+  - at most 64, each with 0 <= from < to <= length;
+  - 1..16 nodes per interval, ascending and unique;
+  - ascending by (side, from) and non-overlapping per side.
+- Boundaries:
+  - interior (1..bands-1), ascending and unique;
+  - runs: length > 0, a valid kind, neighbours differ, lengths sum to the
+    entry's length in mm.
+- Components: a record's component is listed with fallback 0; the component
+  list is ascending and unique.
+- Gores: 3..512 vertices, widest >= 0, ascending and unique by (node,
+  secondary way).
+- The section has no trailing bytes.
+
+`lane_part_function` evaluates a stored part as the solver's `KnotFunction`, and
+`lane_part_record` converts a solved part.
 
 ## Junction, furniture and provenance validation (encoding 7)
 

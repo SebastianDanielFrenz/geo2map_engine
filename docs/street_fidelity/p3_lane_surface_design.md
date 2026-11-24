@@ -734,6 +734,55 @@ Evolution of the entry, not a new product:
   sides, and fills gore areas. racing_game reads encoding 11 through the same g2m::world ribbon product; its own
   change is the pin and any shader flag that goes away.
 
+- **R5 part 1 (codec):** section 9 of encoding 11 is written and read by `road_lane_surface.h/.cpp`. Its byte layout
+  is in `docs/formats/road_geom.md` section 9. An entry is kind 0 (section 3 serves it) or kind 1 (a lane-profile
+  record). All values are integers: mm, and Hermite slopes in nm/m (exact). Per tile the section adds gores and the
+  touched components with their fallback. The deriver does not write it yet (switch off, goldens unchanged).
+
+### 2.8 Known R3 limitations (parked by ROADS, 2026-11-24)
+
+1. **The bend at B8 (way 697211523).** Rule 3 turns the secondary's heading back over the transition way: it overshoots
+   and comes back.
+
+   Three attempts were made, all rejected:
+
+   | run | fm | failing | I1 | I2 | I3 | I4 | I5 | knots | length | plan | shear | turn-back on 697211523 |
+   |---|---|---|---|---|---|---|---|---|---|---|---|---|
+   | baseline 3e36e3d | 695 | 28 | 4 | 0 | 0 | 8 | 7 | 1 | 2 | 2 | 4 | 1.36 m |
+   | AC1: a single monotone blend in place of the two compressed relax parts | - | - | - | - | - | - | - | - | - | - | - | earlier and further (turns back at +15.5 vs +21 solved, free +25; peak slope 0.0736 vs linear 0.0491) |
+   | AC2 | 695 | 32 | 5 | 0 | 3 | 8 | 7 | 1 | 2 | 2 | 4 | - |
+   | AC2b | 695 | 40 | 4 | 14 | 0 | 7 | 6 | 1 | 2 | 2 | 4 | 2.73 m |
+
+   - AC1 was measured on the way alone, with no region census. Its premise was that the reversal comes from the
+     compressed relax pair. It does not: the free OSM line already turns back, as an arc of about 1.2 m against the two
+     straight lines.
+   - In the region, 74 (component, way) pairs carry compressed rule-2 relax parts at both ends:
+     - 31 have opposite signs (16 of them in fm components);
+     - 43 have the same sign, i.e. a bulge (25 in fm components).
+   - AC2 added a new I1 (component 251192132) and 3 I3 cases.
+   - AC2b failed on 14 I2 group edges.
+
+   **Finding:** the short way's own OSM line is 1.4-1.7 m off the neighbours' line (vertices -5.29 / -3.54 / -3.89 m
+   from line A). So offset-only rules either move the long ways (3e36e3d) or double the turn-back (AC2b, 2.73 m). A
+   later fix would have to change the reference line of transition ways, not their offsets.
+
+2. **Bend overlay, component 507508 (I5).**
+   - Ways: 155798153, 155798158, 23712061 (the bend's red piece), 248251648, 589699372, 8602229.
+   - The failure is at the fork at node 771738173 (primary 248251648, secondary 4811557).
+   - At the located nose (16.12 m) the solved gap is 5.10 m. The free gap there is 3.006 m with no primary shift, so
+     the secondary is pushed 2.10 m outward.
+   - The I5 margin is -0.603 against the 4.5 m upper bound. This is the same kind of case as the three accepted I5
+     cases listed under rule 3 ("Known and accepted for now"). It was I5 at baseline and passed only incidentally under AC2b.
+
+3. **Pre-nose bulges.** The gap rises before the nose and falls again:
+
+   | component | secondary way | node | station | gap |
+   |---|---|---|---|---|
+   | 33432515 | 2700636792 | 1076986938 | 47.254 m | 1.807 m |
+   | 392776649 | 392776649 | 34248410 | 4.000 m | 0.472 m |
+   | 482636 | 2053307537 | 1272524460 | 6.000 m | 0.259 m |
+   | 601576693 | 601576693 | 396813644 | 6.000 m | 0.257 m |
+
 ## 3. What stays, what goes
 
 Stays: road graph, reference fitting, profiles / completion / DEM, bridges, tunnels, underpasses, structures, the

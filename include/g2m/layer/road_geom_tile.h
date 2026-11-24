@@ -3,6 +3,7 @@
 #include "g2m/layer/road_cross_section.h"
 #include "g2m/layer/road_profile.h"
 #include "g2m/layer/road_geom_records.h"
+#include "g2m/layer/road_lane_surface.h"
 #include <optional>
 namespace g2m {
 inline constexpr std::string_view kRoadGeomLayer = "g2m.roads.geom";
@@ -10,6 +11,9 @@ inline constexpr std::string_view kRoadGeomLayer = "g2m.roads.geom";
 // (Landing) in the cross-section joins and JunctionDecline 6 (MergeLane) in section 5, so an encoding-9 decoder rejects
 // such a tile. The deriver writes 10.
 inline constexpr std::uint16_t kRoadGeomEncoding = 10;
+// Encoding 11 (street fidelity P3 phase R5, design 2.7, G2M-037): encoding 10 plus section 9, the served lane surfaces
+// (road_lane_surface.h). Not written by the deriver yet: only when RoadGeomTile::encoding asks for it (R5, behind a switch).
+inline constexpr std::uint16_t kRoadGeomEncodingLaneSurfaces = 11;
 // Encoding 9 (underpass decks, decisions D53-D58): encoding 8 plus section 8, the underpass deck spans of ground
 // stretches over a lower road in a DEM cutting (RoadGeomTile::underpasses). Still decoded, and written when
 // RoadGeomTile::encoding asks for it.
@@ -28,8 +32,8 @@ inline constexpr std::uint16_t kRoadGeomEncodingJunctions = 7;
 inline constexpr std::uint16_t kRoadGeomEncodingPrevious = 6;
 // The previous body format (profiles only, no cross-sections); still decoded, never written.
 inline constexpr std::uint16_t kRoadGeomEncodingLegacy = 5;
-// The encodings that carry section 8 (the underpass decks): 9 and 10.
-inline constexpr bool has_underpass_section(std::uint16_t encoding) { return encoding == kRoadGeomEncoding || encoding == kRoadGeomEncodingUnderpass; }
+// The encodings that carry section 8 (the underpass decks): 9, 10 and 11.
+inline constexpr bool has_underpass_section(std::uint16_t encoding) { return encoding == kRoadGeomEncoding || encoding == kRoadGeomEncodingUnderpass || encoding == kRoadGeomEncodingLaneSurfaces; }
 struct RoadGeomEntry {
     std::int64_t way_id = 0;
     RoadStretch stretch;
@@ -225,7 +229,12 @@ struct RoadGeomTile {
     std::vector<RoadFurniture> furniture;
     // Encoding 9 (D53-D58): underpass deck spans, sorted by (entry_index, start_m), non-overlapping per entry.
     std::vector<RoadUnderpass> underpasses;
+    // Encoding 11 (R5): section 9, parallel to entries. Empty (no entries, gores or components) for every other encoding.
+    LaneSurfaceSection lane_surfaces;
 };
+// The per-entry shape section 9 is checked against: band count of the entry's cross-section (0 without one) and its reference
+// length in mm.
+std::vector<LaneSurfaceEntryShape> lane_surface_shapes(const RoadGeomTile& tile);
 // Feature shape (owner decision Q2: representable on the 1 m grid). Every carved feature is a plateau with two C1
 // smooth-step ramps (road_smooth_step), at least kFeatureMinRampMm per side, so the narrowest carved feature is 2 m
 // long. Bump, MiniBumps, RumbleStrip, Cushion, Dip and Hump have no plateau: ramp = half the length. A Table ramps
