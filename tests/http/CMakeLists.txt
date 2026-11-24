@@ -6,6 +6,7 @@
 add_executable(g2m_http_tests
   test_http_wire.cpp
   test_http_server.cpp
+  test_http_fetcher.cpp
 )
 target_include_directories(g2m_http_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/tests/server
                                                   ${PROJECT_SOURCE_DIR}/tests/support)

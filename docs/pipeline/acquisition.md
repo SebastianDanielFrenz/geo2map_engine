@@ -22,7 +22,7 @@ flowchart LR
   D --> F[raw tile, pinned]
 ```
 
-Status of the boxes: only the configuration files below exist (increment 0).
+Status of the boxes: the configuration files (increment 0) and the HTTP fetcher (increment 1, http only) exist.
 
 ## Data files (increment 0)
 
@@ -55,6 +55,17 @@ Geofabrik `index-v1.json`), `coverage` (`global` in this version), `raw_layer`, 
 `attribution_url` and `max_zoom` (16); OSM `halo_m` (2000) and `epoch_rule` (`latest_january_first`: one world-wide
 epoch on the newest 1 January extract, a new epoch is an operator action and a new world id). Changing this file changes
 which tiles can be acquired, not the bytes of tiles already acquired.
+
+## Fetcher (increment 1)
+
+`IFetcher` (`g2m/server/fetcher.h`) gained optional request fields (`range`, `if_match`, `user_agent`, `timeout_s`,
+`max_body_bytes`) and response fields (`etag`, `last_modified`, `content_length`, `range_start`/`range_total` from
+`Content-Range`); a plain `FetchRequest{url}` behaves as before. `g2m::http::make_http_fetcher`
+(`g2m/http/http_fetcher.h`, cpp-httplib) implements it over **plain http://**: every HTTP status is a response (412,
+416, 429, 503 included, `Retry-After` read in seconds only), a truncated body, a timeout, a refused connection and a
+body over the cap are errors by value, redirects are not followed. `https://` answers `Unsupported`: the TLS transport
+for the real sources (libcurl or another stack) is still to be decided, because WSL has no OpenSSL development
+headers. Tests: `tests/http/test_http_fetcher.cpp` against a local fixture server, no outside network.
 
 ## Rules that apply to every increment
 

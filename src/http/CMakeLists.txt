@@ -5,6 +5,7 @@
 add_library(g2m_http STATIC
   http_wire.cpp
   http_transport.cpp
+  http_fetcher.cpp
   http_server.cpp
 )
 target_include_directories(g2m_http PUBLIC ${PROJECT_SOURCE_DIR}/include)
