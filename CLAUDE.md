@@ -36,6 +36,7 @@ geo2map_engine/
   CLAUDE.md, README.md, PLAN.md, LICENSE, THIRD_PARTY_NOTICES.md
   cmake/deps_core.cmake               FetchContent for zstd / SQLite / nlohmann_json (G1a; pins in its header table)
   cmake/deps_http.cmake               FetchContent for cpp-httplib (G6; only with G2M_BUILD_HTTP; pin in its header table)
+  cmake/deps_webp.cmake               FetchContent for libwebp (Mapterhorn WebP tile decode, g2m_acquire; pin in its header table)
   cmake/deps_tls.cmake                FetchContent for libcurl + mbedTLS (https fetcher, acquisition; only with G2M_BUILD_HTTP; pins in its header table)
   include/g2m/core/                   public API of g2m_core (no third-party types)
     result.h                          Result<T> / Result<void>, Error{code, message}, ErrorCode, make_error (no exceptions)
@@ -105,7 +106,7 @@ geo2map_engine/
   src/core/                           implementation (mirrors include/); det_math.cpp forwards g2m::det -> g2m::musl
   src/layer/                          g2m_layers implementation; zstd_codec.h/.cpp (INTERNAL: pinned zstd), georef_io.h
                                       (INTERNAL: georef block)
-  src/server/                         g2m_server: tile_store.cpp, protocol.cpp, server.cpp (+ src/acquire/: g2m_acquire, PMTiles v3 range reader pmtiles.cpp + FetcherRangeSource range_source.cpp, tests/acquire [acquire][pmtiles], fixtures testdata/pmtiles via tools/pmtiles_fixture_gen.py; src/http/http_fetcher.cpp: plain-HTTP IFetcher), acquisition_config.cpp (on-demand acquisition data files: data/acquisition/limits.json + sources.json loaders with local overlay, include/g2m/server/acquisition_config.h, docs/pipeline/acquisition.md, tests [acquisition])
+  src/server/                         g2m_server: tile_store.cpp, protocol.cpp, server.cpp (+ src/acquire/: g2m_acquire, PMTiles v3 range reader pmtiles.cpp + FetcherRangeSource range_source.cpp, mapterhorn.cpp (Mapterhorn acquirer: key -> archive -> ranges -> WebP/Terrarium -> src.elev raw tile, freeze on remote change), webp_decode.cpp, tests/acquire [acquire][pmtiles][acquisition][mapterhorn], fixtures testdata/pmtiles via tools/pmtiles_fixture_gen.py; src/http/http_fetcher.cpp: plain-HTTP IFetcher), acquisition_config.cpp (on-demand acquisition data files: data/acquisition/limits.json + sources.json loaders with local overlay, include/g2m/server/acquisition_config.h, docs/pipeline/acquisition.md, tests [acquisition])
   src/client/                         g2m_client: cache.cpp
   include/g2m/http/                   public API of g2m_http (G6; no httplib type; binding spec docs/protocol/README.md)
     http_wire.h                       the pure HTTP mapping of protocol v1: request_target/request_headers and
@@ -755,6 +756,7 @@ end of `CMakeLists.txt`):
 | libosmium | `v2.23.1` | `g2m_decode`: OSM PBF parsing (`src/decode/osm/`) |
 | cpp-httplib | `v0.58.0` (git commit `4f3f9ef1`) | `g2m_http` only (PRIVATE, header-only, no TLS/zlib), `G2M_BUILD_HTTP` |
 | libcurl | `curl-8_23_0` (git commit `4c24dd7b`) | `g2m_http` only (PRIVATE, static, HTTP/HTTPS only): the `https://` path of the fetcher, `cmake/deps_tls.cmake`; Schannel on Windows |
+| libwebp | `v1.6.0` (git commit `4fa21912`) | `g2m_acquire` only (PRIVATE, static, decoder; the encoder only in tests): Mapterhorn WebP tiles, `cmake/deps_webp.cmake` |
 | mbedTLS | `mbedtls-3.6.8` (git commit `82e69999`, `framework` submodule) | libcurl's TLS backend on non-Windows only (`cmake/deps_tls.cmake`) |
 
 ## Presets

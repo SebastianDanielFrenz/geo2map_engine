@@ -4,9 +4,11 @@
 add_library(g2m_acquire STATIC
   pmtiles.cpp
   range_source.cpp
+  webp_decode.cpp
+  mapterhorn.cpp
 )
 target_include_directories(g2m_acquire PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(g2m_acquire
-  PUBLIC  g2m_server
-  PRIVATE libdeflate::libdeflate_static g2m_dep_json g2m_warnings g2m_options
+  PUBLIC  g2m_server g2m_decode
+  PRIVATE libdeflate::libdeflate_static webp g2m_dep_json g2m_warnings g2m_options
 )

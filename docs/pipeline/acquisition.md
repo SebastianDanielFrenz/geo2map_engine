@@ -122,3 +122,32 @@ not followed and only the https scheme is allowed on that path. Test (`[tls]`, t
 once its certificate is named as the CA, refused again for a bundle that is not its certificate; a CA-signed leaf whose
 SAN names only `wrong.test` is refused for the host name `localhost`, a leaf naming `localhost` is accepted; the test skips with a
 message where no Python is on the path.
+
+## Mapterhorn acquirer (increment 4)
+
+`MapterhornAcquirer` (`g2m/acquire/mapterhorn.h`) builds one level-2 key of the raw layer `g2m.src.elev.mapterhorn` on
+demand. Per key: the key's lon/lat box (grown by `sampling_margin_m`, 8 m, so bilinear sampling at the edge has all four
+pixels) picks an archive from `download_urls.json` (among archives that contain the box and have `min_zoom` at or below
+the cap, the deepest usable zoom `min(cap, max_zoom)`; ties: smaller file, then name; the cap is the source's `max_zoom`
+in sources.json, 16). The Web Mercator tiles of that zoom covering the box are mapped to PMTiles ids and read as merged
+byte ranges (`range_merge_gap_bytes`, `max_range_bytes` from limits.json), every read after the first with `If-Match`
+carrying the pinned ETag. The stored WebP bytes are kept as origin blobs, decoded (libwebp, size and pixel limits),
+turned into heights (Terrarium: `R*256 + G + B/256 - 32768`), reprojected bilinearly onto the key's 1 m cell-registered
+UTM raster (`TerrariumDem`), and written as an `src.elev` body; the tile header lists the blob hashes and the pin
+identity as inputs. The archive pin is `mapterhorn:<archive name>` (identity = SHA-256 over the 127 header bytes, root
+directory and metadata as stored). `download_urls.json` and `attribution.json` are stored as origin blobs at creation.
+A key whose tiles are absent, or whose samples are all NoData, gets a ledger tombstone (`NoData`, definitive, no
+request when repeated). A remote change (412, a 200 to a range request, an ETag or size that differs) freezes the
+source: acquired tiles stay, a known key still answers `AlreadyPresent`, every other key answers `Frozen` with no request.
+
+**HTTP and a TLS proxy.** The acquirer only talks to an `IFetcher`; `http://` URLs work everywhere. While HTTPS is
+terminated by a proxy, set `MapterhornConfig::url_rewrite_from` / `url_rewrite_to` (archive URLs that start with the first
+are fetched from the second; the index URL itself is whatever `sources.json`/overlay says, and `http://` archive URLs are
+accepted). Pins record the URL of the index, not the rewritten one.
+
+Tests (`[acquisition][mapterhorn]`, tests/acquire/test_mapterhorn.cpp): an in-memory fetcher double (Range, If-Match,
+ETag, request log) serves a PMTiles v3 archive the test builds itself from lossless WebP Terrarium tiles of a terrain
+that is linear in pixel coordinates, so every expected height is analytic (tolerance 0.02 m); the checks cover heights at
+seven samples, request and If-Match counts, the ledger answer without new requests, two stores byte-identical, the
+tombstone, the freeze, archive choice and index parsing. Recorded sabotage: dropping `If-Match` fails the count check.
+

@@ -253,6 +253,7 @@ if(G2M_BUILD_IMPORT)
   add_subdirectory(src/decode)
 
   # On-demand acquisition (docs/pipeline/acquisition.md): PMTiles reader, range source. Needs libdeflate (gzip).
+  include(cmake/deps_webp.cmake)
   add_subdirectory(src/acquire)
 
   # G1c I2: the importer support library (region resolution, tile-write seam)

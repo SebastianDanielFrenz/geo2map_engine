@@ -207,6 +207,17 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## libwebp - linked into `g2m_acquire`
+
+WebP decoding of Mapterhorn elevation tiles (lossless WebP carrying Terrarium-encoded heights),
+`src/acquire/webp_decode.cpp`. The encoder half is used only by tests, to build a small PMTiles archive.
+
+- Upstream: <https://github.com/webmproject/libwebp>
+- Version: **v1.6.0** (commit `4fa21912338357f89e4fd51cf2368325b59e9bd9`), fetched via CMake `FetchContent`
+  (`cmake/deps_webp.cmake`), static library only (no command line tools, mux, animation or extras).
+  Not vendored; no source committed to this repository.
+- Licence: BSD-3-Clause, at its upstream repository (`COPYING`).
+
 ## libdeflate - linked into `g2m_decode`
 
 DEFLATE (de)compression and CRC-32, used by `src/decode/zip/` (ZIP stored/
