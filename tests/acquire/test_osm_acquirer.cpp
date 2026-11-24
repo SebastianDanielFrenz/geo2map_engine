@@ -2,6 +2,7 @@
 // PBF (testdata/fixtures/osm) under dated URLs, with Range, If-Match, ETag and .md5 files. No outside network.
 #include "g2m/acquire/md5.h"
 #include "g2m/acquire/osm_acquirer.h"
+#include "g2m/acquire/raw_acquirers.h"
 #include "g2m/core/geo/utm.h"
 #include "g2m/core/hash.h"
 #include "g2m/import/osm.h"
@@ -498,4 +499,41 @@ TEST_CASE("osm: 1 and 4 import threads store identical tiles", "[acquisition][os
     const auto four = dump(4);
     CHECK(one.size() > 50);
     CHECK(one == four);
+}
+
+TEST_CASE("osm: through AcquiringUpstream - 503 first, then the tile, status counts, no request while disabled", "[acquisition][osm][upstream]") {
+    Rig rig("upstream");
+    AcquiringUpstreamConfig uc;
+    uc.store = rig.store.get();
+    uc.raw = rig.raw.get();
+    uc.sources.push_back(make_osm_acquiring_source(*rig.store, *rig.raw, rig.cfg));
+    uc.clock = [] { return std::int64_t{2000}; };
+
+    uc.enabled = false;
+    {
+        AcquiringUpstream off(uc);
+        UpstreamContext ctx;
+        ctx.fetcher = &rig.fake;
+        CHECK(off.fetch(ctx, "g2m.src.osm", kKey).kind == UpstreamReply::Kind::NotFound);
+        CHECK(rig.fake.seen.empty());   // nothing leaves the machine while the checkbox is off
+    }
+    uc.enabled = true;
+    AcquiringUpstream up(uc);
+    UpstreamContext ctx;
+    ctx.fetcher = &rig.fake;
+    CHECK(rig.fake.seen.empty());   // an enabled upstream with no request has made none either
+    CHECK(up.fetch(ctx, "g2m.src.osm", kKey).kind == UpstreamReply::Kind::Unavailable);
+    REQUIRE(up.wait_idle(std::chrono::seconds(60)));
+    const auto reply = up.fetch(ctx, "g2m.src.osm", kKey);
+    REQUIRE(reply.kind == UpstreamReply::Kind::Found);
+    const auto stored = rig.stored_body(kKey);
+    REQUIRE(stored);
+    CHECK(reply.body == *stored);
+    const auto st = up.acquisition_status();
+    REQUIRE(st.sources.size() == 1);
+    CHECK(st.sources[0].source_id == "osm");
+    CHECK(st.sources[0].imported == 1);
+    CHECK(st.sources[0].failed == 0);
+    CHECK_FALSE(st.sources[0].frozen);
+    CHECK(rig.fake.count("-latest") == 0);
 }

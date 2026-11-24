@@ -8,6 +8,7 @@ add_library(g2m_acquire STATIC
   mapterhorn.cpp
   md5.cpp
   osm_acquirer.cpp
+  raw_acquirers.cpp
 )
 target_include_directories(g2m_acquire PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(g2m_acquire

@@ -1,0 +1,91 @@
+#include "g2m/acquire/raw_acquirers.h"
+
+#include <atomic>
+
+namespace g2m {
+namespace {
+
+RawOutcome to_raw(AcquireOutcome o) { return static_cast<RawOutcome>(static_cast<std::uint8_t>(o)); }
+
+class OsmRaw final : public IRawAcquirer {
+public:
+    explicit OsmRaw(std::unique_ptr<OsmAcquirer> a) : a_(std::move(a)) {}
+    Result<RawOutcome> acquire(const TileKey& key, std::int64_t now) override {
+        auto r = a_->acquire(key, now);
+        if (!r) return r.error();
+        return to_raw(*r);
+    }
+    bool frozen() const override { return a_->frozen(); }
+    std::string frozen_reason() const override { return a_->frozen_reason(); }
+    RawProgress progress() const override {
+        const OsmStatus s = a_->status();
+        RawProgress p;
+        switch (s.phase) {
+            case OsmStatus::Phase::Idle: p.phase = "idle"; break;
+            case OsmStatus::Phase::Downloading: p.phase = "downloading"; break;
+            case OsmStatus::Phase::Importing: p.phase = "importing"; break;
+            case OsmStatus::Phase::Frozen: p.phase = "frozen"; break;
+        }
+        p.detail = s.extract_id;
+        p.bytes_done = s.bytes_done;
+        p.bytes_total = s.bytes_total;
+        p.tiles_done = s.tiles_done;
+        p.tiles_total = s.tiles_total;
+        if (s.phase != OsmStatus::Phase::Frozen) p.last_error = s.message;
+        return p;
+    }
+private:
+    std::unique_ptr<OsmAcquirer> a_;
+};
+
+class MapterhornRaw final : public IRawAcquirer {
+public:
+    explicit MapterhornRaw(std::unique_ptr<MapterhornAcquirer> a) : a_(std::move(a)) {}
+    Result<RawOutcome> acquire(const TileKey& key, std::int64_t now) override {
+        busy_ = true;
+        auto r = a_->acquire(key, now);
+        busy_ = false;
+        if (!r) return r.error();
+        return to_raw(*r);
+    }
+    bool frozen() const override { return a_->frozen(); }
+    std::string frozen_reason() const override { return a_->frozen_reason(); }
+    RawProgress progress() const override {
+        RawProgress p;
+        p.phase = busy_ ? "downloading" : "idle";   // range reads of a few MB: no byte-level progress
+        return p;
+    }
+private:
+    std::unique_ptr<MapterhornAcquirer> a_;
+    std::atomic<bool> busy_{false};
+};
+
+} // namespace
+
+AcquiringSource make_osm_acquiring_source(AcquisitionStore& store, TileStore& raw, OsmAcquirerConfig config) {
+    AcquiringSource s;
+    s.source_id = config.source.id;
+    s.layer = config.layer;
+    s.scope = config.scope;
+    s.create = [&store, &raw, config](IFetcher& f, std::int64_t now) -> Result<std::unique_ptr<IRawAcquirer>> {
+        auto a = OsmAcquirer::create(f, store, raw, config, now);
+        if (!a) return a.error();
+        return std::unique_ptr<IRawAcquirer>(std::make_unique<OsmRaw>(std::move(*a)));
+    };
+    return s;
+}
+
+AcquiringSource make_mapterhorn_acquiring_source(AcquisitionStore& store, TileStore& raw, MapterhornConfig config) {
+    AcquiringSource s;
+    s.source_id = config.source.id;
+    s.layer = config.layer;
+    s.scope = config.scope;
+    s.create = [&store, &raw, config](IFetcher& f, std::int64_t now) -> Result<std::unique_ptr<IRawAcquirer>> {
+        auto a = MapterhornAcquirer::create(f, store, raw, config, now);
+        if (!a) return a.error();
+        return std::unique_ptr<IRawAcquirer>(std::make_unique<MapterhornRaw>(std::move(*a)));
+    };
+    return s;
+}
+
+} // namespace g2m

@@ -12,6 +12,7 @@ add_library(g2m_server STATIC
   served_gate.cpp
   request_governor.cpp
   acquisition_queue.cpp
+  acquiring_upstream.cpp
 )
 target_include_directories(g2m_server PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(g2m_server

@@ -306,3 +306,73 @@ Live smoke (manual, `g2m_acquire_smoke --source osm`, 2026-11-24, Bremen, the sm
 extract `bremen`, 4 requests (index, md5, two 16 MB chunks), 24,282,905 bytes (the index is 3.5 MB, the file 20,804,576),
 25.6 s from create to the last ledger row (84 data tiles, 0 tombstones), SHA-256
 `f53e7d31150ddb34a6464282ec58422c1dd8f16a7f69f7dee060d44a8fac9b51`, not frozen.
+
+## Server integration (increment 8)
+
+`g2m/server/acquiring_upstream.h` (`AcquiringUpstream`), `g2m/server/acquisition_status.h`, `g2m/acquire/raw_acquirers.h`
+(`make_osm_acquiring_source`, `make_mapterhorn_acquiring_source`), and three additions to `ServerConfig`.
+
+```mermaid
+flowchart LR
+  C[client tile request] --> S[Server::tile]
+  S --> R{resolve: cache, derive, upstream}
+  R -->|offline server| D[503 degraded: AcquiringUpstream is never called, no fetcher]
+  R -->|online| A[AcquiringUpstream::fetch]
+  A -->|disabled| NF[NotFound]
+  A -->|ledger: data| F[Found: raw tile from the raw store]
+  A -->|ledger: tombstone, or source frozen| NF
+  A -->|missing| Q[queue, nearest interest point first; one worker thread] --> U[Unavailable + Retry-After]
+  Q --> W[IRawAcquirer: Mapterhorn / OSM acquirer, created lazily with the server's fetcher]
+  F --> G{ServedGate}
+  G -->|an input not final| P[503 Retry-After, nothing recorded]
+  G -->|serve| OK[200]
+  G -->|served before with other bytes| E[500, key never changes]
+```
+
+- **Switched off by default.** `AcquiringUpstreamConfig::enabled` is the player's settings checkbox (plan Q1, default
+  off). Disabled: no thread, no acquirer, no request; a miss is `NotFound`. Enabled with no request yet: still nothing is
+  created or fetched - the acquirer of a source is created on the worker thread when its first key is queued, with
+  `ctx.fetcher`, the server's own (governed) fetcher.
+- **Offline stays structural.** `needs_network()` is true, so an offline `Server` never calls it and never gives it a
+  fetcher; the answer for an uncached tile is the existing 503 degraded.
+- **Answers.** Ledger row with data -> `Found` (header and body from the raw store, checked by the server as for any
+  upstream); tombstone -> `NotFound`; a frozen source -> `NotFound` for keys not acquired before (known keys keep
+  answering); anything else is queued (single flight per source and key, `AcquisitionQueue`: nearest `set_interest_points`
+  first, ties by packed key and source id) and answered `Unavailable` with `retry_after_s` (5 s); a key whose last attempt
+  failed answers `Unavailable` with `failure_retry_after_s` (30 s) and is not retried before that time; a full queue
+  (`acquisition_queue_max`) answers the same way.
+- **Served gate.** `ServerConfig::served_gate` + `served_inputs` (per layer: the raw inputs the tile reads, halo
+  included, and the acquisition source ids): before a tile is handed out the server asks `ServedGate::serve`. Pending ->
+  503 + `Retry-After` (`retry_after_s` of the config), nothing recorded, the client degrades; Serve -> 200 and the key is
+  recorded once; Refused (the key was served with other bytes) -> 500 and the served bytes stay what they were. Packs and
+  hashes treat a gated tile like an unavailable one.
+- **Status query.** `Server::acquisition_status()` (also `AcquiringUpstream::acquisition_status()`, any thread) returns
+  `AcquisitionStatus{enabled, sources[]}`; each source has `phase` (`idle`, `starting`, `downloading`, `importing`,
+  `frozen`, `failed`), `detail` (extract or archive), `queued`, `imported`, `no_data`, `failed`, `bytes_done/total`,
+  `tiles_done/total`, `frozen`, `last_error`. The OSM acquirer fills the byte and tile counters of its progress; Mapterhorn
+  reports `downloading` while a key is being read (a key is a few MB of ranges).
+
+### Interface note for racing_game (not implemented there)
+
+- **Settings checkbox** "Download missing map data" -> `AcquiringUpstreamConfig::enabled` (default false); changing it
+  needs a new `AcquiringUpstream` (a restart of the integrated server). The same page shows the player budget overlay
+  of `acquisition.json` (a local overlay of the limits; `user_agent_contact` only there).
+- **Progress display.** While a tile request answers 503 with `Retry-After`, poll `Server::acquisition_status()` (about
+  once a second): "Downloading map data for <detail>: bytes_done of bytes_total" in phase `downloading`, "Building roads:
+  tiles_done of tiles_total" in phase `importing`, a retry notice for `failed` (with `last_error`), and "map data
+  changed upstream, no new areas" for `frozen`. `queued` is the number of keys waiting.
+- **Interest points.** Call `AcquiringUpstream::set_interest_points` with the players' positions (UTM) so the area under
+  the player is acquired first.
+- **Tiles.** 503 with `retry_after_s` is not an error: draw the area as "loading" and ask again after the delay; 404 is
+  final (no data there, or acquisition off).
+- **Not built**: a wire route for the status (`GET /g2m/v1/acquisition/status`): the integrated server is in-process, a
+  hosted g2m server would need it; and the GLO-30 fallback upstream (plan increment 4's table row), which needs the owner's
+  OK on the source and licence.
+
+Tests (`[acquisition][upstream]`, tests/server/test_acquiring_upstream.cpp, plus the OSM adapter case in tests/acquire):
+scripted fake acquirers and a counting fetcher, no network. Disabled: 0 acquirers and 0 requests; enabled with no request:
+0; a missing tile 503 then 200 with the server's fetcher; an offline server never calls it; the same key requested twice is
+acquired once; queue order nearest first; tombstone 404; frozen source; failure back-off and retry; creation failure;
+status progress; the gate (Pending 503 records nothing, then 200 recorded once, Refused 500, pack 503); the real OSM adapter
+through the upstream over the Geofabrik double. Recorded sabotages (each fails its cases): the `enabled` check removed,
+`needs_network()` false, the gate skipped, an empty interest list, the frozen flag ignored, the failure back-off ignored.

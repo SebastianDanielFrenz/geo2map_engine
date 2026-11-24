@@ -3,6 +3,7 @@
 #include "g2m/server/server.h"
 
 #include <algorithm>
+#include <ctime>
 #include <condition_variable>
 #include <map>
 #include <mutex>
@@ -372,6 +373,28 @@ struct Server::Impl {
         return out;
     }
 
+    // The served-tile gate (ServerConfig::served_gate): nullopt = hand the tile out; else the answer to give instead.
+    std::optional<ResponseMeta> apply_gate(const std::string& layer, const TileKey& key, const Resolved& found) {
+        if (!cfg.served_gate || !cfg.served_inputs) return std::nullopt;
+        std::vector<RequiredInput> inputs;
+        std::vector<std::string> sources;
+        if (!cfg.served_inputs(layer, key, inputs, sources)) return std::nullopt;
+        const std::int64_t now = cfg.clock ? cfg.clock() : static_cast<std::int64_t>(std::time(nullptr));
+        auto d = cfg.served_gate->serve(layer, key, found.header.body_hash, inputs, sources, now);
+        if (!d) return meta(Status::Internal, "served ledger: " + d.error().message);
+        switch (d->state) {
+        case ServeState::Serve: return std::nullopt;
+        case ServeState::Pending: {
+            ResponseMeta m = meta(Status::Unavailable, "waiting for source data (" + std::to_string(d->missing.size()) + " inputs)");
+            m.retry_after_s = std::max<std::uint32_t>(1, cfg.retry_after_s);
+            return m;
+        }
+        case ServeState::Refused:
+            return meta(Status::Internal, "this key was served with different bytes: the served key would change");
+        }
+        return meta(Status::Internal);
+    }
+
     // Shared by pack() and hashes(): resolves all 256 tiles of a pack.
     struct PackResult {
         ResponseMeta meta;
@@ -409,6 +432,13 @@ struct Server::Impl {
             Resolved r = resolve(*rel, *layer, t, 0);
             switch (r.kind) {
             case Resolved::Kind::Found: {
+                if (auto g = apply_gate(layer_name, t, r)) {
+                    e.state = PackTileState::Unavailable;
+                    any_missing_now = true;
+                    retry_after = std::max(retry_after, std::max<std::uint32_t>(1, g->retry_after_s > 0 ? g->retry_after_s
+                                                                                                         : cfg.retry_after_s));
+                    break;
+                }
                 e.state = PackTileState::Present;
                 e.body_hash = r.header.body_hash;
                 any_present = true;
@@ -464,6 +494,10 @@ Server::Server(ServerConfig config) : impl_(std::make_unique<Impl>()) {
 }
 
 Server::~Server() = default;
+
+AcquisitionStatus Server::acquisition_status() const {
+    return impl_->cfg.acquisition ? impl_->cfg.acquisition->acquisition_status() : AcquisitionStatus{};
+}
 
 bool Server::offline() const { return impl_->cfg.offline; }
 
@@ -534,6 +568,10 @@ TileResponse Server::tile(const TileRequest& request) {
     Resolved res = impl_->resolve(*rel, *layer, request.key, 0);
     if (res.kind != Resolved::Kind::Found) {
         r.meta = meta_for(res);
+        return r;
+    }
+    if (auto g = impl_->apply_gate(request.layer, request.key, res)) {
+        r.meta = std::move(*g);
         return r;
     }
     r.meta.etag = res.header.body_hash;
