@@ -35,14 +35,15 @@
 namespace g2m {
 
 // One entry of Geofabrik's index-v1.json: its id, the "-latest" PBF URL and the outer rings of its polygon (lon, lat).
-// Holes are ignored (Geofabrik's polygons have none).
+// Holes (a polygon's later rings) are kept: a key inside a hole is not served by that extract.
 struct OsmExtract {
     std::string id;                    // e.g. "hessen"
     std::string name;
     std::string pbf_url;               // ".../hessen-latest.osm.pbf"
     std::vector<std::vector<std::pair<double, double>>> rings;   // (lon, lat) per outer ring
+    std::vector<std::vector<std::pair<double, double>>> holes;   // (lon, lat) per hole (a polygon's later rings)
     double min_lon = 0, min_lat = 0, max_lon = 0, max_lat = 0;
-    double area_deg2 = 0;              // sum of the outer rings' areas, degrees^2 (a size order, nothing more)
+    double area_deg2 = 0;              // outer rings' areas minus the holes', degrees^2 (a size order, nothing more)
 };
 
 // Entries without a pbf URL or a polygon are skipped; ascending id.

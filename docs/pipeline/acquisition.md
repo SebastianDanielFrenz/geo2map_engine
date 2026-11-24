@@ -263,8 +263,8 @@ flowchart TD
   zone with the exact integer predicates of `g2m::geom` (`classify_square` Interior = the whole box inside): the smallest
   such extract (polygon area, ties by id) serves the key. A key near a border has no containing extract; then the smallest
   extracts that together cover the sample points are used (Regierungsbezirk + state, never "the country" while smaller ones
-  cover it), merged by the existing `merge_osm_data` rule (earlier file wins ties, files in id order). Holes in a polygon are
-  ignored. A key no extract covers gets a tombstone ("no extract of the index covers this key") and no request.
+  cover it), merged by the existing `merge_osm_data` rule (earlier file wins ties, files in id order). Holes in a polygon are kept (a key inside a hole is not served by that extract; they were ignored before. The offline `import_osm` path has no extract polygons at all, it takes a tile list, so there was no second behaviour to match; sabotage: holes dropped fails `[osm][holes]`).
+A key no extract covers gets a tombstone ("no extract of the index covers this key") and no request.
 - **Download**: the published `<file>.md5` is fetched first (a missing dated file fails there, `NotFound`, with no big
   transfer), then the file is read in `max_range_bytes` chunks through `FetcherRangeSource` (first read learns the ETag, the
   rest carry `If-Match`; a 412, 200-to-range, ETag or size change is "remote changed"). The size is checked against

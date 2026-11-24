@@ -109,7 +109,7 @@ const geo::UtmZone kZone{32, geo::Hemisphere::North};
 
 std::string fixture_path() { return std::string(G2M_SOURCE_DIR) + "/testdata/fixtures/osm/frankfurt_hoechst.osm.pbf"; }
 
-struct Box { const char* id; double e0, e1, n0, n1; };
+struct Box { const char* id; double e0, e1, n0, n1; double he0 = 0, he1 = 0, hn0 = 0, hn1 = 0; };   // he1 > he0: a hole
 
 std::string pbf_url(const char* id) { return std::string("https://geo.test/eu/") + id + "-latest.osm.pbf"; }
 std::string dated_url(const char* id) { return std::string("https://geo.test/eu/") + id + "-" + kEpoch + ".osm.pbf"; }
@@ -124,9 +124,18 @@ std::string make_index(const std::vector<Box>& boxes) {
             const auto ll = utm.reverse(kZone, e, n);
             ring.push_back(json::array({ll.lon, ll.lat}));
         }
+        json rings = json::array({ring});
+        if (b.he1 > b.he0) {
+            json hole = json::array();
+            for (const auto& [e, n] : {std::pair{b.he0, b.hn0}, std::pair{b.he0, b.hn1}, std::pair{b.he1, b.hn1}, std::pair{b.he1, b.hn0}, std::pair{b.he0, b.hn0}}) {
+                const auto ll = utm.reverse(kZone, e, n);
+                hole.push_back(json::array({ll.lon, ll.lat}));
+            }
+            rings.push_back(hole);
+        }
         features.push_back({{"type", "Feature"},
                             {"properties", {{"id", b.id}, {"name", b.id}, {"urls", {{"pbf", pbf_url(b.id)}}}}},
-                            {"geometry", {{"type", "Polygon"}, {"coordinates", json::array({ring})}}}});
+                            {"geometry", {{"type", "Polygon"}, {"coordinates", rings}}}});
     }
     return json({{"type", "FeatureCollection"}, {"features", features}}).dump();
 }
@@ -590,4 +599,13 @@ TEST_CASE("osm: an extract that straddles a zone boundary gets a ledger row for 
     REQUIRE(again.ok());
     CHECK(*again == AcquireOutcome::AlreadyPresent);
     CHECK(rig.fake.seen.size() == requests_after_first);
+}
+
+TEST_CASE("osm: a key inside a polygon's hole is not served by that extract; a key outside the hole still is", "[acquisition][osm][holes]") {
+    // 465000..485000 x 5550000..5570000 with a hole 470000..480000 x 5555000..5568000 (kKey, at 474 km, lies in it).
+    Rig rig("holes", {{"ring", 465000, 485000, 5550000, 5570000, 470000, 480000, 5555000, 5568000}});
+    auto a = rig.acquirer();
+    CHECK(a->extracts_for(kKey).empty());
+    CHECK(a->extracts_for(TileKey{kZone, 2, 457, 5430}) == std::vector<std::string>{"ring"});   // 468 km: the halo reaches the hole, the ring still covers part of it
+    CHECK(a->extracts_for(TileKey{kZone, 2, 456, 5430}) == std::vector<std::string>{"ring"});   // 467 km, halo inside the ring
 }

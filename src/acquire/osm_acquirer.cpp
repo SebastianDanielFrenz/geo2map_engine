@@ -84,14 +84,24 @@ Result<std::vector<OsmExtract>> parse_geofabrik_index(std::span<const std::uint8
         e.pbf_url = p["urls"]["pbf"].get<std::string>();
         const auto& g = f["geometry"];
         if (!g.contains("type") || !g["type"].is_string() || !g.contains("coordinates") || !g["coordinates"].is_array()) continue;
-        const auto add_polygon = [&](const json& poly) {
-            if (!poly.is_array() || poly.empty() || !poly[0].is_array()) return;
+        const auto read_ring = [](const json& pts) {
             std::vector<std::pair<double, double>> ring;
-            for (const auto& pt : poly[0])
+            if (!pts.is_array()) return ring;
+            for (const auto& pt : pts)
                 if (pt.is_array() && pt.size() >= 2 && pt[0].is_number() && pt[1].is_number())
                     ring.emplace_back(pt[0].get<double>(), pt[1].get<double>());
             if (ring.size() > 1 && ring.front() == ring.back()) ring.pop_back();   // implicitly closed
-            if (ring.size() >= 3) e.rings.push_back(std::move(ring));
+            return ring;
+        };
+        const auto add_polygon = [&](const json& poly) {
+            if (!poly.is_array() || poly.empty()) return;
+            auto outer = read_ring(poly[0]);
+            if (outer.size() < 3) return;
+            e.rings.push_back(std::move(outer));
+            for (std::size_t h = 1; h < poly.size(); ++h) {
+                auto hole = read_ring(poly[h]);
+                if (hole.size() >= 3) e.holes.push_back(std::move(hole));
+            }
         };
         if (g["type"] == "Polygon") add_polygon(g["coordinates"]);
         else if (g["type"] == "MultiPolygon")
@@ -99,6 +109,7 @@ Result<std::vector<OsmExtract>> parse_geofabrik_index(std::span<const std::uint8
         if (e.rings.empty()) continue;
         e.min_lon = e.min_lat = 1e9;
         e.max_lon = e.max_lat = -1e9;
+        for (const auto& h : e.holes) e.area_deg2 -= ring_area(h);
         for (const auto& r : e.rings) {
             e.area_deg2 += ring_area(r);
             for (const auto& [lon, lat] : r) {
@@ -179,6 +190,15 @@ struct OsmAcquirer::Impl {
                 r.push_back(geom::PointMm{std::llround(f.easting * 1000.0), std::llround(f.northing * 1000.0)});
             }
             rs.outers.push_back(std::move(r));
+        }
+        for (const auto& ring : extracts[i].holes) {
+            geom::Ring r;
+            r.reserve(ring.size());
+            for (const auto& [lon, lat] : ring) {
+                const auto f = utm.forward(zone, lat, lon);
+                r.push_back(geom::PointMm{std::llround(f.easting * 1000.0), std::llround(f.northing * 1000.0)});
+            }
+            rs.inners.push_back(std::move(r));
         }
         rs.bbox = geom::bounding_box(rs);
         return ring_cache.emplace(k, std::move(rs)).first->second;
