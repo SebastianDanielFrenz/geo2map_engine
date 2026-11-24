@@ -24,11 +24,6 @@ std::uint64_t u64le(const std::uint8_t* p) {
     return v;
 }
 
-std::int32_t i32le(const std::uint8_t* p) {
-    return static_cast<std::int32_t>(static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
-                                     (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24));
-}
-
 Result<std::uint64_t> read_varint(std::span<const std::uint8_t> data, std::size_t& pos) {
     std::uint64_t value = 0;
     for (int index = 0; index < 10; ++index) {
@@ -73,7 +68,7 @@ Result<PmtilesHeader> parse_header(std::span<const std::uint8_t> h, std::uint64_
     out.tile_type = h[99];
     out.min_zoom = h[100];
     out.max_zoom = h[101];
-    (void)i32le;   // bounding box and centre are not needed by acquisition
+    // bounding box and centre are not needed by acquisition
     if (out.tile_type != 4) return make_error(ErrorCode::Unsupported, "pmtiles: tile type " + std::to_string(out.tile_type) + " is not WebP (4)");
     if (out.internal_compression != 1 && out.internal_compression != 2)
         return make_error(ErrorCode::Unsupported, "pmtiles: unsupported internal compression " + std::to_string(out.internal_compression));
