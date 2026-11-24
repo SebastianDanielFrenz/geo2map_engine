@@ -157,6 +157,7 @@ struct OsmAcquirer::Impl {
     SourceLimits lim;
     std::vector<OsmExtract> extracts;
     OriginHash index_hash{};
+    std::string index_error;             // set when the epoch's index copy is damaged and the remote differs: nothing is acquired
     bool index_pinned = false;           // the index came from the epoch's recorded copy, not from the network
     std::string epoch;
     bool frozen = false;
@@ -516,6 +517,7 @@ struct OsmAcquirer::Impl {
 
     Result<AcquireOutcome> acquire(const TileKey& key, std::int64_t now) {
         if (key.level != 2) return make_error(ErrorCode::InvalidArgument, "osm: only level-2 keys are acquired");
+        if (!index_error.empty()) return make_error(ErrorCode::HashMismatch, index_error);
         auto led = store.find_ledger(cfg.source.id, key.packed());
         if (!led) return led.error();
         if (*led) return AcquireOutcome::AlreadyPresent;
@@ -676,6 +678,7 @@ Result<std::unique_ptr<OsmAcquirer>> OsmAcquirer::create(IFetcher& fetcher, Acqu
         // hash); every later create of the same epoch reads that copy and makes no request. A different remote index
         // is ignored until the next epoch (it is not served data, so nothing freezes).
         std::optional<std::vector<std::uint8_t>> bytes;
+        std::optional<OriginHash> pinned_hash;   // recorded for this epoch but its blob is missing
         {
             auto events = impl->store.source_events(impl->cfg.source.id);
             if (!events) return events.error();
@@ -687,7 +690,10 @@ Result<std::unique_ptr<OsmAcquirer>> OsmAcquirer::create(IFetcher& fetcher, Acqu
                 if (!dg) continue;
                 auto blob = impl->store.get_origin(*dg);
                 if (!blob) return blob.error();
-                if (!blob->has_value()) continue;   // the blob was evicted: fetch again (the pin event stays the first one)
+                if (!blob->has_value()) {   // the pinned copy is gone: refetch below and compare with this hash
+                    pinned_hash = *dg;
+                    break;
+                }
                 impl->index_hash = *dg;
                 bytes = std::move(**blob);
                 impl->index_pinned = true;
@@ -697,16 +703,31 @@ Result<std::unique_ptr<OsmAcquirer>> OsmAcquirer::create(IFetcher& fetcher, Acqu
         if (!bytes) {
             auto idx = impl->fetch_small(impl->cfg.source.index_url, static_cast<std::uint64_t>(impl->lim.max_range_bytes) * 8, now, true);
             if (!idx) return idx.error();
+            if (pinned_hash) {
+                // The epoch's copy is missing (store damage): the refetched index is used only when it is the pinned one.
+                if (impl->index_hash != *pinned_hash) {
+                    impl->index_error = "osm: the index of epoch " + impl->epoch + " is missing from the store and the remote index differs (pinned " +
+                                        hex_of(*pinned_hash) + ", remote " + hex_of(impl->index_hash) + "); nothing is acquired";
+                    std::lock_guard lock(impl->state_mu);
+                    impl->status.phase = OsmStatus::Phase::Failed;
+                    impl->status.message = impl->index_error;
+                }
+            } else {
+                json detail;
+                detail["url"] = impl->cfg.source.index_url;
+                detail["sha256"] = hex_of(impl->index_hash);
+                auto ev = impl->store.record_source_event(impl->cfg.source.id, 0, "index:" + impl->epoch, detail.dump(), now);
+                if (!ev) return ev.error();
+            }
             bytes = std::move(*idx);
-            json detail;
-            detail["url"] = impl->cfg.source.index_url;
-            detail["sha256"] = hex_of(impl->index_hash);
-            auto ev = impl->store.record_source_event(impl->cfg.source.id, 0, "index:" + impl->epoch, detail.dump(), now);
-            if (!ev) return ev.error();
         }
-        auto parsed = parse_geofabrik_index(*bytes);
-        if (!parsed) return parsed.error();
-        impl->extracts = std::move(*parsed);
+        if (impl->index_error.empty()) {
+            // The index blob is a pinned origin blob: the eviction cap never removes it while the epoch is live.
+            if (auto pr = impl->store.pin_origin(impl->index_hash); !pr) return pr.error();
+            auto parsed = parse_geofabrik_index(*bytes);
+            if (!parsed) return parsed.error();
+            impl->extracts = std::move(*parsed);
+        }
     }
     return std::unique_ptr<OsmAcquirer>(new OsmAcquirer(std::move(impl)));
 }

@@ -25,6 +25,7 @@ public:
             case OsmStatus::Phase::Downloading: p.phase = "downloading"; break;
             case OsmStatus::Phase::Importing: p.phase = "importing"; break;
             case OsmStatus::Phase::Frozen: p.phase = "frozen"; break;
+            case OsmStatus::Phase::Failed: p.phase = "failed"; break;
         }
         p.detail = s.extract_id;
         p.bytes_done = s.bytes_done;

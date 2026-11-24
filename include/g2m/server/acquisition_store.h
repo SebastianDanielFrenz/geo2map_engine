@@ -146,6 +146,8 @@ public:
                                       const std::string& etag, int http_status, std::int64_t at);
     // Removes unpinned blobs, least recently stored first, until the unpinned bytes are <= target_bytes.
     Result<std::uint64_t> evict_unpinned(std::uint64_t target_bytes);
+    // Pins an existing blob (idempotent): eviction never removes it. NotFound when the blob is not stored.
+    Result<void> pin_origin(const OriginHash& hash);
 
     // ---- pins and worlds ----------------------------------------------------------------------------------------
     // Idempotent per (source_id, identity). Returns the pin.

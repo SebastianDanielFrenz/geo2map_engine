@@ -71,7 +71,7 @@ struct OsmAcquirerConfig {
 // What the client's progress line shows (plan 7.3): "Downloading map data for <extract>: bytes_done of bytes_total",
 // then "Building roads: tiles_done of tiles_total".
 struct OsmStatus {
-    enum class Phase : std::uint8_t { Idle = 0, Downloading = 1, Importing = 2, Frozen = 3 };
+    enum class Phase : std::uint8_t { Idle = 0, Downloading = 1, Importing = 2, Frozen = 3, Failed = 4 };
     Phase phase = Phase::Idle;
     std::string extract_id;
     std::uint64_t bytes_done = 0, bytes_total = 0;

@@ -392,8 +392,12 @@ has a ledger row, tiles of the extended strip and outside the polygon have none,
 The first `create` of an epoch fetches `index-v1.json`, stores it as an origin blob (`record_fetch` row with its hash) and
 records the source event `index:<epoch>` (detail: url and SHA-256). Every later `create` of the same epoch reads that
 blob and makes no request; a remote index that changed in between (a new or removed extract) is ignored until the next
-epoch and nothing freezes, because the index is not served data. If the blob was evicted from the origin store the index
-is fetched again (the first event stays the record). Test `[osm][index]`; recorded sabotage: ignoring the event fails it.
+epoch and nothing freezes, because the index is not served data. The index blob is a **pinned** origin blob
+(`AcquisitionStore::pin_origin`): the eviction cap applies to unpinned bytes only, so it stays while its epoch is live.
+If it is missing anyway (store damage) the index is fetched again and compared with the SHA-256 of the `index:<epoch>`
+event: equal -> used; different -> not used, the source reports phase `failed` with `last_error` naming both hashes, every
+`acquire` answers `HashMismatch`, nothing served freezes. Tests `[osm][index]`; recorded sabotages: ignoring the event,
+skipping the hash compare.
 
 ### Status over HTTP, and Mapterhorn byte progress
 

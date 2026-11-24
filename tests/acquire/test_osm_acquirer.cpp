@@ -639,3 +639,54 @@ TEST_CASE("osm: the index is pinned per epoch - a second create makes no index r
         CHECK(a->extracts_for(kKey) == std::vector<std::string>{"new_test"});
     }
 }
+
+namespace {
+std::string hex_digest(const Sha256::Digest& d) {
+    static const char* k = "0123456789abcdef";
+    std::string s;
+    for (const auto b : d) { s += k[b >> 4]; s += k[b & 15]; }
+    return s;
+}
+void record_index_event(Rig& rig, const std::string& sha_hex) {
+    nlohmann::json d;
+    d["url"] = kIndex;
+    d["sha256"] = sha_hex;
+    REQUIRE(rig.store->record_source_event("osm", 0, "index:" + std::string(kEpoch), d.dump(), 1000).ok());
+}
+} // namespace
+
+TEST_CASE("osm: the index blob is a pinned origin blob - eviction down to zero keeps it and the epoch makes no new index request", "[acquisition][osm][index]") {
+    Rig rig("index_evict");
+    { auto a = rig.acquirer(); }
+    REQUIRE(rig.store->evict_unpinned(0).ok());
+    auto a = rig.acquirer();
+    CHECK(rig.fake.count("index-v1.json") == 1);
+    CHECK(a->extracts_for(kKey) == std::vector<std::string>{"hessen_test"});
+    CHECK(a->status().phase == OsmStatus::Phase::Idle);
+}
+
+TEST_CASE("osm: a missing index copy is refetched and used only when it has the recorded hash", "[acquisition][osm][index]") {
+    const std::string idx = make_index({{"hessen_test", 465000, 485000, 5550000, 5570000}});
+    SECTION("equal hash: used") {
+        Rig rig("index_damage_equal");
+        record_index_event(rig, hex_digest(Sha256::of(std::string_view(idx))));
+        auto a = rig.acquirer();
+        CHECK(rig.fake.count("index-v1.json") == 1);
+        CHECK(a->extracts_for(kKey) == std::vector<std::string>{"hessen_test"});
+        CHECK(a->status().phase == OsmStatus::Phase::Idle);
+    }
+    SECTION("different hash: refused, status failed naming both hashes, nothing frozen") {
+        Rig rig("index_damage_differs");
+        const std::string recorded = hex_digest(Sha256::of(std::string_view("some other index")));
+        record_index_event(rig, recorded);
+        auto a = rig.acquirer();
+        const auto st = a->status();
+        CHECK(st.phase == OsmStatus::Phase::Failed);
+        CHECK(st.message.find(recorded) != std::string::npos);
+        CHECK(st.message.find(hex_digest(Sha256::of(std::string_view(idx)))) != std::string::npos);
+        CHECK_FALSE(a->frozen());
+        auto r = a->acquire(kKey, 2000);
+        REQUIRE_FALSE(r.ok());
+        CHECK(r.error().code == ErrorCode::HashMismatch);
+    }
+}

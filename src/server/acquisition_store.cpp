@@ -497,6 +497,18 @@ Result<std::int64_t> AcquisitionStore::record_fetch(const std::string& source_id
     return static_cast<std::int64_t>(sqlite3_last_insert_rowid(impl_->db));
 }
 
+Result<void> AcquisitionStore::pin_origin(const OriginHash& hash) {
+    std::lock_guard lock(impl_->mu);
+    {
+        Impl::Stmt q(*impl_, "SELECT 1 FROM origin WHERE hash = ?1");
+        q.hash(1, hash);
+        if (q.step() != SQLITE_ROW) return make_error(ErrorCode::NotFound, "acquisition store: pin_origin: no such blob");
+    }
+    Impl::Stmt p(*impl_, "UPDATE origin SET pinned = 1 WHERE hash = ?1");
+    p.hash(1, hash);
+    return impl_->run(p, "origin pin");
+}
+
 Result<std::uint64_t> AcquisitionStore::evict_unpinned(std::uint64_t target_bytes) {
     std::lock_guard lock(impl_->mu);
     struct Row { OriginHash h; std::uint64_t size; bool inl; };
