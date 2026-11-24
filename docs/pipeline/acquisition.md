@@ -115,8 +115,10 @@ which needs the CA bundle named by `tls_ca_bundle_path` (default `/etc/ssl/certs
 are in `cmake/deps_tls.cmake` (libcurl 8.23.0, mbedTLS 3.6.8, commit ids, HTTP/HTTPS only, no other protocol or
 compression library). Certificate and host verification are always on and have no switch: an untrusted or wrong-host
 certificate, an unreadable bundle or a missing bundle where the platform has no store fail the fetch with
-`ErrorCode::Io` ("TLS verification failed") or `InvalidArgument`, never silently proceed. Redirects are not followed
-and only the https scheme is allowed on that path. Test (`[tls]`, tests/http/test_http_tls.cpp): a local TLS server
-(tools/tls_fixture_server.py with a test-only self-signed certificate in testdata/tls/) is refused by default, accepted
-once its certificate is named as the CA, refused again for a bundle that is not its certificate; the test skips with a
+`ErrorCode::Io` ("TLS verification failed") or `InvalidArgument`, never silently proceed. On Schannel revocation checking is best effort (`CURLSSLOPT_REVOKE_BEST_EFFORT`): an
+unknown status (no CRL/OCSP information, unreachable responder) passes, a revoked certificate does not. Redirects are
+not followed and only the https scheme is allowed on that path. Test (`[tls]`, tests/http/test_http_tls.cpp): a local TLS server
+(tools/tls_fixture_server.py with a test-only CA in testdata/tls/) is refused by default, accepted
+once its certificate is named as the CA, refused again for a bundle that is not its certificate; a CA-signed leaf whose
+SAN names only `wrong.test` is refused for the host name `localhost`, a leaf naming `localhost` is accepted; the test skips with a
 message where no Python is on the path.

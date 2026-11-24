@@ -53,13 +53,13 @@ struct TlsServer {
     int port = 0;
     std::filesystem::path port_file;
 
-    TlsServer(int max_connections, const std::string& tag) {
+    TlsServer(int max_connections, const std::string& tag, const std::string& leaf = "test_server") {
         const std::filesystem::path src = G2M_SOURCE_DIR;
         port_file = std::filesystem::temp_directory_path() / ("g2m_tls_port_" + tag + ".txt");
         std::filesystem::remove(port_file);
         const std::string cmd = "\"" + python_exe() + "\" \"" + (src / "tools" / "tls_fixture_server.py").string() + "\" \"" +
-                                (src / "testdata" / "tls" / "test_server_cert.pem").string() + "\" \"" +
-                                (src / "testdata" / "tls" / "test_server_key.pem").string() + "\" \"" + port_file.string() + "\" " +
+                                (src / "testdata" / "tls" / (leaf + "_cert.pem")).string() + "\" \"" +
+                                (src / "testdata" / "tls" / (leaf + "_key.pem")).string() + "\" \"" + port_file.string() + "\" " +
                                 std::to_string(max_connections);
         thread = std::thread([cmd] { (void)run_command(cmd); });
         for (int i = 0; i < 200 && port == 0; ++i) {
@@ -143,4 +143,31 @@ TEST_CASE("https: a missing CA bundle is an error, never a skipped verification"
     REQUIRE_FALSE(r.ok());
     CHECK(r.error().code == ErrorCode::InvalidArgument);
     CHECK(r.error().message.find("refusing to skip verification") != std::string::npos);
+}
+
+// Host verification: the leaf certificates are signed by the test CA (test_server_cert.pem, trusted below). The one that
+// names only "wrong.test" must be refused for https://localhost; the one that names localhost is the positive control.
+// Sabotage: giving leaf_wrong_cert.pem the SAN DNS:localhost makes the first case fail. (A host given as an IP literal is
+// not used: Schannel's IP-SAN handling is its own matter and the chain, not the name, failed there.)
+TEST_CASE("https: a CA-signed certificate for another host name is refused", "[http][tls]") {
+    if (!python_available()) {
+        WARN("python with ssl not found (set G2M_TEST_PYTHON): TLS fixture test skipped");
+        return;
+    }
+    {
+        TlsServer server(1, "wrong", "leaf_wrong");
+        REQUIRE(server.port > 0);
+        auto f = make(cert_path());
+        const auto r = f->fetch(FetchRequest{"https://localhost:" + std::to_string(server.port) + "/x"});
+        REQUIRE_FALSE(r.ok());
+        CHECK(r.error().message.find("TLS verification failed") != std::string::npos);
+    }
+    {
+        TlsServer server(1, "good", "leaf_good");
+        REQUIRE(server.port > 0);
+        auto f = make(cert_path());
+        const auto r = f->fetch(FetchRequest{"https://localhost:" + std::to_string(server.port) + "/x"});
+                REQUIRE(r.ok());
+        CHECK(r->http_status == 200);
+    }
 }

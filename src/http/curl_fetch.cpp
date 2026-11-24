@@ -96,6 +96,9 @@ Result<RawResponse> curl_https_get(const CurlGetParams& p) {
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 2L);
+    // Schannel: a chain with no revocation information (no CRL/OCSP URL, as in the test CA) or an unreachable responder
+    // is "unknown", not "revoked"; best effort accepts only that. A revoked certificate is still refused.
+    curl_easy_setopt(h, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_REVOKE_BEST_EFFORT));
     if (!ca_bundle.empty()) curl_easy_setopt(h, CURLOPT_CAINFO, ca_bundle.c_str());
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(h, CURLOPT_USERAGENT, p.user_agent.c_str());
