@@ -458,3 +458,38 @@ smoke tool prints a WARNING, nothing is refused). Peak memory is roughly 35x the
   the citation of where). Tests `tests/acquire/test_glo30_acquirer.cpp` (7 cases, synthetic COG over a fake fetcher) and
   `[fallback]` in `tests/server/test_acquiring_upstream.cpp`. Recorded sabotages: fallback condition removed, datum left
   Unspecified, pinned ETag not passed (each fails its case); the upstream gate disabled fails `[fallback]` (7 assertions).
+
+## Credits and licences (increment 9)
+
+What a world shows the player about the data behind it.
+
+- **Catalogue.** `data/acquisition/credits.json` (`g2m.credits/1`, loader `load_credits` in `g2m/server/credits.h`, strict:
+  unknown keys, a non-https licence URL, a missing notice or a bad date are rejected). One entry per acquisition source id
+  (`glo30`, `mapterhorn`, `osm`) with the notice text copied verbatim from the cited page (`cited_from`, `retrieved`). No
+  text is reworded. Nothing in it is a legal opinion.
+- **Query.** `CreditsService(store, world, catalogue)::credits_json({layer, key})` answers `g2m.credits_result/1` for a sealed
+  world: the distinct source ids of the served ledger (all served tiles, one layer, or one tile) joined with the catalogue,
+  sorted by id. A served source the catalogue has no text for is listed with `"no_text": true`, never dropped. For
+  Mapterhorn the entry carries `catalogue`: the per-source attributions (`source`, `name`, `producer`, `license`, `website`,
+  `license_pdf`, `resolution`, `access_year`) of the `attribution.json` this world fetched, with its sha256 and a count. That
+  blob is a pinned origin blob (the Mapterhorn acquirer pins it when it fetches it), so the eviction cap cannot remove it.
+  Mapterhorn publishes no per-tile source list, so every source in the file is credited for a served Mapterhorn tile
+  (over-credit, accepted by the owner 2026-11-24).
+- **Wire.** `GET {base}/g2m/v1/credits[/<layer>[/<utm>/<level>/<x>/<y>]]` (docs/protocol/README.md), `HttpServerConfig::credits`.
+- **Tests.** `tests/server/test_credits.cpp` (5 cases: shipped texts pinned, loader rejections, layer/tile narrowing,
+  Mapterhorn catalogue incl. survival of the eviction cap, unsealed world) and two route cases in
+  `tests/http/test_http_server.cpp`. Recorded sabotages: layer filter ignored, https check removed (each fails its case).
+  The Mapterhorn `latest_fetch` sabotage was not run.
+
+### Open questions for the owner (no legal judgement made)
+
+1. **ODbL share-alike.** Tiles derived from OSM are a Produced Work or a Derived Database: does the game need to offer the
+   derived database (the baked tiles) on request, and under which licence do the world's OSM-derived layers go out? Open
+   as Q7b of the plan.
+2. **Mapterhorn over-credit.** A loading screen listing all 151 sources of attribution.json for a single tile: show the whole
+   list on the credits screen only and "(c) Mapterhorn" elsewhere?
+3. **Geofabrik.** The OSM entry credits OSM contributors only; also name Geofabrik as the extract provider?
+4. **Query granularity.** One call per layer or tile is available; should the client instead get a "keys list" call for a
+   screen of tiles?
+5. **DSM vs DTM.** GLO-30 is a surface model (canopy, buildings); the credit text says nothing on that. Shown to players?
+6. **OSM peak memory.** Hessen needs 11.7 GB peak RSS (item 5); the strategy for large extracts is open.

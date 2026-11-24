@@ -144,6 +144,8 @@ public:
     // A successful fetch only (transient failures write no row).
     Result<std::int64_t> record_fetch(const std::string& source_id, const std::string& url, const OriginHash& hash,
                                       const std::string& etag, int http_status, std::int64_t at);
+    // The blob of the newest successful fetch of `url` by `source_id` (nullopt: never fetched, or its blob was evicted).
+    Result<std::optional<OriginHash>> latest_fetch(const std::string& source_id, const std::string& url);
     // Removes unpinned blobs, least recently stored first, until the unpinned bytes are <= target_bytes.
     Result<std::uint64_t> evict_unpinned(std::uint64_t target_bytes);
     // Pins an existing blob (idempotent): eviction never removes it. NotFound when the blob is not stored.

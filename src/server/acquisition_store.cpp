@@ -497,6 +497,16 @@ Result<std::int64_t> AcquisitionStore::record_fetch(const std::string& source_id
     return static_cast<std::int64_t>(sqlite3_last_insert_rowid(impl_->db));
 }
 
+Result<std::optional<OriginHash>> AcquisitionStore::latest_fetch(const std::string& source_id, const std::string& url) {
+    std::lock_guard lock(impl_->mu);
+    Impl::Stmt q(*impl_, "SELECT hash FROM origin_fetch WHERE source_id = ?1 AND url = ?2 ORDER BY id DESC LIMIT 1");
+    q.text(1, source_id).text(2, url);
+    const int rc = q.step();
+    if (rc == SQLITE_ROW) return std::optional<OriginHash>(q.col_hash(0));
+    if (rc != SQLITE_DONE) return impl_->db_error(rc, "latest fetch");
+    return std::optional<OriginHash>{};
+}
+
 Result<void> AcquisitionStore::pin_origin(const OriginHash& hash) {
     std::lock_guard lock(impl_->mu);
     {

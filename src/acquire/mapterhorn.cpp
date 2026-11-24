@@ -138,6 +138,9 @@ struct MapterhornAcquirer::Impl {
         auto h = store.put_origin(r->body, now);
         if (!h) return h.error();
         if (auto rf = store.record_fetch(cfg.source.id, url, *h, r->etag, r->http_status, now); !rf) return rf.error();
+        // The index and the attribution catalogue are small and name what a world was built from (the credits read the
+        // latter): pinned, so the eviction cap never removes them.
+        if (auto pr = store.pin_origin(*h); !pr) return pr.error();
         return std::move(r->body);
     }
 

@@ -447,3 +447,62 @@ TEST_CASE("http: the status route of a real Server reports its acquisition sourc
     CHECK(r->status == 200);
     CHECK(r->body.find("\"source_id\":\"mapterhorn\"") != std::string::npos);
 }
+
+namespace {
+class FakeCredits final : public ICreditsProvider {
+public:
+    Result<std::string> credits_json(const CreditsQuery& q) const override {
+        if (q.layer == "g2m.bad") return make_error(ErrorCode::InvalidArgument, "bad");
+        return "{\"layer\":\"" + q.layer + "\",\"key\":\"" + (q.key ? to_string(*q.key) : std::string("-")) + "\"}";
+    }
+};
+} // namespace
+
+TEST_CASE("http: GET /g2m/v1/credits[/layer[/tile]] serves the credits JSON", "[http][credits][acquisition]") {
+    FakeCredits fake;
+    HttpServerConfig hc;
+    hc.credits = &fake;
+    hc.base_path = "/api";
+    Stack st(hc);
+    httplib::Client c("127.0.0.1", st.server->port());
+    auto r = c.Get("/api/g2m/v1/credits");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->get_header_value("Content-Type") == "application/json");
+    CHECK(r->get_header_value("Cache-Control") == "no-store");
+    CHECK(r->body == "{\"layer\":\"\",\"key\":\"-\"}");
+    r = c.Get("/api/g2m/v1/credits/g2m.dem");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->body == "{\"layer\":\"g2m.dem\",\"key\":\"-\"}");
+    const std::string tile = to_string(TileKey{geo::UtmZone{32, geo::Hemisphere::North}, 2, 5, 7});
+    r = c.Get("/api/g2m/v1/credits/g2m.dem/" + tile);
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->body == "{\"layer\":\"g2m.dem\",\"key\":\"" + tile + "\"}");
+    // refusals
+    r = c.Get("/api/g2m/v1/credits/g2m.dem/not/a/tile");
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    r = c.Get("/api/g2m/v1/credits/BAD LAYER");
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    r = c.Get("/api/g2m/v1/credits/g2m.bad");
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    const auto post = c.Post("/api/g2m/v1/credits", "", "text/plain");
+    REQUIRE(post);
+    CHECK(post->status == 405);
+    const auto outside = c.Get("/g2m/v1/credits");
+    REQUIRE(outside);
+    CHECK(outside->status == 404);
+}
+
+TEST_CASE("http: the credits route without a provider is 404", "[http][credits][acquisition]") {
+    HttpServerConfig hc;
+    Stack st(hc);
+    httplib::Client c("127.0.0.1", st.server->port());
+    const auto r = c.Get("/g2m/v1/credits");
+    REQUIRE(r);
+    CHECK(r->status == 404);
+}

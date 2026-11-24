@@ -165,3 +165,13 @@ consumer that `add_subdirectory`s it fetches nothing new.
   and background derivation instead.
 - **CDN.** The `Cache-Control` above is already CDN-safe; `tile_base_url` in
   the manifest can point at static packs, which needs an upload/bake path.
+
+## Credits (not a protocol v1 request)
+
+`GET {base}/g2m/v1/credits` answers the licence and credit texts behind the tiles the world has served; `/credits/<layer>`
+narrows to one layer and `/credits/<layer>/<utm>/<level>/<x>/<y>` to one tile (canonical tile path only; else 400). 200,
+`application/json`, `Cache-Control: no-store`, body `g2m.credits_result/1`: `world_id`, `layer`, `key` and `sources`, each
+with `source_id`, `name`, `licence`, `licence_url`, `notice` (and, where the source has them, `licence_statement`,
+`notice_when_modified`, `citation`, `catalogue`), or `{"source_id", "no_text": true}` for a source without catalogue text.
+Other methods than GET/HEAD: 405; no credits provider configured: 404. See docs/pipeline/acquisition.md, "Credits and licences".
+

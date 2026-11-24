@@ -17,6 +17,7 @@
 
 #include "g2m/core/result.h"
 #include "g2m/server/acquisition_status.h"
+#include "g2m/server/credits.h"
 #include "g2m/server/transport.h"
 
 #include <cstdint>
@@ -38,6 +39,9 @@ struct HttpServerConfig {
     // source (a Server's acquisition_status, an AcquiringUpstream). Null: the route still answers, with enabled = false
     // and no sources. Read-only; must outlive the HttpServer.
     const IAcquisitionStatus* acquisition = nullptr;
+    // GET {base_path}/g2m/v1/credits[/<layer>[/<utm>/<level>/<x>/<y>]] (docs/protocol/README.md): the g2m.credits_result/1
+    // JSON of the world's served tiles (all, one layer, one tile). Null: 404. Read-only; must outlive the HttpServer.
+    const ICreditsProvider* credits = nullptr;
 };
 
 struct HttpServerStats {

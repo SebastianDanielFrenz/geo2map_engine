@@ -11,6 +11,7 @@ add_executable(g2m_server_tests
   test_acquisition_config.cpp
   test_acquisition_store.cpp
   test_served_gate.cpp
+  test_credits.cpp
   test_acquiring_upstream.cpp
   test_request_governor.cpp
 )
