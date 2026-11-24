@@ -237,3 +237,72 @@ skipping the identity comparison, ignoring the stored freeze.
 
 Known limit: the identity of a Mapterhorn archive covers header, root directory and metadata, so a rebuild that keeps
 every tile length and the directory structure is not noticed by it (the ETag usually is).
+
+## OSM acquirer (increment 7)
+
+`g2m/acquire/osm_acquirer.h`, `src/acquire/osm_acquirer.cpp`. A level-2 key of the raw layer `g2m.src.osm` is built on
+demand from one Geofabrik regional extract (two at an extract border); `OsmAcquirer::acquire` has the same outcomes as the
+Mapterhorn acquirer (`Imported`, `AlreadyPresent`, `NoData`, `Frozen`).
+
+```mermaid
+flowchart TD
+  K[key + halo_m] --> C{extract whose polygon contains the halo box?}
+  C -- yes, smallest --> S1[extract set = 1]
+  C -- no, border --> S2[greedy cover of a 5x5 sample grid: the smallest extracts that together cover it]
+  S1 & S2 --> D[per extract: dated file YYMMDD, .md5 first, chunked Range + If-Match, SHA-256 pin, origin file]
+  D --> I[extract_region_set + import_osm over EVERY tile of that extract set]
+  I --> L[ledger row per tile: data, or tombstone for an empty tile; raw tile pinned]
+```
+
+- **One epoch for the world** (plan 7.2): `OsmAcquirerConfig::epoch` ("YYMMDD"), default the latest 1 January of the UTC
+  year (`osm_epoch_for`: "260101" for any day of 2026). The URL is the index entry's `...-latest.osm.pbf` with `-latest`
+  replaced by `-<epoch>` (`dated_pbf_url`); the moving `-latest` file is never fetched. Changing the epoch is an operator
+  action and a new world, never automatic.
+- **Extract choice** (`choose_set`): the index (`index-v1.json`, stored as an origin blob; one request at create) gives each
+  extract's outer polygon. The key's halo box (key + `halo_m` 2000) is tested against the polygons projected to the key's UTM
+  zone with the exact integer predicates of `g2m::geom` (`classify_square` Interior = the whole box inside): the smallest
+  such extract (polygon area, ties by id) serves the key. A key near a border has no containing extract; then the smallest
+  extracts that together cover the sample points are used (Regierungsbezirk + state, never "the country" while smaller ones
+  cover it), merged by the existing `merge_osm_data` rule (earlier file wins ties, files in id order). Holes in a polygon are
+  ignored. A key no extract covers gets a tombstone ("no extract of the index covers this key") and no request.
+- **Download**: the published `<file>.md5` is fetched first (a missing dated file fails there, `NotFound`, with no big
+  transfer), then the file is read in `max_range_bytes` chunks through `FetcherRangeSource` (first read learns the ETag, the
+  rest carry `If-Match`; a 412, 200-to-range, ETag or size change is "remote changed"). The size is checked against
+  `max_file_bytes` after the first chunk (`LimitExceeded`). The file never sits in memory: chunks go to a `.part` file in
+  `work_dir` while SHA-256 and MD5 are computed; MD5 must equal the published one (`HashMismatch`, nothing stored), then
+  `AcquisitionStore::put_origin_file` moves the file into `origin_blobs/` (new: streaming hash, no in-memory copy;
+  `origin_file_path` gives the blob). The SHA-256 is the pin identity (`osm:<extract id>`); a `downloaded:<id>:<epoch>` source
+  event records URL, size, ETag, md5 and sha256, so a restart or a second key of the same extract downloads nothing.
+- **Import**: for the extract set, every level-2 tile of the key's zone that is served by exactly that set (Interior of the
+  one extract and not Interior of a smaller one; for a border set the tiles whose set equals it) and has no ledger row is
+  imported in ONE pass (`extract_region_set` over the stored file(s), exposed as `<id>-<epoch>.osm.pbf` by a hard link because
+  the PBF reader decides the format by the file name, then `import_osm` into memory). Per tile: a ledger row (`Data` with the
+  origin hashes of the files, or a `Tombstone` when the clip is empty) first, then the pinned raw tile - the crash order of
+  the store. `import_jobs` threads do not change the output (tested, 1 vs 4). A border tile is imported only after BOTH files
+  are present (acquire downloads both before it imports).
+- **Frozen**: a remote change during a download, or a file whose SHA-256 differs from `expected_pins` (the world's pin),
+  freezes the source exactly as for Mapterhorn (source event `frozen`, persists across a restart, no request after it,
+  known keys still answer `AlreadyPresent`).
+- **Status** (`OsmAcquirer::status()`, any thread, increment 8's progress line): phase Idle/Downloading/Importing/Frozen,
+  extract id, `bytes_done/bytes_total` of the file, `tiles_done/tiles_total` of the import, last error.
+
+Known limits: the index is fetched at every create (it is not pinned by an event: a new Geofabrik extract appearing between
+two runs can change the choice for keys not yet acquired, never for acquired ones); a tile that lies in a different UTM zone
+than the key is not part of the group and is imported when its own key is requested; the whole-extract import holds the
+extract's region set in memory (as the offline tiler does), so peak memory scales with the extract.
+
+Tests (`[acquisition][osm]`, tests/acquire/test_osm_acquirer.cpp): a Geofabrik double serves the committed Frankfurt-Hoechst
+fixture PBF under dated URLs with Range, If-Match, ETag and `.md5`; index parsing, dated URLs and the epoch rule (boundary
+seconds); MD5 RFC vectors; a key imports the whole extract once, every data tile equals a direct import of the same file,
+one origin file with the file's SHA-256, md5 before the first range, `If-Match` on every chunk after the first, no `-latest`
+request, a second key and a far key make no request; two adjacent extracts at a border (both fetched, tile equal to the direct
+import, deep-interior tiles of the other extract still pending); a wrong md5 refused with nothing stored; a missing dated file
+`NotFound` and an oversize file refused after the first chunk; a file replaced mid-download freezes, restart stays frozen without
+a request; a pin mismatch freezes; progress through the status; 1 vs 4 import threads. Recorded sabotages (each fails its
+cases): fetching the `-latest` URL, skipping the md5 comparison, using one extract at a border, ignoring the world's pin,
+ignoring the persisted freeze.
+
+Live smoke (manual, `g2m_acquire_smoke --source osm`, 2026-11-24, Bremen, the smallest sensible extract): epoch 260101,
+extract `bremen`, 4 requests (index, md5, two 16 MB chunks), 24,282,905 bytes (the index is 3.5 MB, the file 20,804,576),
+25.6 s from create to the last ledger row (84 data tiles, 0 tombstones), SHA-256
+`f53e7d31150ddb34a6464282ec58422c1dd8f16a7f69f7dee060d44a8fac9b51`, not frozen.

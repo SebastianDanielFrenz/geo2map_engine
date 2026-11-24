@@ -1,0 +1,501 @@
+// [acquisition][osm]: the OSM acquirer against an in-memory Geofabrik double that serves the committed Hoechst fixture
+// PBF (testdata/fixtures/osm) under dated URLs, with Range, If-Match, ETag and .md5 files. No outside network.
+#include "g2m/acquire/md5.h"
+#include "g2m/acquire/osm_acquirer.h"
+#include "g2m/core/geo/utm.h"
+#include "g2m/core/hash.h"
+#include "g2m/import/osm.h"
+#include "g2m/import/sink.h"
+#include "g2m/layer/region.h"
+#include "g2m/server/acquisition_config.h"
+#include "g2m/server/acquisition_store.h"
+#include "g2m/server/tile_store.h"
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <sstream>
+
+using namespace g2m;
+using nlohmann::json;
+
+namespace {
+
+std::filesystem::path fresh_dir(const char* name) {
+    static std::atomic<int> n{0};
+    auto p = std::filesystem::temp_directory_path() / ("g2m_osm_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
+    std::filesystem::remove_all(p);
+    return p;
+}
+
+std::string read_text(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    REQUIRE(f.good());
+    std::ostringstream o;
+    o << f.rdbuf();
+    return o.str();
+}
+
+class Fake final : public IFetcher {
+public:
+    struct File { std::string bytes; std::string etag; };
+    struct Seen { std::string url; bool range; std::string if_match; };
+    void put(const std::string& url, std::string bytes, std::string etag) {
+        std::lock_guard l(mu);
+        files[url] = {std::move(bytes), std::move(etag)};
+    }
+    void set_etag(const std::string& url, std::string etag) {
+        std::lock_guard l(mu);
+        files[url].etag = std::move(etag);
+    }
+    Result<FetchResponse> fetch(const FetchRequest& req) override {
+        std::function<void(const FetchRequest&)> hook_copy;
+        {
+            std::lock_guard l(mu);
+            hook_copy = hook;
+        }
+        if (hook_copy) hook_copy(req);
+        std::lock_guard l(mu);
+        seen.push_back({req.url, req.range.has_value(), req.if_match});
+        FetchResponse r;
+        const auto it = files.find(req.url);
+        if (it == files.end()) { r.http_status = 404; return r; }
+        const File& f = it->second;
+        if (!req.if_match.empty() && req.if_match != f.etag) { r.http_status = 412; return r; }
+        r.etag = f.etag;
+        if (!req.range) {
+            r.http_status = 200;
+            r.body.assign(f.bytes.begin(), f.bytes.end());
+            r.content_length = static_cast<std::int64_t>(f.bytes.size());
+            return r;
+        }
+        const std::uint64_t a = req.range->first;
+        const std::uint64_t b = std::min<std::uint64_t>(req.range->last, f.bytes.size() - 1);
+        r.http_status = 206;
+        r.range_start = static_cast<std::int64_t>(a);
+        r.range_total = static_cast<std::int64_t>(f.bytes.size());
+        if (a < f.bytes.size()) r.body.assign(f.bytes.begin() + static_cast<std::ptrdiff_t>(a), f.bytes.begin() + static_cast<std::ptrdiff_t>(b + 1));
+        r.content_length = static_cast<std::int64_t>(r.body.size());
+        return r;
+    }
+    std::size_t count(const std::string& needle) const {
+        std::lock_guard l(mu);
+        std::size_t n = 0;
+        for (const auto& s : seen) n += s.url.find(needle) != std::string::npos;
+        return n;
+    }
+    std::size_t total() const {
+        std::lock_guard l(mu);
+        return seen.size();
+    }
+    mutable std::mutex mu;
+    std::map<std::string, File> files;
+    std::vector<Seen> seen;
+    std::function<void(const FetchRequest&)> hook;
+};
+
+const char* kIndex = "https://geo.test/index-v1.json";
+constexpr const char* kEpoch = "260101";
+const geo::UtmZone kZone{32, geo::Hemisphere::North};
+
+std::string fixture_path() { return std::string(G2M_SOURCE_DIR) + "/testdata/fixtures/osm/frankfurt_hoechst.osm.pbf"; }
+
+struct Box { const char* id; double e0, e1, n0, n1; };
+
+std::string pbf_url(const char* id) { return std::string("https://geo.test/eu/") + id + "-latest.osm.pbf"; }
+std::string dated_url(const char* id) { return std::string("https://geo.test/eu/") + id + "-" + kEpoch + ".osm.pbf"; }
+
+// index-v1.json with rectangular extracts given in UTM 32N metres (their lon/lat corners are the polygon vertices).
+std::string make_index(const std::vector<Box>& boxes) {
+    const geo::Utm utm;
+    json features = json::array();
+    for (const auto& b : boxes) {
+        json ring = json::array();
+        for (const auto& [e, n] : {std::pair{b.e0, b.n0}, std::pair{b.e1, b.n0}, std::pair{b.e1, b.n1}, std::pair{b.e0, b.n1}, std::pair{b.e0, b.n0}}) {
+            const auto ll = utm.reverse(kZone, e, n);
+            ring.push_back(json::array({ll.lon, ll.lat}));
+        }
+        features.push_back({{"type", "Feature"},
+                            {"properties", {{"id", b.id}, {"name", b.id}, {"urls", {{"pbf", pbf_url(b.id)}}}}},
+                            {"geometry", {{"type", "Polygon"}, {"coordinates", json::array({ring})}}}});
+    }
+    return json({{"type", "FeatureCollection"}, {"features", features}}).dump();
+}
+
+std::vector<std::uint8_t> direct_body(const TileKey& k, bool* has = nullptr) {
+    ResolvedRegion r;
+    r.name = "direct";
+    r.scheme = geo::utm_scheme_name(k.zone);
+    r.level = 2;
+    r.halo_m = 2000;
+    r.tiles = {CoverageRun{k.y, k.x, k.x}};
+    r.tile_count = 1;
+    r.pbf_name = "f";
+    auto set = import::extract_region_set(fixture_path(), r);
+    REQUIRE(set.ok());
+    import::MemorySink sink;
+    auto rep = import::import_osm(r, *set, sink, "direct");
+    REQUIRE(rep.ok());
+    for (const auto& [id, entry] : sink.entries())
+        if (id.first == "g2m.src.osm" && id.second == k) {
+            if (has) *has = true;
+            return entry.body;
+        }
+    if (has) *has = false;
+    return {};
+}
+
+struct Rig {
+    std::filesystem::path dir;
+    Fake fake;
+    std::unique_ptr<AcquisitionStore> store;
+    std::unique_ptr<TileStore> raw;
+    OsmAcquirerConfig cfg;
+    std::string pbf;
+
+    explicit Rig(const char* name, std::vector<Box> boxes = {{"hessen_test", 465000, 485000, 5550000, 5570000}}, std::size_t range_bytes = 65536,
+                 bool serve_all = true)
+        : dir(fresh_dir(name)) {
+        pbf = read_text(fixture_path());
+        fake.put(kIndex, make_index(boxes), "\"idx\"");
+        if (serve_all)
+            for (const auto& b : boxes) serve(b.id, pbf);
+        const auto lim_text = read_text(std::filesystem::path(G2M_SOURCE_DIR) / "data" / "acquisition" / "limits.json");
+        auto lim = load_acquisition_limits(std::span<const std::byte>(reinterpret_cast<const std::byte*>(lim_text.data()), lim_text.size()));
+        REQUIRE(lim.ok());
+        cfg.limits = *lim;
+        cfg.limits.sources["osm"].max_range_bytes = static_cast<std::int64_t>(range_bytes);
+        cfg.source.id = "osm";
+        cfg.source.kind = AcquisitionSourceKind::OsmExtract;
+        cfg.source.index_url = kIndex;
+        cfg.source.coverage = "global";
+        cfg.source.halo_m = 2000;
+        cfg.source.epoch_rule = "latest_january_first";
+        cfg.source.raw_layer = "g2m.src.osm";
+        cfg.scope = "world";
+        cfg.layer = "g2m.src.osm";
+        cfg.epoch = kEpoch;
+        cfg.work_dir = dir / "work";
+        AcquisitionStoreConfig sc;
+        sc.dir = dir / "acq";
+        sc.inline_max_bytes = static_cast<std::int32_t>(lim->origin_inline_max_bytes);
+        auto s = AcquisitionStore::open(sc);
+        REQUIRE(s.ok());
+        store = std::move(*s);
+        TileStoreConfig tc;
+        tc.dir = dir / "raw";
+        auto r = TileStore::open(tc);
+        REQUIRE(r.ok());
+        raw = std::move(*r);
+    }
+    void serve(const char* id, const std::string& bytes, const std::string& etag = "\"e1\"") {
+        fake.put(dated_url(id), bytes, etag);
+        fake.put(dated_url(id) + ".md5", md5_hex(Md5::of(bytes)) + "  " + id + "-" + kEpoch + ".osm.pbf\n", "\"m\"");
+    }
+    std::unique_ptr<OsmAcquirer> acquirer(std::int64_t now = 1000) {
+        auto a = OsmAcquirer::create(fake, *store, *raw, cfg, now);
+        REQUIRE(a.ok());
+        return std::move(*a);
+    }
+    std::optional<std::vector<std::uint8_t>> stored_body(const TileKey& k) {
+        auto st = raw->get(TileAddress{cfg.scope, cfg.layer, k});
+        REQUIRE(st.ok());
+        if (!st->has_value()) return std::nullopt;
+        return (*st)->body;
+    }
+    std::size_t ledger_rows() {
+        auto l = store->ledger(0, 1000000);
+        REQUIRE(l.ok());
+        return l->size();
+    }
+};
+
+// A key whose halo box lies in the fixture's neighbourhood (Hoechst, UTM 32N x 463, y 5430) and has OSM data.
+const TileKey kKey{kZone, 2, 463, 5430};
+
+} // namespace
+
+TEST_CASE("osm: index parsing, dated URL and the epoch rule", "[acquisition][osm]") {
+    const std::string idx = make_index({{"hessen_test", 465000, 485000, 5550000, 5570000}});
+    auto parsed = parse_geofabrik_index(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(idx.data()), idx.size()));
+    REQUIRE(parsed.ok());
+    REQUIRE(parsed->size() == 1);
+    CHECK((*parsed)[0].id == "hessen_test");
+    CHECK((*parsed)[0].rings.size() == 1);
+    CHECK((*parsed)[0].rings[0].size() == 4);   // the closing vertex is dropped
+    CHECK(dated_pbf_url((*parsed)[0], "260101") == dated_url("hessen_test"));
+    OsmExtract odd;
+    odd.pbf_url = "https://x/y.osm.pbf";
+    CHECK(dated_pbf_url(odd, "260101").empty());
+    // the latest 1 January of the UTC year
+    CHECK(osm_epoch_for(1795564800) == "260101");   // 2026-11-24
+    CHECK(osm_epoch_for(1798761599) == "260101");   // 2026-12-31 23:59:59
+    CHECK(osm_epoch_for(1798761600) == "270101");   // 2027-01-01 00:00:00
+    CHECK(osm_epoch_for(1767225600) == "260101");   // 2026-01-01 00:00:00
+    CHECK(osm_epoch_for(1767225599) == "250101");   // 2025-12-31 23:59:59
+    const std::string junk = "{}";
+    CHECK_FALSE(parse_geofabrik_index(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(junk.data()), junk.size())).ok());
+}
+
+TEST_CASE("osm: MD5 matches the RFC 1321 vectors", "[acquisition][osm]") {
+    CHECK(md5_hex(Md5::of("")) == "d41d8cd98f00b204e9800998ecf8427e");
+    CHECK(md5_hex(Md5::of("abc")) == "900150983cd24fb0d6963f7d28e17f72");
+    CHECK(md5_hex(Md5::of("12345678901234567890123456789012345678901234567890123456789012345678901234567890")) == "57edf4a22be3c955ac49da2e2107b67a");
+    Md5 m;   // chunked == one piece
+    const std::string s(1000, 'x');
+    for (std::size_t i = 0; i < s.size(); i += 37) m.update(s.data() + i, std::min<std::size_t>(37, s.size() - i));
+    CHECK(md5_hex(m.finish()) == md5_hex(Md5::of(s)));
+}
+
+TEST_CASE("osm: a key imports its whole extract once; tiles equal a direct import; one dated file, range reads with If-Match", "[acquisition][osm]") {
+    Rig rig("main");
+    auto a = rig.acquirer();
+    REQUIRE(a->extracts_for(kKey) == std::vector<std::string>{"hessen_test"});
+    auto r = a->acquire(kKey, 2000);
+    INFO(std::string(r.ok() ? "" : r.error().message));
+    REQUIRE(r.ok());
+    CHECK(*r == AcquireOutcome::Imported);
+
+    // the dated file only, the published md5 before any range read, then chunked ranges carrying the learned ETag
+    CHECK(rig.fake.count("-latest") == 0);   // never the moving "-latest" file
+    std::size_t md5_at = 0, first_range = 0, ranges = 0, with_match = 0;
+    for (std::size_t i = 0; i < rig.fake.seen.size(); ++i) {
+        const auto& s = rig.fake.seen[i];
+        if (s.url == dated_url("hessen_test") + ".md5") md5_at = i + 1;
+        if (s.url == dated_url("hessen_test")) {
+            CHECK(s.range);
+            if (first_range == 0) first_range = i + 1;
+            ++ranges;
+            if (!s.if_match.empty()) { CHECK(s.if_match == "\"e1\""); ++with_match; }
+        }
+    }
+    CHECK(md5_at != 0);
+    CHECK(md5_at < first_range);
+    CHECK(ranges >= 10);                 // 800 KB in 64 KB chunks
+    CHECK(with_match == ranges - 1);     // the first read learns the ETag
+    CHECK_FALSE(std::filesystem::exists(rig.cfg.work_dir / ("osm-hessen_test-" + std::string(kEpoch) + ".part")));
+
+    // one origin file with the SHA-256 of the fixture
+    const auto sha = Sha256::of(std::span<const std::byte>(reinterpret_cast<const std::byte*>(rig.pbf.data()), rig.pbf.size()));
+    auto origins = rig.store->list_origin();
+    REQUIRE(origins.ok());
+    bool found = false;
+    for (const auto& o : *origins)
+        if (o.hash == sha) { found = true; CHECK(o.size == rig.pbf.size()); CHECK(o.pinned); }
+    CHECK(found);
+
+    // every tile of the key's extract set got a ledger row (data or tombstone); the key itself carries data equal to a direct import
+    CHECK(rig.ledger_rows() > 50);
+    bool has = false;
+    const auto want = direct_body(kKey, &has);
+    REQUIRE(has);
+    const auto got = rig.stored_body(kKey);
+    REQUIRE(got.has_value());
+    CHECK(*got == want);
+    std::size_t data_tiles = 0;
+    auto led = rig.store->ledger(0, 1000000);
+    REQUIRE(led.ok());
+    for (const auto& e : *led) {
+        if (e.kind != AcquisitionKind::Data) continue;
+        ++data_tiles;
+        CHECK(e.origins.size() == 1);
+        const auto k = TileKey::unpack(e.raw_key);
+        REQUIRE(k.has_value());
+        const auto body = rig.stored_body(*k);
+        REQUIRE(body.has_value());
+        CHECK(*body == direct_body(*k));
+    }
+    CHECK(data_tiles >= 3);
+
+    // another key of the same extract: no request, nothing changes
+    const auto before = rig.fake.total();
+    CHECK(*a->acquire(TileKey{kZone, 2, 462, 5429}, 3000) == AcquireOutcome::AlreadyPresent);
+    CHECK(*a->acquire(kKey, 3001) == AcquireOutcome::AlreadyPresent);
+    CHECK(rig.fake.total() == before);
+    // a key far outside every extract: a tombstone, no request
+    const TileKey far{kZone, 2, 100, 5430};
+    REQUIRE(a->extracts_for(far).empty());
+    CHECK(*a->acquire(far, 3002) == AcquireOutcome::NoData);
+    CHECK(rig.fake.total() == before);
+    const auto t = rig.store->find_ledger("osm", far.packed());
+    REQUIRE(t.ok());
+    REQUIRE(t->has_value());
+    CHECK((*t)->kind == AcquisitionKind::Tombstone);
+    CHECK(a->stats().bytes >= rig.pbf.size());
+}
+
+TEST_CASE("osm: at an extract border both extracts are fetched and the tile equals a direct import", "[acquisition][osm]") {
+    // west | east, the border at easting 475000 runs through the key's halo
+    Rig rig("border", {{"east_test", 475000, 485000, 5550000, 5570000}, {"west_test", 465000, 475000, 5550000, 5570000}});
+    auto a = rig.acquirer();
+    CHECK(a->extracts_for(kKey) == std::vector<std::string>{"east_test", "west_test"});
+    // a key deep inside one of them needs that one only
+    CHECK(a->extracts_for(TileKey{kZone, 2, 470, 5430}) == std::vector<std::string>{"east_test"});
+    auto r = a->acquire(kKey, 2000);
+    REQUIRE(r.ok());
+    CHECK(*r == AcquireOutcome::Imported);
+    CHECK(rig.fake.count(dated_url("east_test")) > 1);
+    CHECK(rig.fake.count(dated_url("west_test")) > 1);
+    const auto got = rig.stored_body(kKey);
+    REQUIRE(got.has_value());
+    CHECK(*got == direct_body(kKey));
+    // the ledger row links the files' origin (both files are the same bytes here: one distinct origin)
+    auto e = rig.store->find_ledger("osm", kKey.packed());
+    REQUIRE(e.ok());
+    REQUIRE(e->has_value());
+    CHECK((*e)->origins.size() == 1);
+    // only the border group was imported: a deep-interior tile of west_test is still pending (no ledger row)
+    auto deep = rig.store->find_ledger("osm", TileKey{kZone, 2, 450, 5430}.packed());
+    REQUIRE(deep.ok());
+    CHECK_FALSE(deep->has_value());
+}
+
+TEST_CASE("osm: a wrong published md5 is refused and leaves nothing behind", "[acquisition][osm]") {
+    Rig rig("md5");
+    rig.fake.put(dated_url("hessen_test") + ".md5", std::string(32, '0') + "  x\n", "\"m\"");
+    auto a = rig.acquirer();
+    auto r = a->acquire(kKey, 2000);
+    REQUIRE_FALSE(r.ok());
+    CHECK(r.error().code == ErrorCode::HashMismatch);
+    CHECK(r.error().message.find("md5") != std::string::npos);
+    CHECK_FALSE(a->frozen());
+    CHECK(rig.ledger_rows() == 0);
+    CHECK_FALSE(rig.stored_body(kKey).has_value());
+    auto origins = rig.store->list_origin();
+    REQUIRE(origins.ok());
+    for (const auto& o : *origins) CHECK(o.size < rig.pbf.size());   // only the index blob
+    CHECK_FALSE(std::filesystem::exists(rig.cfg.work_dir / ("osm-hessen_test-" + std::string(kEpoch) + ".part")));
+}
+
+TEST_CASE("osm: a missing dated file is NotFound and a file above max_file_bytes is refused before it is read", "[acquisition][osm]") {
+    Rig missing("missing", {{"hessen_test", 465000, 485000, 5550000, 5570000}}, 65536, /*serve_all=*/false);
+    auto a = missing.acquirer();
+    auto r = a->acquire(kKey, 2000);
+    REQUIRE_FALSE(r.ok());
+    CHECK(r.error().code == ErrorCode::NotFound);
+    CHECK_FALSE(a->frozen());
+
+    Rig big("big");
+    big.cfg.limits.sources["osm"].max_file_bytes = 100000;   // the fixture is 800 KB
+    auto b = big.acquirer();
+    auto rb = b->acquire(kKey, 2000);
+    REQUIRE_FALSE(rb.ok());
+    CHECK(rb.error().code == ErrorCode::LimitExceeded);
+    CHECK(big.fake.count(dated_url("hessen_test")) == 2);   // the .md5 and the first chunk only
+    CHECK(big.ledger_rows() == 0);
+}
+
+TEST_CASE("osm: a file replaced mid-download freezes the source, a restart stays frozen without a request, the ledger still answers", "[acquisition][osm]") {
+    Rig rig("freeze");
+    std::atomic<int> n{0};
+    rig.fake.hook = [&](const FetchRequest& req) {
+        if (req.url == dated_url("hessen_test") && req.range && ++n == 3) rig.fake.set_etag(req.url, "\"e2\"");
+    };
+    auto a = rig.acquirer();
+    auto r = a->acquire(kKey, 2000);
+    REQUIRE(r.ok());
+    CHECK(*r == AcquireOutcome::Frozen);
+    CHECK(a->frozen());
+    CHECK(a->frozen_reason().find("remote changed") != std::string::npos);
+    CHECK(a->status().phase == OsmStatus::Phase::Frozen);
+    CHECK(rig.ledger_rows() == 0);
+    CHECK_FALSE(rig.stored_body(kKey).has_value());
+    CHECK_FALSE(std::filesystem::exists(rig.cfg.work_dir / ("osm-hessen_test-" + std::string(kEpoch) + ".part")));
+
+    // a tombstone written before the freeze still answers; a restart makes no request at all
+    rig.fake.hook = nullptr;
+    const auto before = rig.fake.total();
+    auto b = rig.acquirer(5000);
+    CHECK(rig.fake.total() == before);   // not even the index
+    CHECK(b->frozen());
+    CHECK(*b->acquire(kKey, 5001) == AcquireOutcome::Frozen);
+    CHECK(rig.fake.total() == before);
+    auto ev = rig.store->source_events("osm");
+    REQUIRE(ev.ok());
+    CHECK(std::count_if(ev->begin(), ev->end(), [](const SourceEvent& e) { return e.kind == "frozen"; }) == 1);
+}
+
+TEST_CASE("osm: a file that differs from the world's pin freezes the source", "[acquisition][osm]") {
+    Rig rig("pin");
+    SourcePin wrong;
+    wrong.source_id = "osm:hessen_test";
+    wrong.identity.fill(7);
+    rig.cfg.expected_pins["hessen_test"] = wrong;
+    auto a = rig.acquirer();
+    auto r = a->acquire(kKey, 2000);
+    REQUIRE(r.ok());
+    CHECK(*r == AcquireOutcome::Frozen);
+    CHECK(rig.ledger_rows() == 0);
+    // and with the right identity it imports
+    Rig ok("pin_ok");
+    SourcePin right;
+    right.source_id = "osm:hessen_test";
+    right.identity = Sha256::of(std::span<const std::byte>(reinterpret_cast<const std::byte*>(ok.pbf.data()), ok.pbf.size()));
+    ok.cfg.expected_pins["hessen_test"] = right;
+    auto b = ok.acquirer();
+    CHECK(*b->acquire(kKey, 2000) == AcquireOutcome::Imported);
+}
+
+TEST_CASE("osm: status shows the download, then the import, then idle", "[acquisition][osm]") {
+    Rig rig("status");
+    auto a = rig.acquirer();
+    std::vector<OsmStatus> seen;
+    std::mutex mu;
+    OsmAcquirer* ap = a.get();
+    rig.fake.hook = [&](const FetchRequest& req) {
+        if (req.url != dated_url("hessen_test") || !req.range) return;
+        std::lock_guard l(mu);
+        seen.push_back(ap->status());
+    };
+    CHECK(a->status().phase == OsmStatus::Phase::Idle);
+    REQUIRE(*a->acquire(kKey, 2000) == AcquireOutcome::Imported);
+    REQUIRE(seen.size() >= 10);
+    std::uint64_t last = 0;
+    bool total_known = false;
+    for (const auto& s : seen) {
+        CHECK(s.phase == OsmStatus::Phase::Downloading);
+        CHECK(s.extract_id == "hessen_test");
+        CHECK(s.bytes_done >= last);
+        last = s.bytes_done;
+        if (s.bytes_total != 0) { total_known = true; CHECK(s.bytes_total == rig.pbf.size()); }
+    }
+    CHECK(total_known);
+    const auto end = a->status();
+    CHECK(end.phase == OsmStatus::Phase::Idle);
+    CHECK(end.tiles_total > 50);
+    CHECK(end.tiles_done == end.tiles_total);
+}
+
+TEST_CASE("osm: 1 and 4 import threads store identical tiles", "[acquisition][osm]") {
+    const auto dump = [&](unsigned jobs) {
+        Rig rig(jobs == 1 ? "jobs1" : "jobs4");
+        rig.cfg.import_jobs = jobs;
+        auto a = rig.acquirer();
+        REQUIRE(*a->acquire(kKey, 2000) == AcquireOutcome::Imported);
+        std::map<std::uint64_t, std::string> out;
+        auto led = rig.store->ledger(0, 1000000);
+        REQUIRE(led.ok());
+        for (const auto& e : *led) {
+            std::string v = e.kind == AcquisitionKind::Data ? "data:" : "tomb:";
+            if (e.kind == AcquisitionKind::Data) {
+                const auto k = TileKey::unpack(e.raw_key);
+                const auto body = rig.stored_body(*k);
+                REQUIRE(body.has_value());
+                v += to_hex(Sha256::of(std::span<const std::byte>(reinterpret_cast<const std::byte*>(body->data()), body->size())));
+            }
+            out[e.raw_key] = v;
+        }
+        return out;
+    };
+    const auto one = dump(1);
+    const auto four = dump(4);
+    CHECK(one.size() > 50);
+    CHECK(one == four);
+}

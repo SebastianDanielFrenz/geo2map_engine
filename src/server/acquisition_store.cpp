@@ -395,6 +395,71 @@ Result<std::unique_ptr<AcquisitionStore>> AcquisitionStore::open(const Acquisiti
 
 // ---- origin ---------------------------------------------------------------------------------------------------
 
+Result<OriginHash> AcquisitionStore::put_origin_file(const std::filesystem::path& file, std::int64_t at) {
+    std::lock_guard lock(impl_->mu);
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(file, ec);
+    if (ec) return make_error(ErrorCode::Io, "acquisition store: cannot stat " + path_utf8(file));
+    Sha256 sha;
+    {
+        std::ifstream f(file, std::ios::binary);
+        if (!f) return make_error(ErrorCode::Io, "acquisition store: cannot read " + path_utf8(file));
+        std::vector<char> buf(1 << 20);
+        while (f) {
+            f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+            if (f.gcount() > 0) sha.update(buf.data(), static_cast<std::size_t>(f.gcount()));
+        }
+    }
+    const OriginHash h = sha.finish();
+    {
+        Impl::Stmt q(*impl_, "SELECT 1 FROM origin WHERE hash = ?1");
+        q.hash(1, h);
+        const int rc = q.step();
+        if (rc == SQLITE_ROW) { std::filesystem::remove(file, ec); return h; }
+        if (rc != SQLITE_DONE) return impl_->db_error(rc, "origin lookup");
+    }
+    if (size <= static_cast<std::uintmax_t>(std::max(0, impl_->cfg.inline_max_bytes))) {
+        std::ifstream f(file, std::ios::binary);
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        f.close();
+        auto r = impl_->put_origin_impl(bytes, at);
+        if (!r) return r.error();
+        std::filesystem::remove(file, ec);
+        return *r;
+    }
+    const auto p = impl_->blob_path(h);
+    std::filesystem::create_directories(p.parent_path(), ec);
+    if (ec) return make_error(ErrorCode::Io, "acquisition store: cannot create " + path_utf8(p.parent_path()));
+    if (!std::filesystem::exists(p, ec)) {
+        std::filesystem::rename(file, p, ec);
+        if (ec) {
+            ec.clear();
+            std::filesystem::copy_file(file, p, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) return make_error(ErrorCode::Io, "acquisition store: cannot move " + path_utf8(file) + " into the store");
+            std::filesystem::remove(file, ec);
+        }
+    } else {
+        std::filesystem::remove(file, ec);
+    }
+    Impl::Stmt q(*impl_, "INSERT INTO origin(hash, size, data, pinned, stored_at) VALUES(?1, ?2, ?3, 0, ?4)");
+    q.hash(1, h).i64(2, static_cast<std::int64_t>(size));
+    q.null(3);
+    q.i64(4, at);
+    if (auto r = impl_->run(q, "origin insert"); !r) return r.error();
+    return h;
+}
+
+Result<std::optional<std::filesystem::path>> AcquisitionStore::origin_file_path(const OriginHash& hash) {
+    std::lock_guard lock(impl_->mu);
+    Impl::Stmt q(*impl_, "SELECT data IS NULL FROM origin WHERE hash = ?1");
+    q.hash(1, hash);
+    const int rc = q.step();
+    if (rc == SQLITE_DONE) return std::optional<std::filesystem::path>{};
+    if (rc != SQLITE_ROW) return impl_->db_error(rc, "origin lookup");
+    if (q.col_i64(0) == 0) return std::optional<std::filesystem::path>{};
+    return std::optional<std::filesystem::path>(impl_->blob_path(hash));
+}
+
 Result<OriginHash> AcquisitionStore::put_origin(std::span<const std::uint8_t> bytes, std::int64_t at) {
     std::lock_guard lock(impl_->mu);
     return impl_->put_origin_impl(bytes, at);

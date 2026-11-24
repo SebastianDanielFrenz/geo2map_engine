@@ -7,6 +7,7 @@
 #include <sqlite3.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -17,7 +18,7 @@ namespace {
 
 std::filesystem::path fresh_dir(const char* name) {
     static std::atomic<int> n{0};
-    auto p = std::filesystem::temp_directory_path() / ("g2m_acq_" + std::string(name) + "_" + std::to_string(n++));
+    auto p = std::filesystem::temp_directory_path() / ("g2m_acq_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
     std::filesystem::remove_all(p);
     return p;
 }
@@ -363,4 +364,54 @@ TEST_CASE("store reopens with the same content; a future schema version is refus
     auto s = AcquisitionStore::open(c);
     REQUIRE_FALSE(s.ok());
     CHECK(s.error().code == ErrorCode::Unsupported);
+}
+
+TEST_CASE("origin store: a file is hashed in chunks and moved in, small files go inline, a repeat removes the source", "[acquisition][store]") {
+    const auto dir = fresh_dir("origin_file");
+    auto st = open_store(dir);
+    std::filesystem::create_directories(dir / "in");
+    const std::string big(3 * 1024 * 1024 + 17, 'q');
+    const auto write = [&](const char* name, const std::string& s) {
+        const auto p = dir / "in" / name;
+        std::ofstream(p, std::ios::binary) << s;
+        return p;
+    };
+    const auto pf = write("big.bin", big);
+    auto h = st->put_origin_file(pf, 100);
+    REQUIRE(h.ok());
+    CHECK(*h == hash_str(big));
+    CHECK_FALSE(std::filesystem::exists(pf));   // moved
+    auto path = st->origin_file_path(*h);
+    REQUIRE(path.ok());
+    REQUIRE(path->has_value());
+    CHECK(std::filesystem::file_size(**path) == big.size());
+    auto got = st->get_origin(*h);
+    REQUIRE(got.ok());
+    REQUIRE(got->has_value());
+    CHECK((*got)->size() == big.size());
+
+    // the same bytes again: the new file is removed, nothing changes
+    const auto again = write("again.bin", big);
+    CHECK(*st->put_origin_file(again, 200) == *h);
+    CHECK_FALSE(std::filesystem::exists(again));
+    auto list = st->list_origin();
+    REQUIRE(list.ok());
+    CHECK(list->size() == 1);
+
+    // at or below inline_max_bytes (16) the bytes live in the database
+    const auto ps = write("small.bin", "tiny");
+    auto hs = st->put_origin_file(ps, 300);
+    REQUIRE(hs.ok());
+    CHECK(*hs == hash_str("tiny"));
+    CHECK_FALSE(std::filesystem::exists(ps));
+    auto sp = st->origin_file_path(*hs);
+    REQUIRE(sp.ok());
+    CHECK_FALSE(sp->has_value());
+    CHECK((*st->get_origin(*hs))->size() == 4);
+    // an unknown hash and a missing file
+    OriginHash none{};
+    auto np = st->origin_file_path(none);
+    REQUIRE(np.ok());
+    CHECK_FALSE(np->has_value());
+    CHECK_FALSE(st->put_origin_file(dir / "in" / "nope.bin", 400).ok());
 }

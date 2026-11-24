@@ -50,3 +50,5 @@ garbage; the operator's lever is the size of the visited world, or starting a fr
 open if missing like the served tables (no schema version change). `kind` "frozen" is written when a source reports that
 the remote file changed; `detail` is JSON with the reason. A repeat of the same event is `AlreadyPresent`.
 
+Source event kinds used so far: `frozen` (any source), `downloaded:<extract id>:<epoch>` (osm; detail JSON with url, size,
+etag, md5, sha256 - the origin hash of the extract file).

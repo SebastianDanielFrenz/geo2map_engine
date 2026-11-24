@@ -5,10 +5,13 @@
 //       [--max-total-bytes 52428800] [--max-requests-per-s 2] [--keys N]
 //       [--local-store DIR --local-scope S --local-layer L]  keys are taken from that store (level 2), heights compared
 //       [--lon L --lat B]                                    else N keys around this point
+//   --source osm [--lon L --lat B] [--epoch YYMMDD] [--index-url U]   the OSM acquirer: ONE key at that point (default
+//       Bremen) = one whole Geofabrik extract; use a small extract and a cap that fits it (e.g. --max-total-bytes 157286400)
 //
 // Not a test: it makes real requests. It refuses to start without --i-understand-this-uses-the-network. The default
 // User-Agent has an empty contact (the operator's contact belongs in a local overlay, never in this tool or the repo).
 #include "g2m/acquire/mapterhorn.h"
+#include "g2m/acquire/osm_acquirer.h"
 #include "g2m/core/geo/utm.h"
 #include "g2m/http/http_fetcher.h"
 #include "g2m/layer/src_elev.h"
@@ -18,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -116,6 +120,56 @@ int main(int argc, char** argv) {
     tc.dir = out / "raw";
     auto raw = TileStore::open(tc);
     if (!raw) { std::fprintf(stderr, "raw store: %s\n", raw.error().message.c_str()); return 1; }
+
+    if (get("source", "mapterhorn") == "osm") {
+        OsmAcquirerConfig oc;
+        oc.limits = *lim;
+        oc.source.id = "osm";
+        oc.source.kind = AcquisitionSourceKind::OsmExtract;
+        oc.source.index_url = get("index-url", "https://download.geofabrik.de/index-v1.json");
+        oc.source.coverage = "global";
+        oc.source.halo_m = 2000;
+        oc.source.epoch_rule = "latest_january_first";
+        oc.source.raw_layer = "g2m.src.osm";
+        oc.scope = "smoke";
+        oc.layer = "g2m.src.osm";
+        oc.epoch = get("epoch", "");
+        oc.work_dir = out / "work";
+        oc.import_jobs = 4;
+        const double lon = std::stod(get("lon", "8.81")), lat = std::stod(get("lat", "53.08"));
+        const auto zone = geo::utm_standard_zone(lat, lon);
+        if (!zone) { std::fprintf(stderr, "point outside UTM\n"); return 1; }
+        const geo::Utm utm;
+        const auto f = utm.forward(*zone, lat, lon);
+        const TileKey key{*zone, 2, static_cast<std::int32_t>(std::floor(f.easting / 1024.0)), static_cast<std::int32_t>(std::floor(f.northing / 1024.0))};
+        const auto now = static_cast<std::int64_t>(std::time(nullptr));
+        const auto t0 = std::chrono::steady_clock::now();
+        auto acq = OsmAcquirer::create(fetcher, **store, **raw, oc, now);
+        if (!acq) { std::fprintf(stderr, "create: %s\n", acq.error().message.c_str()); return 1; }
+        std::printf("epoch %s, extracts for the key:", (*acq)->epoch().c_str());
+        for (const auto& id : (*acq)->extracts_for(key)) std::printf(" %s", id.c_str());
+        std::printf("\n");
+        auto r = (*acq)->acquire(key, now);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!r) std::printf("ERROR %s\n", r.error().message.c_str());
+        else std::printf("key %llu (x %d y %d): outcome %d\n", static_cast<unsigned long long>(key.packed()), key.x, key.y, static_cast<int>(*r));
+        const auto st = (*acq)->status();
+        std::printf("tiles %llu of %llu, bytes %llu of %llu\n", static_cast<unsigned long long>(st.tiles_done), static_cast<unsigned long long>(st.tiles_total),
+                    static_cast<unsigned long long>(st.bytes_done), static_cast<unsigned long long>(st.bytes_total));
+        std::printf("requests %llu, bytes %llu, time %.1f s\n", static_cast<unsigned long long>(fetcher.requests()),
+                    static_cast<unsigned long long>(fetcher.bytes()), secs);
+        auto ev = (*store)->source_events("osm");
+        if (ev)
+            for (const auto& e : *ev) std::printf("event %s %s\n", e.kind.c_str(), e.detail.c_str());
+        auto led = (*store)->ledger(0, 10000000);
+        if (led) {
+            std::size_t data = 0, tomb = 0;
+            for (const auto& e : *led) (e.kind == AcquisitionKind::Data ? data : tomb)++;
+            std::printf("ledger: %zu data tiles, %zu tombstones\n", data, tomb);
+        }
+        std::printf("frozen: %s\n", (*acq)->frozen() ? "yes" : "no");
+        return r ? 0 : 1;
+    }
 
     MapterhornConfig cfg;
     cfg.limits = *lim;

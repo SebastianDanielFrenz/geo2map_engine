@@ -20,6 +20,7 @@
 #include <webp/encode.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -37,7 +38,7 @@ constexpr double kLon = 8.5, kLat = 50.0;    // inside UTM 32N
 
 std::filesystem::path fresh_dir(const char* name) {
     static std::atomic<int> n{0};
-    auto p = std::filesystem::temp_directory_path() / ("g2m_mh_" + std::string(name) + "_" + std::to_string(n++));
+    auto p = std::filesystem::temp_directory_path() / ("g2m_mh_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
     std::filesystem::remove_all(p);
     return p;
 }

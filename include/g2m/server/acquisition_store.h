@@ -132,6 +132,13 @@ public:
     // ---- origin store -------------------------------------------------------------------------------------------
     // Stores the bytes (idempotent, content addressed) and returns their SHA-256. Unreferenced blobs are unpinned.
     Result<OriginHash> put_origin(std::span<const std::uint8_t> bytes, std::int64_t at);
+    // A large download that already is a file (never held in memory): hashes it in chunks, then MOVES it into the blob
+    // directory (copy if the volumes differ) and registers it; a file at or below inline_max_bytes is stored inline.
+    // The source file is gone afterwards. Idempotent: a hash already stored removes the source file and returns it.
+    Result<OriginHash> put_origin_file(const std::filesystem::path& file, std::int64_t at);
+    // The blob file of a stored origin that is not inline (nullopt: unknown hash or inline). The file is read-only
+    // for the caller; its hash is not re-checked here.
+    Result<std::optional<std::filesystem::path>> origin_file_path(const OriginHash& hash);
     Result<std::optional<std::vector<std::uint8_t>>> get_origin(const OriginHash& hash);   // verifies the hash
     Result<std::vector<OriginInfo>> list_origin();                                          // ascending hash
     // A successful fetch only (transient failures write no row).
