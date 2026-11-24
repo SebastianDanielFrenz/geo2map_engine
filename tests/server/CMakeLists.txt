@@ -9,6 +9,7 @@ add_executable(g2m_server_tests
   test_server.cpp
   test_client_cache.cpp
   test_acquisition_config.cpp
+  test_acquisition_store.cpp
 )
 target_link_libraries(g2m_server_tests PRIVATE
   g2m_server g2m_client g2m_dep_sqlite3 g2m_dep_json g2m_test_catch_main g2m_warnings g2m_options

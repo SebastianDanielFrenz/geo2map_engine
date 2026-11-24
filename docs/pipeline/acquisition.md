@@ -33,7 +33,7 @@ embedded copy and no number in code. Every number is an integer.
 
 | Block | Keys |
 |---|---|
-| `global` | `origin_store_cap_bytes`, `acquisition_queue_max`, `on_remote_changed` (only `"freeze"`), `user_agent`, `user_agent_contact` |
+| `global` | `origin_store_cap_bytes`, `origin_inline_max_bytes` (blobs up to this size are stored inside the SQLite file, larger ones as files; default 65536), `acquisition_queue_max`, `on_remote_changed` (only `"freeze"`), `user_agent`, `user_agent_contact` |
 | `defaults` | `max_concurrent_requests_per_host`, `max_requests_per_second_per_host`, `max_bytes_per_hour_per_source`, `max_bytes_per_day_per_source`, `range_merge_gap_bytes`, `max_range_bytes`, `max_file_bytes`, `request_timeout_s`, `retry_max_attempts`, `retry_base_s`, `retry_max_s`, `circuit_open_after_failures`, `circuit_open_s`, `directory_cache_bytes`, `prefetch_radius_m` |
 | `sources.<id>` | any subset of the `defaults` keys; the source's block is the defaults with these overrides (OSM: one connection, 1 request per second, 4 GiB per hour, 1800 s timeout, 20 km prefetch) |
 | `pmtiles` | the PMTiles v3 reader's safety limits (`max_archive_bytes` 1 TiB for the 355.6 GB planet archive, `max_root_bytes`, `max_directory_bytes`, `max_directory_entries`, `max_leaf_directory_bytes`, `max_tile_bytes`, `max_leaf_depth`); the Python reference's total-leaf caps are replaced by `directory_cache_bytes` |
@@ -97,3 +97,14 @@ stays the reference: the header, directory, varint and Hilbert-id rules are the 
 - `on_remote_changed` is `freeze`: a changed remote file never changes a tile already served; a new source pin is an
   explicit operator action and gives a new world id.
 - No network in tests; fixtures are served from a local HTTP server.
+
+## Acquisition store (increment 2)
+
+`g2m/server/acquisition_store.h` keeps what was fetched and what it was fetched for in `acquisition.sqlite3`
+(schema, crash order, repair table and growth in docs/formats/acquisition_db.md): the origin store (content addressed,
+small blobs inline in SQLite up to `origin_inline_max_bytes`, larger ones as files), source pins, worlds (sealed, with
+an id over versions, settings and the pins they started with), and the append-only acquisition ledger with tombstones
+for definitive absence. `commit_acquisition` fixes the crash order: blobs, then one ledger transaction, then the
+source-store write; `reconcile` lists ledger rows whose source row is missing and refuses orphans. Tests
+(`[acquisition]`): both crash points by fault injection, apply failure and healing repeat, atomic ledger append,
+append-only triggers, world id and seal, damaged blob, schema version.

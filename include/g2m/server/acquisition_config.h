@@ -53,6 +53,7 @@ enum class OnRemoteChanged : std::uint8_t { Freeze = 0 };   // the only policy o
 
 struct AcquisitionLimits {
     std::int64_t origin_store_cap_bytes = 0;
+    std::int32_t origin_inline_max_bytes = 0;   // origin blobs up to this size live inside the SQLite file, larger ones as files
     std::int32_t acquisition_queue_max = 0;
     OnRemoteChanged on_remote_changed = OnRemoteChanged::Freeze;
     std::string user_agent;            // product part, e.g. "geo2map/0.1"

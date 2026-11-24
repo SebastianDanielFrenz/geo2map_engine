@@ -52,6 +52,7 @@ TEST_CASE("acquisition limits: the shipped file equals the documented defaults",
     REQUIRE(r.ok());
     const AcquisitionLimits& l = *r;
     CHECK(l.origin_store_cap_bytes == 100ll * 1024 * 1024 * 1024);
+    CHECK(l.origin_inline_max_bytes == 65536);
     CHECK(l.acquisition_queue_max == 4096);
     CHECK(l.on_remote_changed == OnRemoteChanged::Freeze);
     CHECK(l.user_agent == "geo2map/0.1");
@@ -135,6 +136,7 @@ TEST_CASE("acquisition limits: wrong types and out-of-range values are rejected 
     expect_rejected([](json& j) { j["defaults"]["max_bytes_per_hour_per_source"] = -1; }, "max_bytes_per_hour_per_source out of range");
     expect_rejected([](json& j) { j["defaults"]["retry_max_attempts"] = 21; }, "retry_max_attempts out of range");
     expect_rejected([](json& j) { j["defaults"]["prefetch_radius_m"] = 200001; }, "prefetch_radius_m out of range");
+    expect_rejected([](json& j) { j["global"]["origin_inline_max_bytes"] = -1; }, "global.origin_inline_max_bytes out of range");
     expect_rejected([](json& j) { j["global"]["acquisition_queue_max"] = 0; }, "global.acquisition_queue_max out of range");
     expect_rejected([](json& j) { j["global"]["origin_store_cap_bytes"] = true; }, "global.origin_store_cap_bytes must be an integer");
     expect_rejected([](json& j) { j["pmtiles"]["max_root_bytes"] = 16258; }, "pmtiles.max_root_bytes out of range");

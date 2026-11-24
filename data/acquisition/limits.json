@@ -3,6 +3,7 @@
   "source": "Every number is an [AS] engineering budget chosen so that one server stays a polite, small client of its sources (docs/pipeline/acquisition.md section 'Limits'). Values are integers: bytes, seconds, counts, metres. An operator overrides any key in a local overlay file of the same format (never committed), merged last.",
   "global": {
     "origin_store_cap_bytes": 107374182400,
+    "origin_inline_max_bytes": 65536,
     "acquisition_queue_max": 4096,
     "on_remote_changed": "freeze",
     "user_agent": "geo2map/0.1",
