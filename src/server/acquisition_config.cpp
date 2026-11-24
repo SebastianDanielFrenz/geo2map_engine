@@ -90,16 +90,20 @@ Result<AcquisitionLimits> load_acquisition_limits(std::span<const std::byte> bas
     {
         const auto* g = rd.field(j, "root", "global");
         std::string policy;
-        if (!g || !rd.keys(*g, "global", {"origin_store_cap_bytes", "origin_inline_max_bytes", "acquisition_queue_max", "on_remote_changed", "user_agent", "user_agent_contact"}) ||
+        if (!g || !rd.keys(*g, "global", {"origin_store_cap_bytes", "origin_inline_max_bytes", "acquisition_queue_max", "on_remote_changed", "user_agent", "user_agent_contact", "tls_ca_bundle_path"}) ||
             !rd.integer64(*g, "global", "origin_store_cap_bytes", 0, kPiB, out.origin_store_cap_bytes) ||
             !rd.integer(*g, "global", "origin_inline_max_bytes", 0, 1 << 20, out.origin_inline_max_bytes) ||
             !rd.integer(*g, "global", "acquisition_queue_max", 1, 1000000, out.acquisition_queue_max) ||
             !rd.text(*g, "global", "on_remote_changed", policy) || !rd.text(*g, "global", "user_agent", out.user_agent) ||
-            !rd.text(*g, "global", "user_agent_contact", out.user_agent_contact)) return fail();
+            !rd.text(*g, "global", "user_agent_contact", out.user_agent_contact) ||
+            !rd.text(*g, "global", "tls_ca_bundle_path", out.tls_ca_bundle_path)) return fail();
         if (policy != "freeze") { rd.fail("global.on_remote_changed must be \"freeze\""); return fail(); }
         out.on_remote_changed = OnRemoteChanged::Freeze;
         if (out.user_agent.empty() || out.user_agent.size() > 120 || !printable_ascii(out.user_agent)) {
             rd.fail("global.user_agent must be 1..120 printable ASCII characters"); return fail();
+        }
+        if (out.tls_ca_bundle_path.size() > 400 || !printable_ascii(out.tls_ca_bundle_path)) {
+            rd.fail("global.tls_ca_bundle_path must be at most 400 printable ASCII characters"); return fail();
         }
         if (out.user_agent_contact.size() > 200 || !printable_ascii(out.user_agent_contact)) {
             rd.fail("global.user_agent_contact must be at most 200 printable ASCII characters"); return fail();

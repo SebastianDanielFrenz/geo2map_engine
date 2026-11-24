@@ -7,7 +7,8 @@
     "acquisition_queue_max": 4096,
     "on_remote_changed": "freeze",
     "user_agent": "geo2map/0.1",
-    "user_agent_contact": ""
+    "user_agent_contact": "",
+    "tls_ca_bundle_path": ""
   },
   "defaults": {
     "max_concurrent_requests_per_host": 4,

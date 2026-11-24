@@ -58,6 +58,7 @@ struct AcquisitionLimits {
     OnRemoteChanged on_remote_changed = OnRemoteChanged::Freeze;
     std::string user_agent;            // product part, e.g. "geo2map/0.1"
     std::string user_agent_contact;    // operator's contact, empty = none
+    std::string tls_ca_bundle_path;    // PEM CA bundle for https; empty = system store (Windows) / /etc/ssl/certs/ca-certificates.crt
     SourceLimits defaults;
     std::map<std::string, SourceLimits> sources;   // id -> defaults with that source's overrides applied
     PmtilesLimits pmtiles;

@@ -241,6 +241,7 @@ add_subdirectory(src)
 # sidecar server binary apps/g2m_server.
 if(G2M_BUILD_HTTP)
   include(cmake/deps_http.cmake)
+  include(cmake/deps_tls.cmake)
   add_subdirectory(src/http)
   if(G2M_BUILD_APPS)
     add_subdirectory(apps/g2m_server)

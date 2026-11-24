@@ -33,7 +33,7 @@ embedded copy and no number in code. Every number is an integer.
 
 | Block | Keys |
 |---|---|
-| `global` | `origin_store_cap_bytes`, `origin_inline_max_bytes` (blobs up to this size are stored inside the SQLite file, larger ones as files; default 65536), `acquisition_queue_max`, `on_remote_changed` (only `"freeze"`), `user_agent`, `user_agent_contact` |
+| `global` | `origin_store_cap_bytes`, `origin_inline_max_bytes` (blobs up to this size are stored inside the SQLite file, larger ones as files; default 65536), `acquisition_queue_max`, `on_remote_changed` (only `"freeze"`), `user_agent`, `user_agent_contact`, `tls_ca_bundle_path` (PEM CA bundle for https; empty = the Windows system store, or `/etc/ssl/certs/ca-certificates.crt` elsewhere) |
 | `defaults` | `max_concurrent_requests_per_host`, `max_requests_per_second_per_host`, `max_bytes_per_hour_per_source`, `max_bytes_per_day_per_source`, `range_merge_gap_bytes`, `max_range_bytes`, `max_file_bytes`, `request_timeout_s`, `retry_max_attempts`, `retry_base_s`, `retry_max_s`, `circuit_open_after_failures`, `circuit_open_s`, `directory_cache_bytes`, `prefetch_radius_m` |
 | `sources.<id>` | any subset of the `defaults` keys; the source's block is the defaults with these overrides (OSM: one connection, 1 request per second, 4 GiB per hour, 1800 s timeout, 20 km prefetch) |
 | `pmtiles` | the PMTiles v3 reader's safety limits (`max_archive_bytes` 1 TiB for the 355.6 GB planet archive, `max_root_bytes`, `max_directory_bytes`, `max_directory_entries`, `max_leaf_directory_bytes`, `max_tile_bytes`, `max_leaf_depth`); the Python reference's total-leaf caps are replaced by `directory_cache_bytes` |
@@ -61,11 +61,9 @@ which tiles can be acquired, not the bytes of tiles already acquired.
 `IFetcher` (`g2m/server/fetcher.h`) gained optional request fields (`range`, `if_match`, `user_agent`, `timeout_s`,
 `max_body_bytes`) and response fields (`etag`, `last_modified`, `content_length`, `range_start`/`range_total` from
 `Content-Range`); a plain `FetchRequest{url}` behaves as before. `g2m::http::make_http_fetcher`
-(`g2m/http/http_fetcher.h`, cpp-httplib) implements it over **plain http://**: every HTTP status is a response (412,
+(`g2m/http/http_fetcher.h`) implements it over http:// (cpp-httplib) and https:// (libcurl, below): every HTTP status is a response (412,
 416, 429, 503 included, `Retry-After` read in seconds only), a truncated body, a timeout, a refused connection and a
-body over the cap are errors by value, redirects are not followed. `https://` answers `Unsupported`: the TLS transport
-for the real sources (libcurl or another stack) is still to be decided, because WSL has no OpenSSL development
-headers. Tests: `tests/http/test_http_fetcher.cpp` against a local fixture server, no outside network.
+body over the cap are errors by value, redirects are not followed. Tests: `tests/http/test_http_fetcher.cpp` against a local fixture server, no outside network.
 
 ## PMTiles reader (increment 3)
 
@@ -108,3 +106,17 @@ for definitive absence. `commit_acquisition` fixes the crash order: blobs, then 
 source-store write; `reconcile` lists ledger rows whose source row is missing and refuses orphans. Tests
 (`[acquisition]`): both crash points by fault injection, apply failure and healing repeat, atomic ledger append,
 append-only triggers, world id and seal, damaged blob, schema version.
+
+## HTTPS (TLS) in the fetcher
+
+`https://` URLs go through libcurl (`src/http/curl_fetch.cpp`), `http://` (local fixtures) through cpp-httplib. The TLS
+backend is Schannel on Windows (the system certificate store, nothing to ship) and a pinned mbedTLS everywhere else,
+which needs the CA bundle named by `tls_ca_bundle_path` (default `/etc/ssl/certs/ca-certificates.crt`). Both pins
+are in `cmake/deps_tls.cmake` (libcurl 8.23.0, mbedTLS 3.6.8, commit ids, HTTP/HTTPS only, no other protocol or
+compression library). Certificate and host verification are always on and have no switch: an untrusted or wrong-host
+certificate, an unreadable bundle or a missing bundle where the platform has no store fail the fetch with
+`ErrorCode::Io` ("TLS verification failed") or `InvalidArgument`, never silently proceed. Redirects are not followed
+and only the https scheme is allowed on that path. Test (`[tls]`, tests/http/test_http_tls.cpp): a local TLS server
+(tools/tls_fixture_server.py with a test-only self-signed certificate in testdata/tls/) is refused by default, accepted
+once its certificate is named as the CA, refused again for a bundle that is not its certificate; the test skips with a
+message where no Python is on the path.

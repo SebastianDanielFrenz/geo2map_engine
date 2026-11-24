@@ -284,13 +284,13 @@ TEST_CASE("http fetcher: request headers and the target reach the server unchang
 
 TEST_CASE("http fetcher: failures by value", "[http][fetcher]") {
     auto f = make();
+    // A port nothing listens on.
+    int dead_port = 0;
     {
-        // A port nothing listens on.
-        int dead_port = 0;
-        {
-            httplib::Server s;
-            dead_port = s.bind_to_any_port("127.0.0.1");
-        }
+        httplib::Server s;
+        dead_port = s.bind_to_any_port("127.0.0.1");
+    }
+    {
         FetchRequest req;
         req.url = "http://127.0.0.1:" + std::to_string(dead_port) + "/x";
         const auto r = f->fetch(req);
@@ -299,10 +299,10 @@ TEST_CASE("http fetcher: failures by value", "[http][fetcher]") {
     }
     {
         FetchRequest req;
-        req.url = "https://example.invalid/x";
+        req.url = "https://127.0.0.1:" + std::to_string(dead_port) + "/x";
         const auto r = f->fetch(req);
         REQUIRE_FALSE(r.ok());
-        CHECK(r.error().code == ErrorCode::Unsupported);
+        CHECK(r.error().code == ErrorCode::Io);   // https is a real path now (tests/http/test_http_tls.cpp)
     }
     for (const char* bad : {"ftp://x/y", "http://", "http://a b/c", "http://user@host/x", "http://host:99999/x", ""}) {
         FetchRequest req;

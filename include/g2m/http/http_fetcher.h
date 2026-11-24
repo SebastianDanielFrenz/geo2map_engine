@@ -1,7 +1,7 @@
 // g2m/http/http_fetcher.h - an IFetcher over cpp-httplib: GET with optional Range and If-Match, the response's
 // validators and Content-Range, per-request timeout and body cap. Used by on-demand acquisition (docs/pipeline/
-// acquisition.md). Plain http:// only in this build: an https:// URL fails with ErrorCode::Unsupported until a TLS
-// stack is chosen (the transport for the real sources is the next decision of increment 1).
+// acquisition.md). http:// goes through cpp-httplib (local fixtures); https:// through libcurl with Schannel (Windows)
+// or pinned mbedTLS (cmake/deps_tls.cmake), certificate and host verification always on (fail closed).
 //
 // Thread safety: fetch() may be called concurrently; each call opens its own connection (no pooling: acquisition
 // requests are few and large). Redirects are not followed.
@@ -24,6 +24,9 @@ struct HttpFetcherConfig {
     std::uint32_t default_timeout_s = 30;
     std::uint64_t default_max_body_bytes = std::uint64_t{1} << 30;
     std::uint32_t connect_timeout_s = 5;
+    // https:// only: PEM CA bundle (limits.json tls_ca_bundle_path). Empty = the system store, which only the Windows
+    // (Schannel) build has; elsewhere an empty path makes https fail closed. Verification cannot be disabled.
+    std::string tls_ca_bundle_path;
 };
 
 Result<std::unique_ptr<IFetcher>> make_http_fetcher(HttpFetcherConfig config = {});

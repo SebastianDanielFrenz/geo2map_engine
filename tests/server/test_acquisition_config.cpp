@@ -57,6 +57,7 @@ TEST_CASE("acquisition limits: the shipped file equals the documented defaults",
     CHECK(l.on_remote_changed == OnRemoteChanged::Freeze);
     CHECK(l.user_agent == "geo2map/0.1");
     CHECK(l.user_agent_contact.empty());
+    CHECK(l.tls_ca_bundle_path.empty());
     CHECK(l.user_agent_header() == "geo2map/0.1");
 
     CHECK(l.defaults.max_concurrent_requests_per_host == 4);
@@ -174,6 +175,7 @@ TEST_CASE("acquisition limits: format, JSON and policy checks", "[server][acquis
     expect_rejected([](json& j) { j["global"]["user_agent"] = "geo2map/0.1\r\nX-Evil: 1"; }, "global.user_agent must be");
     expect_rejected([](json& j) { j["global"]["user_agent_contact"] = "caf\xc3\xa9"; }, "global.user_agent_contact must be");
     expect_rejected([](json& j) { j["global"]["user_agent_contact"] = std::string(201, 'a'); }, "global.user_agent_contact must be");
+    expect_rejected([](json& j) { j["global"]["tls_ca_bundle_path"] = std::string(401, 'a'); }, "global.tls_ca_bundle_path must be");
 }
 
 TEST_CASE("acquisition limits: a local overlay changes any key without touching the shipped file", "[server][acquisition]") {

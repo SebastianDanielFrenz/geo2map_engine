@@ -36,6 +36,7 @@ geo2map_engine/
   CLAUDE.md, README.md, PLAN.md, LICENSE, THIRD_PARTY_NOTICES.md
   cmake/deps_core.cmake               FetchContent for zstd / SQLite / nlohmann_json (G1a; pins in its header table)
   cmake/deps_http.cmake               FetchContent for cpp-httplib (G6; only with G2M_BUILD_HTTP; pin in its header table)
+  cmake/deps_tls.cmake                FetchContent for libcurl + mbedTLS (https fetcher, acquisition; only with G2M_BUILD_HTTP; pins in its header table)
   include/g2m/core/                   public API of g2m_core (no third-party types)
     result.h                          Result<T> / Result<void>, Error{code, message}, ErrorCode, make_error (no exceptions)
     bytes.h                           ByteWriter / ByteReader: little-endian, canonical LEB128 varint/svarint, zigzag;
@@ -753,6 +754,8 @@ end of `CMakeLists.txt`):
 | protozero | `v1.8.2` | `g2m_decode`: header-only protobuf decode, under libosmium |
 | libosmium | `v2.23.1` | `g2m_decode`: OSM PBF parsing (`src/decode/osm/`) |
 | cpp-httplib | `v0.58.0` (git commit `4f3f9ef1`) | `g2m_http` only (PRIVATE, header-only, no TLS/zlib), `G2M_BUILD_HTTP` |
+| libcurl | `curl-8_23_0` (git commit `4c24dd7b`) | `g2m_http` only (PRIVATE, static, HTTP/HTTPS only): the `https://` path of the fetcher, `cmake/deps_tls.cmake`; Schannel on Windows |
+| mbedTLS | `mbedtls-3.6.8` (git commit `82e69999`, `framework` submodule) | libcurl's TLS backend on non-Windows only (`cmake/deps_tls.cmake`) |
 
 ## Presets
 

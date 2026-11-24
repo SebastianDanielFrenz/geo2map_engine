@@ -2,6 +2,8 @@
 
 #include "g2m/http/http_fetcher.h"
 
+#include "curl_fetch.h"
+
 #include <httplib.h>
 
 #include <algorithm>
@@ -34,8 +36,6 @@ Result<ParsedUrl> parse_url(std::string_view url) {
         return make_error(ErrorCode::InvalidArgument, "fetch url '" + std::string(url) + "': " + why);
     };
     if (!printable_ascii(url) || url.find(' ') != std::string_view::npos) return bad("not a printable URL");
-    if (iprefix(url, "https://"))
-        return make_error(ErrorCode::Unsupported, "fetch url '" + std::string(url) + "': https:// needs a TLS build of the fetcher");
     if (!iprefix(url, "http://")) return bad("only http:// is supported");
     std::string_view rest = url.substr(7);
     if (const auto hash = rest.find('#'); hash != std::string_view::npos) rest = rest.substr(0, hash);
@@ -97,16 +97,45 @@ public:
     explicit HttpFetcher(HttpFetcherConfig cfg) : cfg_(std::move(cfg)) {}
 
     Result<FetchResponse> fetch(const FetchRequest& request) override {
-        auto url = parse_url(request.url);
-        if (!url) return url.error();
+        const bool https = iprefix(request.url, "https://");
         if (request.range && request.range->last < request.range->first)
             return make_error(ErrorCode::InvalidArgument, "fetch: range last is below first");
         if (!printable_ascii(request.if_match) || !printable_ascii(request.user_agent))
             return make_error(ErrorCode::InvalidArgument, "fetch: header values must be printable ASCII");
+        if (!printable_ascii(request.url) || request.url.find(' ') != std::string::npos)
+            return make_error(ErrorCode::InvalidArgument, "fetch url '" + request.url + "': not a printable URL");
 
         const std::uint32_t timeout_s = request.timeout_s ? request.timeout_s : cfg_.default_timeout_s;
         const std::uint64_t max_body = request.max_body_bytes ? request.max_body_bytes : cfg_.default_max_body_bytes;
+        const std::string agent = request.user_agent.empty() ? cfg_.user_agent : request.user_agent;
 
+        RawResponse raw;
+        if (https) {
+            CurlGetParams cp;
+            cp.url = request.url;
+            cp.user_agent = agent;
+            cp.timeout_s = timeout_s;
+            cp.connect_timeout_s = cfg_.connect_timeout_s;
+            cp.max_body_bytes = max_body;
+            cp.ca_bundle_path = cfg_.tls_ca_bundle_path;
+            if (request.range)
+                cp.headers.push_back("Range: bytes=" + std::to_string(request.range->first) + "-" + std::to_string(request.range->last));
+            if (!request.if_match.empty()) cp.headers.push_back("If-Match: " + request.if_match);
+            auto r = curl_https_get(cp);
+            if (!r) return r.error();
+            raw = std::move(*r);
+        } else {
+            auto r = plain_get(request, agent, timeout_s, max_body);
+            if (!r) return r.error();
+            raw = std::move(*r);
+        }
+        return finish(request, std::move(raw));
+    }
+
+private:
+    Result<RawResponse> plain_get(const FetchRequest& request, const std::string& agent, std::uint32_t timeout_s, std::uint64_t max_body) {
+        auto url = parse_url(request.url);
+        if (!url) return url.error();
         httplib::Client client(url->host, url->port);
         client.set_connection_timeout(static_cast<time_t>(cfg_.connect_timeout_s), 0);
         client.set_read_timeout(static_cast<time_t>(timeout_s), 0);
@@ -117,18 +146,18 @@ public:
         client.set_follow_location(false);
 
         httplib::Headers headers;
-        headers.emplace("User-Agent", request.user_agent.empty() ? cfg_.user_agent : request.user_agent);
+        headers.emplace("User-Agent", agent);
         if (request.range)
             headers.emplace("Range", "bytes=" + std::to_string(request.range->first) + "-" + std::to_string(request.range->last));
         if (!request.if_match.empty()) headers.emplace("If-Match", request.if_match);
 
         // Stream the body so the cap is enforced while it arrives, not after it is in memory.
-        FetchResponse out;
+        RawResponse out;
         bool over_cap = false;
         httplib::Result res = client.Get(
             url->target, headers,
             [&](const httplib::Response& r) {
-                out.http_status = r.status;
+                out.status = r.status;
                 return true;
             },
             [&](const char* data, std::size_t n) {
@@ -140,22 +169,36 @@ public:
         if (over_cap)
             return make_error(ErrorCode::LimitExceeded, "fetch " + request.url + ": body is larger than " + std::to_string(max_body) + " bytes");
         if (!res) return make_error(ErrorCode::Io, "fetch " + request.url + ": " + httplib::to_string(res.error()));
+        out.status = res->status;
+        for (const char* name : {"Retry-After", "ETag", "Last-Modified", "Content-Length", "Content-Range"}) {
+            std::string lower(name);
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (const std::string v = res->get_header_value(name); !v.empty()) out.headers[lower] = v;
+        }
+        return out;
+    }
 
-        const auto header = [&](const char* name) { return res->get_header_value(name); };
-        out.http_status = res->status;
-        if (const std::string ra = header("Retry-After"); !ra.empty()) {
+    static Result<FetchResponse> finish(const FetchRequest& request, RawResponse raw) {
+        FetchResponse out;
+        out.http_status = raw.status;
+        out.body = std::move(raw.body);
+        const auto header = [&](const char* name) {
+            const auto it = raw.headers.find(name);
+            return it == raw.headers.end() ? std::string() : it->second;
+        };
+        if (const std::string ra = header("retry-after"); !ra.empty()) {
             std::uint32_t seconds = 0;
             const auto [ptr, ec] = std::from_chars(ra.data(), ra.data() + ra.size(), seconds);
             if (ec == std::errc{} && ptr == ra.data() + ra.size()) out.retry_after_s = seconds;   // HTTP-date form: ignored
         }
-        out.etag = header("ETag");
-        out.last_modified = header("Last-Modified");
-        if (const std::string cl = header("Content-Length"); !cl.empty()) {
+        out.etag = header("etag");
+        out.last_modified = header("last-modified");
+        if (const std::string cl = header("content-length"); !cl.empty()) {
             std::int64_t v = 0;
             const auto [ptr, ec] = std::from_chars(cl.data(), cl.data() + cl.size(), v);
             if (ec == std::errc{} && ptr == cl.data() + cl.size()) out.content_length = v;
         }
-        if (const std::string cr = header("Content-Range"); !cr.empty()) {
+        if (const std::string cr = header("content-range"); !cr.empty()) {
             std::int64_t start = -1, total = -1;
             if (parse_content_range(cr, start, total)) { out.range_start = start; out.range_total = total; }
         }
@@ -168,7 +211,6 @@ public:
         return out;
     }
 
-private:
     HttpFetcherConfig cfg_;
 };
 
