@@ -151,3 +151,13 @@ that is linear in pixel coordinates, so every expected height is analytic (toler
 seven samples, request and If-Match counts, the ledger answer without new requests, two stores byte-identical, the
 tombstone, the freeze, archive choice and index parsing. Recorded sabotage: dropping `If-Match` fails the count check.
 
+
+## Live smoke run (manual, opt-in)
+
+`tools/acquire_smoke` (`g2m_acquire_smoke`, built with `G2M_BUILD_APPS` + `G2M_BUILD_HTTP`, never a CTest test, never run
+by CI) fetches a handful of real keys through the acquirer, under a hard total-byte cap (`--max-total-bytes`, default
+50 MB, enforced by the wrapping fetcher: a request is capped to the bytes left) and a request rate limit
+(`--max-requests-per-s`, default 2). It refuses to start without `--i-understand-this-uses-the-network`. The User-Agent is
+the limits file's `user_agent` with an empty contact. With `--local-store` the keys are taken from a local source store
+and 20 heights per key are compared with that store's tile; the run prints requests, bytes, time, the pin identity hash
+and the comparison. `--rewrite-from/--rewrite-to` and `--index-url` point it at an `http://` proxy that terminates TLS.

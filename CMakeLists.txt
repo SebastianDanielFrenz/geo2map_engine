@@ -255,6 +255,10 @@ if(G2M_BUILD_IMPORT)
   # On-demand acquisition (docs/pipeline/acquisition.md): PMTiles reader, range source. Needs libdeflate (gzip).
   include(cmake/deps_webp.cmake)
   add_subdirectory(src/acquire)
+  # Manual opt-in live smoke run of the Mapterhorn acquirer (never in CTest).
+  if(G2M_BUILD_APPS AND G2M_BUILD_HTTP)
+    add_subdirectory(tools/acquire_smoke)
+  endif()
 
   # G1c I2: the importer support library (region resolution, tile-write seam)
   # and its CLI, apps/g2m_tiler.
