@@ -2716,6 +2716,15 @@ struct LaneProfileSolver::Impl {
                         // ROADS ruling M2 (2026-11-23): the upper bound widens by nose_gap_excess_max_m at the nose and one step before it
                         wr.note(4, i5_station_margin(sr, otol, ga.g_solved, dd, vopen, si->reached), e.way_id, dd);
                     }
+                    // ROADS ruling Y3b (2026-11-24): I1 also on the 1 m stations between the nose_step_m samples, tag 4, up to the
+                    // located open end (I1 has no holes between two samples)
+                    for (double dd = 1.0; dd < vopen - 1e-9; dd += 1.0) {
+                        const double q = dd / step;
+                        if (std::abs(q - std::round(q)) < 1e-9) continue;
+                        const GapAt ga = gap_at(*si, pc, dd, pr);
+                        if (!ga.valid) continue;
+                        wr.note(0, otol + ga.g_solved, e.way_id, dd, 4);
+                    }
                     // I1 (c) over the last metre before L_ov too (ROADS 2026-11-23: no holes in an invariant; the ramp-out from d_last'
                     // joins the data there), 0.1 m samples, tag 5; the census keeps its worst one per landing
                     for (const auto& nt : cp.notes) {

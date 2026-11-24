@@ -45,6 +45,7 @@
 //   SA47 a nose located beyond the plan's claim is a fallback whatever way it lies on (the Z4 experiment's nose_outside_claim)
 //                                          -> Z4 claim fails (fallback nose_outside_component)
 //   SA48 the verifier reads the raw reference (its gap_at calls with raw_ref)   -> Z4 verify fails (node gap != g_free0 -4.491, the 1 m sample past open_m 48.10 still < 0)
+//   SA49 I1 only on the nose_step_m samples (the 1 m loop removed)                       -> Y3b fails (worst at the 10 m sample, +0.2123, not 11 m)
 // ROADS ruling W1, 2026-11-23 (rule 2 measures c0 without the other end's compressible parts):
 //   SA39 the old c0 (every part of the current profile)   -> W1 fails (I2 -0.536 at the group joint, the far ramp's value)
 //   SA40 rule 2's width deltas against every part of the current profile   -> W1 width fails (I2 -0.302 at the group joint)
@@ -1474,6 +1475,47 @@ TEST_CASE("Z2 lane profile: rule 3's data ignores the secondary's far compressib
     REQUIRE(r.measured[4]);
     CHECK(r.margin[0] >= 0.0);
     CHECK(r.margin[4] >= 0.0);
+}
+
+// ROADS ruling Y3b (2026-11-24): I1 is checked on every 1 m station of an overlap landing up to the located open end, not only on
+// the nose_step_m samples (tag 4 either way). The Z2 fixture's worst I1 lies at dd 11, between the samples at 10 and 15. Measured:
+// I1 +0.2054 at 11 m, equal to overlap_tol + the solved gap there (sabotage SA49, the 1 m loop removed: the worst moves to the 10 m sample, +0.2123).
+TEST_CASE("Y3b lane profile: I1 sees the 1 m stations between the nose_step_m samples (ROADS ruling Y3b)", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {400, 0}}, {5, {20, -3}}, {6, {400, -70}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(2, "trunk_link")),
+         way(13, {5, 6}, {{"highway", "trunk_link"}, {"oneway", "yes"}, {"lanes", "2"}, {"placement", "middle_of:1"}})});
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                             builtin_lane_profile_rules_de(), plan);
+    solver.set_trace(true);
+    std::optional<ComponentProfile> cp;
+    for (std::size_t i = 0; i < plan.components.size(); ++i)
+        if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), std::int64_t{12})) cp = solver.solve(i);
+    REQUIRE(cp);
+    const auto& r = cp->report;
+    const ProfileLanding* ld = nullptr;
+    for (const auto& l : cp->landings) if (l.node_id == 2 && l.secondary_way == 12) ld = &l;
+    REQUIRE(ld);
+    const double otol = builtin_lane_profile_rules_de().overlap_tol_mm / 1000.0;
+    const double step = builtin_surface_plan_rules_de().nose_step_m;
+    // the worst 1 m station of the landing and the worst nose_step_m sample, both before the located open end
+    double m1 = 1e9, m5 = 1e9, at1 = -1;
+    for (const auto& t : ld->trace) {
+        if (!t.valid || t.dd >= ld->open_m - 1e-9 || std::fmod(t.dd, 1.0) != 0.0) continue;
+        const double m = otol + t.g_solved;
+        if (m < m1) { m1 = m; at1 = t.dd; }
+        if (std::fmod(t.dd, step) == 0.0) m5 = std::min(m5, m);
+    }
+    CAPTURE(r.margin[0], r.worst_tag[0], r.worst_way[0], r.worst_s[0], m1, at1, m5);
+    REQUIRE(r.measured[0]);
+    CHECK(std::fmod(at1, step) != 0.0);   // the premise: the landing's worst metre lies between two samples
+    CHECK(m1 < m5 - 1e-3);
+    CHECK(r.worst_tag[0] == 4);
+    CHECK(r.worst_way[0] == 12);
+    CHECK(r.worst_s[0] == at1);
+    CHECK(std::abs(r.margin[0] - m1) < 1e-9);
 }
 
 // ROADS ruling Z4 (2026-11-24): rule 3's free reference is the primary's FROZEN edge (every part it carries when rule 3 reads it).

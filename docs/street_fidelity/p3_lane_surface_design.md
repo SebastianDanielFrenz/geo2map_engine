@@ -479,7 +479,10 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
 - I1 no overlap: lanes of one surface never overlap by more than `overlap_tol_mm`; on a closed side no other way of
   the component is abreast within `overlap_tol_mm`. A live interval is checked at its node, at its samples beyond
   the node, and (ROADS, 2026-11-23: no holes in an invariant) on 0.1 m samples over the last metre before its
-  located L_ov, where the ramp-out joins the data.
+  located L_ov, where the ramp-out joins the data. (Y3b, ROADS ruling 2026-11-24) Its samples beyond the node are every
+  whole metre up to the located open end, not only the `nose_step_m` stations (tag 4 for both): rule 3's data knots
+  sit on the 5 m grid, so an overlap between two of them was never seen. Region (home-2026-09r1, on Z4): one class change
+  in 691 fm components, 504306 none -> I1 (+0.040 at dd 40 -> -0.183 at dd 36); failing 29 -> 30 (4.20 % -> 4.34 %).
   For a pair of ways sharing a node (ROADS ruling abreast I1, 2026-11-23) the abreast check starts at the pair's
   located L_ov from that node: the free overlap of the two ways, walked from the node on `shared_knot_min_step_m`
   samples (nearest sample within 1 m along, no angle test - the rule-3 L_ov routine is pure geometry), located
