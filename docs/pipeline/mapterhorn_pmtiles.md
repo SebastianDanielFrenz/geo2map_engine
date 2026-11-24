@@ -52,3 +52,5 @@ The Hilbert conversion and lookup behavior were checked against the
 Output directories reject symlink escapes. An exclusive `.extract.lock` claim
 prevents concurrent writers; writes never replace existing files. After a crash,
 remove a stale claim only after confirming no extractor is running.
+
+The C++ reader used by on-demand acquisition (range reads, directory cache, identity hash) is described in [acquisition.md](acquisition.md); this Python script remains its reference and fixture oracle.

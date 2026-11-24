@@ -22,7 +22,7 @@ flowchart LR
   D --> F[raw tile, pinned]
 ```
 
-Status of the boxes: the configuration files (increment 0) and the HTTP fetcher (increment 1, http only) exist.
+Status of the boxes: the configuration files (increment 0) and the HTTP fetcher (increment 1, http only) and the PMTiles reader (increment 3) exist.
 
 ## Data files (increment 0)
 
@@ -66,6 +66,30 @@ which tiles can be acquired, not the bytes of tiles already acquired.
 body over the cap are errors by value, redirects are not followed. `https://` answers `Unsupported`: the TLS transport
 for the real sources (libcurl or another stack) is still to be decided, because WSL has no OpenSSL development
 headers. Tests: `tests/http/test_http_fetcher.cpp` against a local fixture server, no outside network.
+
+## PMTiles reader (increment 3)
+
+`g2m_acquire` (`src/acquire/`, `include/g2m/acquire/`, built with `G2M_BUILD_IMPORT` because gzip is libdeflate)
+reads PMTiles v3 archives by byte ranges. It is the C++ counterpart of `tools/extract_mapterhorn_pmtiles.py`, which
+stays the reference: the header, directory, varint and Hilbert-id rules are the same, and the safety limits are the
+`pmtiles` block of `limits.json`.
+
+- `IRangeSource` is random access to one file. `FetcherRangeSource` implements it over an `IFetcher` (Range, `If-Match`
+  with the pinned or first-seen ETag, total size checked on every answer) and counts requests and bytes. Anything that
+  says the remote is not the pinned file (412, a 200 answer to a range request, a different ETag or total) is
+  `ErrorCode::HashMismatch` with the message prefix `remote changed`; 429/5xx are `Busy`, 404 is `NotFound`.
+- `PmtilesReader::open` reads the first 16 KiB (header, root directory and usually the metadata) in one request,
+  validates it and computes the **identity hash** = SHA-256 of the 127 header bytes + the stored root directory +
+  the stored metadata. `locate(tile_id)` walks root and leaf directories (each leaf read once, then served from an
+  LRU cache bounded by `directory_cache_bytes`); `read_tiles(ids, plan)` sorts the wanted tiles by file offset, merges
+  ranges closer than `range_merge_gap_bytes` up to `max_range_bytes`, reads each merged range once, inflates gzip tiles
+  and checks the RIFF/WEBP signature. A tile id the archive does not list is `nullopt`: a definitive "no data here".
+- Fixtures: `testdata/pmtiles/{small,deep}.pmtiles` and `expected.json`, written by `tools/pmtiles_fixture_gen.py`
+  (the expectations come from the Python reference reader, never from the generator). `tests/acquire/test_pmtiles.cpp`
+  serves them over a local HTTP server and compares directories, leaf entries, identity hashes, tile offsets and tile
+  bytes (SHA-256) with the reference. Measured on the fixture: opening an archive is 1 request (1269 and 14108 bytes);
+  a key of 9 neighbouring tiles is 2 requests (one leaf directory, one merged tile range, 2513 bytes) and 1 request
+  the second time (directory cached).
 
 ## Rules that apply to every increment
 

@@ -251,6 +251,9 @@ if(G2M_BUILD_IMPORT)
   include(cmake/deps_decoders.cmake)
   add_subdirectory(src/decode)
 
+  # On-demand acquisition (docs/pipeline/acquisition.md): PMTiles reader, range source. Needs libdeflate (gzip).
+  add_subdirectory(src/acquire)
+
   # G1c I2: the importer support library (region resolution, tile-write seam)
   # and its CLI, apps/g2m_tiler.
   add_subdirectory(src/import)
@@ -277,6 +280,9 @@ if(G2M_BUILD_TESTS)
   add_subdirectory(tests/route)
   if(G2M_BUILD_HTTP)
     add_subdirectory(tests/http)
+  endif()
+  if(G2M_BUILD_HTTP AND G2M_BUILD_IMPORT)
+    add_subdirectory(tests/acquire)
   endif()
   add_subdirectory(tests/golden)
   add_subdirectory(tests/fuzz)

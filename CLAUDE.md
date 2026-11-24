@@ -104,7 +104,7 @@ geo2map_engine/
   src/core/                           implementation (mirrors include/); det_math.cpp forwards g2m::det -> g2m::musl
   src/layer/                          g2m_layers implementation; zstd_codec.h/.cpp (INTERNAL: pinned zstd), georef_io.h
                                       (INTERNAL: georef block)
-  src/server/                         g2m_server: tile_store.cpp, protocol.cpp, server.cpp, acquisition_config.cpp (on-demand acquisition data files: data/acquisition/limits.json + sources.json loaders with local overlay, include/g2m/server/acquisition_config.h, docs/pipeline/acquisition.md, tests [acquisition])
+  src/server/                         g2m_server: tile_store.cpp, protocol.cpp, server.cpp (+ src/acquire/: g2m_acquire, PMTiles v3 range reader pmtiles.cpp + FetcherRangeSource range_source.cpp, tests/acquire [acquire][pmtiles], fixtures testdata/pmtiles via tools/pmtiles_fixture_gen.py; src/http/http_fetcher.cpp: plain-HTTP IFetcher), acquisition_config.cpp (on-demand acquisition data files: data/acquisition/limits.json + sources.json loaders with local overlay, include/g2m/server/acquisition_config.h, docs/pipeline/acquisition.md, tests [acquisition])
   src/client/                         g2m_client: cache.cpp
   include/g2m/http/                   public API of g2m_http (G6; no httplib type; binding spec docs/protocol/README.md)
     http_wire.h                       the pure HTTP mapping of protocol v1: request_target/request_headers and
