@@ -90,7 +90,7 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
     if (j.is_discarded()) return make_error(ErrorCode::Malformed, "lane profile rules: not valid JSON");
     Reader rd;
     const auto fail = [&]() { return make_error(ErrorCode::InvalidArgument, "lane profile rules: " + rd.err); };
-    if (!rd.keys(j, "root", {"format", "country", "note", "lane_graph", "surface", "profile"})) return fail();
+    if (!rd.keys(j, "root", {"format", "country", "note", "lane_graph", "surface", "profile", "lane_surface"})) return fail();
     std::string format;
     if (!rd.text(j, "root", "format", format)) return fail();
     if (format != "g2m.lane_graph_rules/1") return make_error(ErrorCode::Unsupported, "lane profile rules: format '" + format + "'");

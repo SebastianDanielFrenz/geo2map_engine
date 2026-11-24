@@ -223,6 +223,15 @@ All values are integers: stations, values and lengths in mm, Hermite slopes in
 nm/m. The solver truncates its slopes to 1e-9 m/m, so the slopes are stored
 exactly.
 
+Every bound and quantisation step below comes from the `lane_surface` block of
+`data/road_rules/de_lane_graph.json` (plus the `profile` block's `max_knots`),
+loaded by `load_lane_surface_limits`; the numbers here are that file's values
+today. The writer, the validator and the decoder all take the limit set; the
+decoder rejects a count above a limit before reading it. A stored station, open
+end or run length must be a multiple of `station_step_mm`, a knot value of
+`value_step_mm`, a Hermite slope of `slope_step_nm_per_m` (all 1 today), and
+`lane_part_record` rounds to those steps.
+
 Layout:
 - `varint component_count`, then per component `svarint id` (a delta from the
   previous id, starting at 0) and `u8 fallback` (`ProfileFallback`; 0 = none).
@@ -249,25 +258,27 @@ Layout:
   `u8 hatched`, `varint widest_mm`, `varint vertex_count`, and the vertices as
   `svarint` x/y deltas in world mm, starting at (0, 0).
 
-Validation (hard errors, `tests/layer/test_road_lane_surface.cpp` LS3):
+Validation (hard errors, `tests/layer/test_road_lane_surface.cpp` LS3, LS6, LS7):
+- Entry length at most `max_length_mm` (100 km).
 - Knots:
-  - 1..256 per part, strictly ascending in [0, round(length)];
-  - |value| <= 100 m;
+  - 1..`max_knots` (128) per part, strictly ascending in [0, round(length)];
+  - |value| <= `max_value_mm` (100 m);
+  - on the quantisation grid;
   - no slope on a step part.
-- Parts: at most 64 per function.
+- Parts: at most `max_parts` (64) per function.
 - Bands: a record has exactly one width function per band, and only an entry
   with a cross-section and a profile may carry one.
 - Open intervals:
-  - at most 64, each with 0 <= from < to <= length;
-  - 1..16 nodes per interval, ascending and unique;
+  - at most `max_open` (64), each with 0 <= from < to <= length, ends on the grid;
+  - 1..`max_open_nodes` (16) nodes per interval, ascending and unique;
   - ascending by (side, from) and non-overlapping per side.
 - Boundaries:
-  - interior (1..bands-1), ascending and unique;
-  - runs: length > 0, a valid kind, neighbours differ, lengths sum to the
+  - at most `max_boundaries` (64), interior (1..bands-1), ascending and unique;
+  - 1..`max_runs` (1024) runs: length > 0 and on the grid, a valid kind, neighbours differ, lengths sum to the
     entry's length in mm.
 - Components: a record's component is listed with fallback 0; the component
   list is ascending and unique.
-- Gores: 3..512 vertices, widest >= 0, ascending and unique by (node,
+- Gores: 3..`max_gore_points` (512) vertices, 0 <= widest <= `max_length_mm`, ascending and unique by (node,
   secondary way).
 - The section has no trailing bytes.
 

@@ -5,7 +5,7 @@
 // boundaries; then the tile's gore areas and the components its records belong to.
 //
 // Everything is integer: stations and values in mm, Hermite slopes in nm/m (the solver truncates its slopes to 1e-9 m/m, so a
-// slope is stored exactly). Nothing here reads a WayProfile; the conversion from a solved profile is separate.
+// slope is stored exactly). Every bound and quantisation step comes from LaneSurfaceLimits (data). Nothing here reads a WayProfile; the conversion from a solved profile is separate.
 #pragma once
 #include "g2m/core/bytes.h"
 #include "g2m/core/result.h"
@@ -18,14 +18,26 @@
 
 namespace g2m {
 
-// Format limits (a record above any of them is malformed).
-inline constexpr std::size_t kMaxLaneKnots = 256;          // per part
-inline constexpr std::size_t kMaxLaneParts = 64;           // per function (the offset, or one band's width)
-inline constexpr std::size_t kMaxLaneOpen = 64;            // open intervals per entry
-inline constexpr std::size_t kMaxLaneOpenNodes = 16;       // nodes per open interval
-inline constexpr std::size_t kMaxLaneRuns = 1024;          // runs per boundary
-inline constexpr std::size_t kMaxGorePolygon = 512;        // vertices per gore polygon
-inline constexpr std::int64_t kMaxLaneValueMm = 100000;    // |knot value|
+// Format limits and quantisation steps (ROADS R5 addition a): read from data/road_rules/de_lane_graph.json, never literals. A
+// record above any limit, or with a stored value off its quantisation grid, is malformed; the decoder rejects it.
+struct LaneSurfaceLimits {
+    std::int32_t max_knots = 0;            // per part: the profile block's max_knots (a part never holds more than its function)
+    std::int32_t max_parts = 0;            // per function (the offset, or one band's width)
+    std::int32_t max_open = 0;             // open intervals per entry
+    std::int32_t max_open_nodes = 0;       // nodes per open interval
+    std::int32_t max_boundaries = 0;       // marked boundaries per entry
+    std::int32_t max_runs = 0;             // runs per boundary
+    std::int32_t max_gore_points = 0;      // vertices per gore polygon
+    std::int64_t max_value_mm = 0;         // |knot value|
+    std::int64_t max_length_mm = 0;        // an entry's length, a station delta, a run, a gore's widest
+    std::int64_t station_step_mm = 0;      // quantisation of stations (and open-interval / run ends)
+    std::int64_t value_step_mm = 0;        // of knot values
+    std::int64_t slope_step_nm_per_m = 0;  // of Hermite slopes
+    ContentHash content_sha256{};
+};
+// Reads the "lane_surface" block (and the profile block's max_knots) of a g2m.lane_graph_rules/1 file; strict like its siblings.
+Result<LaneSurfaceLimits> load_lane_surface_limits(std::span<const std::byte> json);
+const LaneSurfaceLimits& builtin_lane_surface_limits_de();
 
 struct LaneKnotMm {
     std::int64_t s_mm = 0;           // along the entry's reference, 0..length
@@ -69,7 +81,7 @@ struct LaneGoreRecord {
     std::int64_t node_id = 0, secondary_way = 0;
     bool hatched = false;
     std::int64_t widest_mm = 0;                        // >= 0
-    std::vector<std::pair<std::int64_t, std::int64_t>> polygon;   // world x, y in mm, 3..kMaxGorePolygon vertices
+    std::vector<std::pair<std::int64_t, std::int64_t>> polygon;   // world x, y in mm, 3..max_gore_points vertices
     friend bool operator==(const LaneGoreRecord&, const LaneGoreRecord&) = default;
 };
 struct LaneComponentRecord {
@@ -90,15 +102,18 @@ struct LaneSurfaceEntryShape {
     std::int64_t length_mm = 0;
 };
 
-Result<void> validate_lane_surface_section(const LaneSurfaceSection& section, std::span<const LaneSurfaceEntryShape> shapes);
-Result<std::vector<std::uint8_t>> encode_lane_surface_section(const LaneSurfaceSection& section, std::span<const LaneSurfaceEntryShape> shapes);
-// Rejects anything validate rejects, a truncated body and trailing bytes.
-Result<LaneSurfaceSection> decode_lane_surface_section(std::span<const std::uint8_t> bytes, std::span<const LaneSurfaceEntryShape> shapes);
+Result<void> validate_lane_surface_section(const LaneSurfaceSection& section, std::span<const LaneSurfaceEntryShape> shapes,
+                                           const LaneSurfaceLimits& limits = builtin_lane_surface_limits_de());
+Result<std::vector<std::uint8_t>> encode_lane_surface_section(const LaneSurfaceSection& section, std::span<const LaneSurfaceEntryShape> shapes,
+                                                              const LaneSurfaceLimits& limits = builtin_lane_surface_limits_de());
+// Rejects anything validate rejects, a count above a limit before reading it, a truncated body and trailing bytes.
+Result<LaneSurfaceSection> decode_lane_surface_section(std::span<const std::uint8_t> bytes, std::span<const LaneSurfaceEntryShape> shapes,
+                                                       const LaneSurfaceLimits& limits = builtin_lane_surface_limits_de());
 
 // The stored part as the function the solver built (metres); exact up to the mm rounding of the stations and values.
 KnotFunction lane_part_function(const LanePartRecord& part);
-// The solved part as stored: stations and values rounded to mm, Hermite slopes to nm/m (llround; the solver's are already on
-// that grid). Inverse of lane_part_function up to that rounding.
-LanePartRecord lane_part_record(const ProfilePart& part);
+// The solved part as stored: stations, values and Hermite slopes rounded (llround) to the limits' steps (data: 1 mm, 1 mm,
+// 1 nm/m; the solver's slopes are already on that grid). Inverse of lane_part_function up to that rounding.
+LanePartRecord lane_part_record(const ProfilePart& part, const LaneSurfaceLimits& limits = builtin_lane_surface_limits_de());
 
 } // namespace g2m

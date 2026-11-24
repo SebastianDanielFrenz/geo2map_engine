@@ -2,11 +2,13 @@
 // docs/street_fidelity/p3_lane_surface_design.md 2.7, vault G2M-037). The writer / reader round trip, the quantisation of a solved
 // part, the validation rules, and that encodings 10 and below are untouched. The deriver does not write encoding 11 yet.
 //
-// Recorded sabotages (2026-11-24; each makes the named tests fail, then reverted):
+// Recorded sabotages (2026-11-24, SL5-SL6 with the limits from data; each makes the named tests fail, then reverted):
 //   SL1 write_parts stores no Hermite slope                         -> LS1 fails (the decoder reads the wrong bytes)
 //   SL2 the "runs do not tile the entry" check removed               -> LS3 "runs short" fails
 //   SL3 encode_road_geom accepts lane surfaces in encoding 10        -> LS4 fails
 //   SL4 lane_part_record rounds the Hermite slope to um/m            -> LS2 fails (slopes differ)
+//   SL5 the decoder ignores the passed limits (no run-count limit, final check on the built-in set) -> LS6 fails
+//   SL6 check_part drops the knot quantisation-grid check            -> LS6 fails
 #include "road_fixture.h"
 #include "g2m/core/bytes.h"
 #include "g2m/layer/road_geom_tile.h"
@@ -142,10 +144,10 @@ TEST_CASE("LS3 section 9 rejects every malformed record", "[layer][roads][lane_s
     rejects("knot beyond the entry", [](LaneSurfaceSection& s, std::int64_t len) { s.entries[0]->offset[1].knots[1].s_mm = len + 1; });
     rejects("too many knots", [](LaneSurfaceSection& s, std::int64_t) {
         auto& k = s.entries[0]->width[1][0].knots; k.clear();
-        for (std::size_t i = 0; i <= kMaxLaneKnots; ++i) k.push_back({static_cast<std::int64_t>(i), 0, 0}); });
+        for (std::size_t i = 0; i <= static_cast<std::size_t>(builtin_lane_surface_limits_de().max_knots); ++i) k.push_back({static_cast<std::int64_t>(i), 0, 0}); });
     rejects("no knot", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->width[1][0].knots.clear(); });
     rejects("slope on a step part", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->offset[1].knots[0].d_nm_per_m = 5; });
-    rejects("value out of range", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->offset[1].knots[1].v_mm = kMaxLaneValueMm + 1; });
+    rejects("value out of range", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->offset[1].knots[1].v_mm = builtin_lane_surface_limits_de().max_value_mm + 1; });
     rejects("width band count", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->width.pop_back(); });
     rejects("runs short", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->boundaries[0].runs.back().length_mm -= 1; });
     rejects("runs repeat a kind", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->boundaries[0].runs[0].kind = MarkingKind::Broken; });
@@ -191,3 +193,71 @@ TEST_CASE("LS5 the decoder checks the encoding's section count both ways", "[lay
     CHECK_FALSE(decode_road_geom(as_eleven));         // 11 needs section 9
     CHECK(decode_road_geom(*ten));                    // and 10 still reads
 }
+
+TEST_CASE("LS6 every format bound and quantisation step comes from the limits data", "[layer][roads][lane_surface]") {
+    const auto& L = builtin_lane_surface_limits_de();
+    CHECK(L.max_knots == 128);
+    CHECK(L.max_parts == 64); CHECK(L.max_open == 64); CHECK(L.max_open_nodes == 16); CHECK(L.max_boundaries == 64);
+    CHECK(L.max_runs == 1024); CHECK(L.max_gore_points == 512);
+    CHECK(L.max_value_mm == 100000); CHECK(L.max_length_mm == 100000000);
+    CHECK(L.station_step_mm == 1); CHECK(L.value_step_mm == 1); CHECK(L.slope_step_nm_per_m == 1);
+
+    auto tile = base_tile(); tile.encoding = kRoadGeomEncodingLaneSurfaces;
+    const auto shapes = lane_surface_shapes(tile);
+    const auto s = section_for(tile);
+    const auto bytes = encode_lane_surface_section(s, shapes); REQUIRE(bytes);
+    std::size_t most_runs = 0;
+    for (const auto& b : s.entries[0]->boundaries) most_runs = std::max(most_runs, b.runs.size());
+    REQUIRE(most_runs >= 2);
+
+    SECTION("decoder") {   // a tighter limit set rejects what the data limits accept: validate, encode and the decoder
+        auto tight = L; tight.max_runs = static_cast<std::int32_t>(most_runs - 1);
+        CHECK_FALSE(validate_lane_surface_section(s, shapes, tight));
+        CHECK_FALSE(encode_lane_surface_section(s, shapes, tight));
+        CHECK_FALSE(decode_lane_surface_section(*bytes, shapes, tight));
+        CHECK(decode_lane_surface_section(*bytes, shapes, L));
+        auto few_knots = L; few_knots.max_knots = 1;
+        CHECK_FALSE(decode_lane_surface_section(*bytes, shapes, few_knots));
+        auto few_points = L; few_points.max_gore_points = 3;
+        CHECK_FALSE(decode_lane_surface_section(*bytes, shapes, few_points));
+        auto short_len = L; short_len.max_length_mm = shapes[0].length_mm - 1;
+        CHECK_FALSE(decode_lane_surface_section(*bytes, shapes, short_len));
+    }
+    SECTION("grid") {   // a coarser step makes a stored value off the grid malformed
+        auto coarse = L; coarse.value_step_mm = 1000;
+        auto t = s; t.entries[0]->offset[1].knots[1].v_mm = 1500;
+        CHECK_FALSE(validate_lane_surface_section(t, shapes, coarse));
+        auto st = L; st.station_step_mm = 7;
+        CHECK_FALSE(validate_lane_surface_section(s, shapes, st));
+    }
+    SECTION("quantisation of a solved part") {
+        ProfilePart p; p.f.kind = KnotKind::Hermite;
+        p.f.knots = {{0.0, 0.1234, 0.0000012345}, {10.0, -0.5006, 0.0}};
+        auto coarse = L; coarse.value_step_mm = 10; coarse.slope_step_nm_per_m = 1000;
+        const auto r = lane_part_record(p, coarse);
+        CHECK(r.knots[0].v_mm == 120); CHECK(r.knots[1].v_mm == -500); CHECK(r.knots[0].d_nm_per_m == 1000);
+        CHECK(r.knots[1].s_mm == 10000);
+    }
+}
+
+TEST_CASE("LS7 the limits loader is strict", "[layer][roads][lane_surface]") {
+    const auto raw = builtin_lane_graph_rules_de_bytes();
+    const std::string base(reinterpret_cast<const char*>(raw.data()), raw.size());
+    const auto load = [](const std::string& t) {
+        return load_lane_surface_limits(std::span<const std::byte>(reinterpret_cast<const std::byte*>(t.data()), t.size()));
+    };
+    REQUIRE(load(base));
+    CHECK(load(base)->max_runs == builtin_lane_surface_limits_de().max_runs);
+    const auto bad = [&](const char* name, const std::string& from, const std::string& to) {
+        INFO(name);
+        auto t = base; const auto at = t.find(from); REQUIRE(at != std::string::npos); t.replace(at, from.size(), to);
+        CHECK_FALSE(load(t));
+    };
+    bad("block renamed", "\"lane_surface\":", "\"lane_surfaces\":");
+    bad("key renamed", "\"max_runs\":", "\"max_run\":");
+    bad("zero step", "\"station_step_mm\":  { \"value\": 1,", "\"station_step_mm\":  { \"value\": 0,");
+    bad("not an integer", "\"max_runs\":         { \"value\": 1024,", "\"max_runs\":         { \"value\": 1024.5,");
+    bad("unsourced", "\"source\": \"[assumed] ROADS R5 addition a: marking runs", "\"source\": \"1024 marking runs");
+}
+
+

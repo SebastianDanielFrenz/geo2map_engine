@@ -1,29 +1,54 @@
 // Street fidelity P3 phase R5: roads.geom section 9 (road_lane_surface.h).
 #include "g2m/layer/road_lane_surface.h"
+#include "g2m/layer/road_lane_graph.h"
+#include "strict_json.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <nlohmann/json.hpp>
 #include <string>
 
 namespace g2m {
 namespace {
+using json = nlohmann::json;
+using strict::Reader;
 Error bad(std::string message) { return make_error(ErrorCode::Malformed, "roads.geom section 9: " + message); }
+bool on_grid(std::int64_t v, std::int64_t step) { return v % step == 0; }
 
-Result<void> check_part(const LanePartRecord& p, std::int64_t length_mm) {
+// One {value, source} entry (same rules as the lane_graph / profile blocks).
+template <class T>
+bool limit_entry(Reader& rd, const json& block, const char* blk, const char* key, std::int64_t lo, std::int64_t hi, T& out) {
+    const std::string path = std::string(blk) + "." + key;
+    const auto* e = rd.field(block, blk, key); if (!e) return false;
+    std::int32_t v = 0;
+    if (!rd.keys(*e, path, {"value", "source"}) || !rd.integer(*e, path, "value", lo, hi, v)) return false;
+    std::string src;
+    if (!rd.text(*e, path, "source", src)) return false;
+    if (src.rfind("[assumed]", 0) != 0 && src.rfind("[measured]", 0) != 0) return rd.fail(path + ".source must begin with [assumed] or [measured]");
+    if (src.size() < 12) return rd.fail(path + ".source must give a reason");
+    out = static_cast<T>(v);
+    return true;
+}
+
+Result<void> check_part(const LanePartRecord& p, std::int64_t length_mm, const LaneSurfaceLimits& L) {
     if (p.kind != KnotKind::Step && p.kind != KnotKind::Hermite) return bad("part kind");
     if (p.rule != ProfileRule::Relax && p.rule != ProfileRule::Secondary) return bad("part rule");
-    if (p.knots.empty() || p.knots.size() > kMaxLaneKnots) return bad("knot count");
+    if (p.knots.empty() || p.knots.size() > static_cast<std::size_t>(L.max_knots)) return bad("knot count");
     for (std::size_t i = 0; i < p.knots.size(); ++i) {
         const auto& k = p.knots[i];
         if (k.s_mm < 0 || k.s_mm > length_mm) return bad("knot station");
         if (i > 0 && k.s_mm <= p.knots[i - 1].s_mm) return bad("knot order");
-        if (k.v_mm < -kMaxLaneValueMm || k.v_mm > kMaxLaneValueMm) return bad("knot value");
+        if (k.v_mm < -L.max_value_mm || k.v_mm > L.max_value_mm) return bad("knot value");
+        if (!on_grid(k.s_mm, L.station_step_mm) || !on_grid(k.v_mm, L.value_step_mm) || !on_grid(k.d_nm_per_m, L.slope_step_nm_per_m))
+            return bad("knot off the quantisation grid");
         if (p.kind == KnotKind::Step && k.d_nm_per_m != 0) return bad("slope on a step part");
     }
     return {};
 }
-Result<void> check_parts(const std::vector<LanePartRecord>& parts, std::int64_t length_mm) {
-    if (parts.size() > kMaxLaneParts) return bad("part count");
-    for (const auto& p : parts) { const auto r = check_part(p, length_mm); if (!r) return r; }
+Result<void> check_parts(const std::vector<LanePartRecord>& parts, std::int64_t length_mm, const LaneSurfaceLimits& L) {
+    if (parts.size() > static_cast<std::size_t>(L.max_parts)) return bad("part count");
+    for (const auto& p : parts) { const auto r = check_part(p, length_mm, L); if (!r) return r; }
     return {};
 }
 
@@ -42,18 +67,18 @@ void write_parts(ByteWriter& w, const std::vector<LanePartRecord>& parts) {
         }
     }
 }
-bool read_parts(ByteReader& r, std::vector<LanePartRecord>& parts) {
-    const auto n = r.varint(); if (!r.ok() || n > kMaxLaneParts) return false;
+bool read_parts(ByteReader& r, std::vector<LanePartRecord>& parts, const LaneSurfaceLimits& L) {
+    const auto n = r.varint(); if (!r.ok() || n > static_cast<std::uint64_t>(L.max_parts)) return false;
     for (std::uint64_t i = 0; i < n; ++i) {
         LanePartRecord p; const auto flags = r.u8(); if (!r.ok() || flags > 7) return false;
         p.kind = (flags & 1) ? KnotKind::Hermite : KnotKind::Step;
         p.rule = (flags & 2) ? ProfileRule::Secondary : ProfileRule::Relax;
         p.taper = (flags & 4) != 0;
         p.node_id = r.svarint();
-        const auto knots = r.varint(); if (!r.ok() || knots == 0 || knots > kMaxLaneKnots || knots > r.remaining() / 2) return false;
+        const auto knots = r.varint(); if (!r.ok() || knots == 0 || knots > static_cast<std::uint64_t>(L.max_knots) || knots > r.remaining() / 2) return false;
         std::int64_t last = 0;
         for (std::uint64_t j = 0; j < knots; ++j) {
-            LaneKnotMm k; const auto ds = r.varint(); if (!r.ok() || ds > (1ull << 40)) return false;
+            LaneKnotMm k; const auto ds = r.varint(); if (!r.ok() || ds > static_cast<std::uint64_t>(L.max_length_mm)) return false;
             k.s_mm = last + static_cast<std::int64_t>(ds); last = k.s_mm;
             k.v_mm = r.svarint();
             if (p.kind == KnotKind::Hermite) k.d_nm_per_m = r.svarint();
@@ -66,7 +91,8 @@ bool read_parts(ByteReader& r, std::vector<LanePartRecord>& parts) {
 }
 } // namespace
 
-Result<void> validate_lane_surface_section(const LaneSurfaceSection& section, std::span<const LaneSurfaceEntryShape> shapes) {
+Result<void> validate_lane_surface_section(const LaneSurfaceSection& section, std::span<const LaneSurfaceEntryShape> shapes,
+                                           const LaneSurfaceLimits& L) {
     if (section.entries.size() != shapes.size()) return bad("entry count");
     for (std::size_t c = 0; c < section.components.size(); ++c) {
         const auto f = static_cast<unsigned>(section.components[c].fallback);
@@ -77,33 +103,36 @@ Result<void> validate_lane_surface_section(const LaneSurfaceSection& section, st
         if (!section.entries[e]) continue;
         const auto& rec = *section.entries[e]; const auto& sh = shapes[e];
         if (sh.bands == 0 || sh.length_mm <= 0) return bad("record on an entry without a cross-section");
+        if (sh.length_mm > L.max_length_mm) return bad("entry length");
         const auto comp = std::lower_bound(section.components.begin(), section.components.end(), rec.component,
             [](const LaneComponentRecord& x, std::int64_t id) { return x.id < id; });
         if (comp == section.components.end() || comp->id != rec.component) return bad("record component not listed");
         if (comp->fallback != ProfileFallback::None) return bad("record of a fallback component");
-        if (auto r = check_parts(rec.offset, sh.length_mm); !r) return r;
+        if (auto r = check_parts(rec.offset, sh.length_mm, L); !r) return r;
         if (rec.width.size() != sh.bands) return bad("width band count");
-        for (const auto& w : rec.width) if (auto r = check_parts(w, sh.length_mm); !r) return r;
-        if (rec.open.size() > kMaxLaneOpen) return bad("open count");
+        for (const auto& w : rec.width) if (auto r = check_parts(w, sh.length_mm, L); !r) return r;
+        if (rec.open.size() > static_cast<std::size_t>(L.max_open)) return bad("open count");
         for (std::size_t i = 0; i < rec.open.size(); ++i) {
             const auto& o = rec.open[i];
             if (o.from_mm < 0 || o.from_mm >= o.to_mm || o.to_mm > sh.length_mm) return bad("open interval");
-            if (o.nodes.empty() || o.nodes.size() > kMaxLaneOpenNodes) return bad("open nodes");
+            if (!on_grid(o.from_mm, L.station_step_mm) || !on_grid(o.to_mm, L.station_step_mm)) return bad("open interval off the grid");
+            if (o.nodes.empty() || o.nodes.size() > static_cast<std::size_t>(L.max_open_nodes)) return bad("open nodes");
             for (std::size_t j = 1; j < o.nodes.size(); ++j) if (o.nodes[j] <= o.nodes[j - 1]) return bad("open node order");
             if (i > 0) {
                 const auto& p = rec.open[i - 1];
                 if (p.left == o.left ? p.to_mm > o.from_mm : (p.left && !o.left)) return bad("open order");
             }
         }
+        if (rec.boundaries.size() > static_cast<std::size_t>(L.max_boundaries)) return bad("boundary count");
         for (std::size_t i = 0; i < rec.boundaries.size(); ++i) {
             const auto& b = rec.boundaries[i];
             if (b.boundary < 1 || b.boundary >= sh.bands) return bad("boundary index");
             if (i > 0 && b.boundary <= rec.boundaries[i - 1].boundary) return bad("boundary order");
-            if (b.runs.empty() || b.runs.size() > kMaxLaneRuns) return bad("run count");
+            if (b.runs.empty() || b.runs.size() > static_cast<std::size_t>(L.max_runs)) return bad("run count");
             std::int64_t sum = 0;
             for (std::size_t j = 0; j < b.runs.size(); ++j) {
                 const auto& run = b.runs[j];
-                if (run.length_mm <= 0) return bad("run length");
+                if (run.length_mm <= 0 || !on_grid(run.length_mm, L.station_step_mm)) return bad("run length");
                 if (static_cast<unsigned>(run.kind) >= static_cast<unsigned>(kMarkingKinds)) return bad("run kind");
                 if (j > 0 && run.kind == b.runs[j - 1].kind) return bad("run kinds repeat");
                 sum += run.length_mm;
@@ -113,8 +142,8 @@ Result<void> validate_lane_surface_section(const LaneSurfaceSection& section, st
     }
     for (std::size_t g = 0; g < section.gores.size(); ++g) {
         const auto& x = section.gores[g];
-        if (x.widest_mm < 0) return bad("gore width");
-        if (x.polygon.size() < 3 || x.polygon.size() > kMaxGorePolygon) return bad("gore polygon");
+        if (x.widest_mm < 0 || x.widest_mm > L.max_length_mm) return bad("gore width");
+        if (x.polygon.size() < 3 || x.polygon.size() > static_cast<std::size_t>(L.max_gore_points)) return bad("gore polygon");
         if (g > 0) {
             const auto& p = section.gores[g - 1];
             if (p.node_id > x.node_id || (p.node_id == x.node_id && p.secondary_way >= x.secondary_way)) return bad("gore order");
@@ -123,8 +152,9 @@ Result<void> validate_lane_surface_section(const LaneSurfaceSection& section, st
     return {};
 }
 
-Result<std::vector<std::uint8_t>> encode_lane_surface_section(const LaneSurfaceSection& section, std::span<const LaneSurfaceEntryShape> shapes) {
-    if (auto v = validate_lane_surface_section(section, shapes); !v) return v.error();
+Result<std::vector<std::uint8_t>> encode_lane_surface_section(const LaneSurfaceSection& section, std::span<const LaneSurfaceEntryShape> shapes,
+                                                              const LaneSurfaceLimits& L) {
+    if (auto v = validate_lane_surface_section(section, shapes, L); !v) return v.error();
     ByteWriter w;
     w.varint(section.components.size());
     std::int64_t last = 0;
@@ -156,7 +186,8 @@ Result<std::vector<std::uint8_t>> encode_lane_surface_section(const LaneSurfaceS
     return w.take();
 }
 
-Result<LaneSurfaceSection> decode_lane_surface_section(std::span<const std::uint8_t> bytes, std::span<const LaneSurfaceEntryShape> shapes) {
+Result<LaneSurfaceSection> decode_lane_surface_section(std::span<const std::uint8_t> bytes, std::span<const LaneSurfaceEntryShape> shapes,
+                                                       const LaneSurfaceLimits& L) {
     ByteReader r(bytes);
     LaneSurfaceSection s;
     const auto comps = r.varint(); if (!r.ok() || comps > r.remaining() / 2) return bad("component count");
@@ -171,24 +202,24 @@ Result<LaneSurfaceSection> decode_lane_surface_section(std::span<const std::uint
         const auto kind = r.u8(); if (!r.ok() || kind > 1) return bad("record kind");
         if (kind == 0) { s.entries.emplace_back(); continue; }
         LaneSurfaceRecord rec; rec.component = r.svarint();
-        if (!read_parts(r, rec.offset)) return bad("offset parts");
+        if (!read_parts(r, rec.offset, L)) return bad("offset parts");
         rec.width.resize(shapes[e].bands);
-        for (auto& band : rec.width) if (!read_parts(r, band)) return bad("width parts");
-        const auto open = r.varint(); if (!r.ok() || open > kMaxLaneOpen) return bad("open count");
+        for (auto& band : rec.width) if (!read_parts(r, band, L)) return bad("width parts");
+        const auto open = r.varint(); if (!r.ok() || open > static_cast<std::uint64_t>(L.max_open)) return bad("open count");
         for (std::uint64_t i = 0; i < open; ++i) {
             LaneOpenRecord o; const auto side = r.u8(); if (!r.ok() || side > 1) return bad("open side");
             o.left = side == 1; o.from_mm = static_cast<std::int64_t>(r.varint()); o.to_mm = o.from_mm + static_cast<std::int64_t>(r.varint());
-            const auto nodes = r.varint(); if (!r.ok() || nodes > kMaxLaneOpenNodes) return bad("open nodes");
+            const auto nodes = r.varint(); if (!r.ok() || nodes > static_cast<std::uint64_t>(L.max_open_nodes)) return bad("open nodes");
             for (std::uint64_t j = 0; j < nodes; ++j) o.nodes.push_back(r.svarint());
             rec.open.push_back(std::move(o));
         }
-        const auto bounds = r.varint(); if (!r.ok() || bounds > 64) return bad("boundary count");
+        const auto bounds = r.varint(); if (!r.ok() || bounds > static_cast<std::uint64_t>(L.max_boundaries)) return bad("boundary count");
         for (std::uint64_t i = 0; i < bounds; ++i) {
             LaneBoundaryRecord b; b.boundary = r.u16();
-            const auto runs = r.varint(); if (!r.ok() || runs > kMaxLaneRuns || runs > r.remaining() / 2) return bad("run count");
+            const auto runs = r.varint(); if (!r.ok() || runs > static_cast<std::uint64_t>(L.max_runs) || runs > r.remaining() / 2) return bad("run count");
             for (std::uint64_t j = 0; j < runs; ++j) {
                 LaneRunRecord run; const auto len = r.varint(); const auto k = r.u8();
-                if (!r.ok() || len > (1ull << 40) || k >= kMarkingKinds) return bad("run");
+                if (!r.ok() || len > static_cast<std::uint64_t>(L.max_length_mm) || k >= kMarkingKinds) return bad("run");
                 run.length_mm = static_cast<std::int64_t>(len); run.kind = static_cast<MarkingKind>(k); b.runs.push_back(run);
             }
             rec.boundaries.push_back(std::move(b));
@@ -200,15 +231,15 @@ Result<LaneSurfaceSection> decode_lane_surface_section(std::span<const std::uint
     for (std::uint64_t i = 0; i < gores; ++i) {
         LaneGoreRecord g; g.node_id = r.svarint(); g.secondary_way = r.svarint();
         const auto h = r.u8(); if (!r.ok() || h > 1) return bad("gore flag");
-        g.hatched = h == 1; const auto wmm = r.varint(); if (!r.ok() || wmm > (1ull << 40)) return bad("gore width");
+        g.hatched = h == 1; const auto wmm = r.varint(); if (!r.ok() || wmm > static_cast<std::uint64_t>(L.max_length_mm)) return bad("gore width");
         g.widest_mm = static_cast<std::int64_t>(wmm);
-        const auto n = r.varint(); if (!r.ok() || n > kMaxGorePolygon || n > r.remaining() / 2) return bad("gore polygon");
+        const auto n = r.varint(); if (!r.ok() || n > static_cast<std::uint64_t>(L.max_gore_points) || n > r.remaining() / 2) return bad("gore polygon");
         std::pair<std::int64_t, std::int64_t> prev{0, 0};
         for (std::uint64_t j = 0; j < n; ++j) { prev.first += r.svarint(); prev.second += r.svarint(); g.polygon.push_back(prev); }
         s.gores.push_back(std::move(g));
     }
     if (!r.at_end()) return bad("truncated or trailing bytes");
-    if (auto v = validate_lane_surface_section(s, shapes); !v) return v.error();
+    if (auto v = validate_lane_surface_section(s, shapes, L); !v) return v.error();
     return s;
 }
 
@@ -219,11 +250,55 @@ KnotFunction lane_part_function(const LanePartRecord& part) {
                            part.kind == KnotKind::Hermite ? static_cast<double>(k.d_nm_per_m) / 1e9 : 0.0});
     return f;
 }
-LanePartRecord lane_part_record(const ProfilePart& part) {
+LanePartRecord lane_part_record(const ProfilePart& part, const LaneSurfaceLimits& L) {
     LanePartRecord r; r.kind = part.f.kind; r.rule = part.rule; r.taper = part.taper; r.node_id = part.node_id;
+    const auto q = [](double units, std::int64_t step) { return std::llround(units / static_cast<double>(step)) * step; };
     for (const auto& k : part.f.knots)
-        r.knots.push_back({std::llround(k.s_m * 1000.0), std::llround(k.v_m * 1000.0),
-                           part.f.kind == KnotKind::Hermite ? std::llround(k.d_m * 1e9) : 0});
+        r.knots.push_back({q(k.s_m * 1000.0, L.station_step_mm), q(k.v_m * 1000.0, L.value_step_mm),
+                           part.f.kind == KnotKind::Hermite ? q(k.d_m * 1e9, L.slope_step_nm_per_m) : 0});
     return r;
+}
+Result<LaneSurfaceLimits> load_lane_surface_limits(std::span<const std::byte> bytes) {
+    const char* begin = reinterpret_cast<const char*>(bytes.data());
+    const json j = json::parse(begin, begin + bytes.size(), nullptr, /*allow_exceptions=*/false);
+    if (j.is_discarded()) return make_error(ErrorCode::Malformed, "lane surface limits: not valid JSON");
+    Reader rd;
+    const auto fail = [&]() { return make_error(ErrorCode::InvalidArgument, "lane surface limits: " + rd.err); };
+    if (!rd.keys(j, "root", {"format", "country", "note", "lane_graph", "surface", "profile", "lane_surface"})) return fail();
+    std::string format;
+    if (!rd.text(j, "root", "format", format)) return fail();
+    if (format != "g2m.lane_graph_rules/1") return make_error(ErrorCode::Unsupported, "lane surface limits: format '" + format + "'");
+    const auto* p = rd.field(j, "root", "profile"); if (!p) return fail();
+    const auto* b = rd.field(j, "root", "lane_surface"); if (!b) return fail();
+    if (!rd.keys(*b, "lane_surface", {"max_parts", "max_open", "max_open_nodes", "max_boundaries", "max_runs", "max_gore_points",
+                                      "max_value_mm", "max_length_mm", "station_step_mm", "value_step_mm", "slope_step_nm_per_m"})) return fail();
+    LaneSurfaceLimits r;
+    constexpr std::int64_t kCountMax = 1000000, kMmMax = 1000000000;
+    if (!limit_entry(rd, *p, "profile", "max_knots", 2, 100000, r.max_knots) ||
+        !limit_entry(rd, *b, "lane_surface", "max_parts", 1, kCountMax, r.max_parts) ||
+        !limit_entry(rd, *b, "lane_surface", "max_open", 0, kCountMax, r.max_open) ||
+        !limit_entry(rd, *b, "lane_surface", "max_open_nodes", 1, kCountMax, r.max_open_nodes) ||
+        !limit_entry(rd, *b, "lane_surface", "max_boundaries", 0, 65535, r.max_boundaries) ||
+        !limit_entry(rd, *b, "lane_surface", "max_runs", 1, kCountMax, r.max_runs) ||
+        !limit_entry(rd, *b, "lane_surface", "max_gore_points", 3, kCountMax, r.max_gore_points) ||
+        !limit_entry(rd, *b, "lane_surface", "max_value_mm", 1, kMmMax, r.max_value_mm) ||
+        !limit_entry(rd, *b, "lane_surface", "max_length_mm", 1, kMmMax, r.max_length_mm) ||
+        !limit_entry(rd, *b, "lane_surface", "station_step_mm", 1, 1000, r.station_step_mm) ||
+        !limit_entry(rd, *b, "lane_surface", "value_step_mm", 1, 1000, r.value_step_mm) ||
+        !limit_entry(rd, *b, "lane_surface", "slope_step_nm_per_m", 1, 1000000000, r.slope_step_nm_per_m))
+        return fail();
+    r.content_sha256 = Sha256::of(bytes);
+    return r;
+}
+const LaneSurfaceLimits& builtin_lane_surface_limits_de() {
+    static const LaneSurfaceLimits limits = [] {
+        auto loaded = load_lane_surface_limits(builtin_lane_graph_rules_de_bytes());
+        if (!loaded) {
+            std::fprintf(stderr, "g2m: embedded data/road_rules/de_lane_graph.json lane_surface block is invalid: %s\n", loaded.error().message.c_str());
+            std::abort();
+        }
+        return std::move(*loaded);
+    }();
+    return limits;
 }
 } // namespace g2m
