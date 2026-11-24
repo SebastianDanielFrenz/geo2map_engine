@@ -305,7 +305,7 @@ struct Glo30Acquirer::Impl {
         // The row says who served and how coarse the source is against the 1 m lattice the raw tile is sampled on.
         const double lat_mid = (box->min_lat + box->max_lat) / 2.0;
         const double post_ns_m = 111320.0 / 3600.0;   // 1 arc second of latitude
-        const double post_ew_m = post_ns_m * lon_spacing_factor(cogs.front().lat) * std::cos(lat_mid * det::kPi / 180.0);
+        const double post_ew_m = post_ns_m * lon_spacing_factor(cogs.front().lat) * det::cos(lat_mid * det::kPi / 180.0);
         json row;
         row["served_by"] = cfg.source.id;
         row["fallback_for"] = cfg.source.fallback_for;
