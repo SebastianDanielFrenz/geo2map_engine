@@ -424,3 +424,37 @@ byte cap set just above the file). Peak RSS is the process peak working set.
 Hessen's peak is above the `import_peak_rss_warn_bytes` warning threshold of 8 GiB (`limits.json`, osm block, [AS]; the
 smoke tool prints a WARNING, nothing is refused). Peak memory is roughly 35x the file size at this size, so a larger extract
 (e.g. a country) would need a different import strategy; no change made, owner/coordinator decision.
+
+## GLO-30 fallback (increment 8b)
+
+`Glo30Acquirer` (`include/g2m/acquire/glo30_acquirer.h`, source id `glo30`, kind `cog_dem`, raw layer
+`g2m.src.elev.glo30`) builds a level-2 key from the public Copernicus DEM GLO-30 COGs on AWS
+(`https://copernicus-dem-30m.s3.amazonaws.com/<name>/<name>.tif`, no account, https range reads).
+
+- **When it acts.** `sources.json` gives it `fallback_for: "mapterhorn"`. `AcquiringUpstream::fetch` queues a `glo30` key only
+  when Mapterhorn's ledger row for that key is a **tombstone**, or Mapterhorn is frozen (acquirer flag or a `frozen` source
+  event) and has no row. Where Mapterhorn has data the answer is NotFound and GLO-30 is never contacted; where Mapterhorn
+  has not answered yet it is Unavailable (503 + Retry-After) and nothing is acquired. The acquirer repeats the check, so a
+  caller that bypasses the upstream still cannot mix sources. GLO-30 is a **separate raw layer**, never relabelled as
+  Mapterhorn; a tile is built from GLO-30 samples only, never mixed with Mapterhorn samples inside one tile.
+- **What it reads.** The key's box plus 40 m (one post is 20-31 m) touches up to four 1 degree COGs
+  (`Copernicus_DSM_COG_10_N50_00_E008_00_DEM`, name = south-west post). Per COG: a first read of 64 KiB (header and IFD; the
+  size and ETag are learned there and pinned as source pin `glo30:<name>`), then aligned range reads of the 1024 x 1024
+  deflate blocks `GeographicDem` asks for; every read carries `If-Match`. A 404 is a missing object (ocean, not released):
+  no object at all gives a tombstone of ours, with the bucket as the pin.
+- **What it writes.** The 1 m cell-registered UTM lattice of `g2m.src.elev.dgm1`, sampled bilinearly by
+  `GeographicDem::reproject`, datum **EGM2008** (header), and a ledger row whose `reason` is JSON:
+  `served_by`, `fallback_for`, `fallback_because` (the primary's tombstone reason, or "frozen"), `tiles`, `native_post_m`
+  (`north_south` 30.9, `east_west` = 30.9 x the band's longitude factor x cos(lat); 29.8 at 50.07 N where GLO-30 has 1.5
+  arc second spacing), `lattice_m` 1, `resampling`, `vertical_datum`, `surface` "DSM" (forests are canopy-height plateaus).
+  So the resolution difference sits next to every served tile. Origin blobs are the exact ranges read.
+- **Remote changed.** A COG whose ETag/size differ from its pin freezes the source like Mapterhorn (event `frozen`, remembered
+  across restarts); acquired tiles stay.
+- **Cost.** Live (2026-11-24, release, Windows): Nairobi 2 keys 6 requests 9.96 MB 3.3 s, peak RSS 76 MB (one 1024 x 1024
+  deflate block of a COG is about 4-5 MB, so a key costs one to four blocks); Hessen 1 key 2 requests 1.57 MB 1.3 s.
+  The Hessen/Nairobi keys came from `acquire_smoke --source glo30`, which writes a stand-in tombstone for the primary into
+  its scratch store (Mapterhorn answers a real tombstone only offshore, where GLO-30 has no tile either).
+- **Licence.** The notices are in `data/acquisition/credits.json` (copied verbatim from the Copernicus Data Space page, with
+  the citation of where). Tests `tests/acquire/test_glo30_acquirer.cpp` (7 cases, synthetic COG over a fake fetcher) and
+  `[fallback]` in `tests/server/test_acquiring_upstream.cpp`. Recorded sabotages: fallback condition removed, datum left
+  Unspecified, pinned ETag not passed (each fails its case); the upstream gate disabled fails `[fallback]` (7 assertions).

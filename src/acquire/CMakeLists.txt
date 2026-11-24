@@ -6,6 +6,7 @@ add_library(g2m_acquire STATIC
   range_source.cpp
   webp_decode.cpp
   mapterhorn.cpp
+  glo30_acquirer.cpp
   md5.cpp
   osm_acquirer.cpp
   raw_acquirers.cpp

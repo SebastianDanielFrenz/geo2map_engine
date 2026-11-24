@@ -561,3 +561,95 @@ TEST_CASE("the served gate: a pack answers 503 for a gated tile that is not fina
     CHECK(h.meta.status == Status::Unavailable);
     CHECK(h.meta.retry_after_s >= 1);
 }
+
+namespace {
+// A scripted fallback acquirer: counts its calls and acquires nothing.
+class FakeFallback final : public IRawAcquirer {
+public:
+    explicit FakeFallback(std::atomic<int>& acquired) : acquired_(acquired) {}
+    Result<RawOutcome> acquire(const TileKey&, std::int64_t) override {
+        ++acquired_;
+        return RawOutcome::NoData;
+    }
+    bool frozen() const override { return false; }
+    std::string frozen_reason() const override { return {}; }
+    RawProgress progress() const override { return {}; }
+private:
+    std::atomic<int>& acquired_;
+};
+
+const std::string kFallbackLayer = "g2m.src.elev.glo30";
+
+AcquiringUpstreamConfig with_fallback(Rig& r, std::atomic<int>& created, std::atomic<int>& acquired) {
+    auto c = r.upstream_config(true);
+    AcquiringSource s;
+    s.source_id = "glo";
+    s.layer = kFallbackLayer;
+    s.scope = kScope;
+    s.fallback_for = "osm";   // the scripted primary
+    s.create = [&](IFetcher&, std::int64_t) -> Result<std::unique_ptr<IRawAcquirer>> {
+        ++created;
+        return std::unique_ptr<IRawAcquirer>(std::make_unique<FakeFallback>(acquired));
+    };
+    c.sources.push_back(std::move(s));
+    return c;
+}
+} // namespace
+
+TEST_CASE("fallback source: queued only where the primary has a tombstone (or is frozen), never where it has data or has not answered", "[acquisition][upstream][fallback]") {
+    Rig r;
+    std::atomic<int> created{0}, acquired{0};
+    AcquiringUpstream up(with_fallback(r, created, acquired));
+    UpstreamContext ctx;
+    ctx.fetcher = &r.fetcher;
+    const TileKey undecided = home_tile(1, 0), served = home_tile(2, 0), none = home_tile(3, 0), frozen_key = home_tile(4, 0);
+
+    // The primary has not answered: Unavailable, nothing created, nothing acquired.
+    const auto a = up.fetch(ctx, kFallbackLayer, undecided);
+    CHECK(a.kind == UpstreamReply::Kind::Unavailable);
+    CHECK(up.wait_idle(std::chrono::milliseconds(50)));
+    CHECK(created == 0);
+
+    // The primary has data for the key: NotFound, never acquired.
+    {
+        const std::string tag = "primary data";
+        const std::vector<std::uint8_t> blob(tag.begin(), tag.end());
+        auto h = r.store->put_origin(blob, 1);
+        REQUIRE(h.ok());
+        LedgerRequest req;
+        req.source_id = "osm";
+        req.raw_key = served.packed();
+        req.pin_id = r.script.pin_id;
+        req.created_at = 1;
+        const OriginHash hs[] = {*h};
+        REQUIRE(r.store->append_ledger(req, hs).ok());
+    }
+    CHECK(up.fetch(ctx, kFallbackLayer, served).kind == UpstreamReply::Kind::NotFound);
+    CHECK(up.wait_idle(std::chrono::milliseconds(50)));
+    CHECK(created == 0);
+
+    // A tombstone: the fallback is queued and runs.
+    {
+        LedgerRequest req;
+        req.source_id = "osm";
+        req.raw_key = none.packed();
+        req.pin_id = r.script.pin_id;
+        req.kind = AcquisitionKind::Tombstone;
+        req.reason = "ocean";
+        req.created_at = 1;
+        REQUIRE(r.store->append_ledger(req, {}).ok());
+    }
+    CHECK(up.fetch(ctx, kFallbackLayer, none).kind == UpstreamReply::Kind::Unavailable);
+    REQUIRE(up.wait_idle(std::chrono::seconds(10)));
+    CHECK(created == 1);
+    CHECK(acquired == 1);
+
+    // A frozen primary without a row for the key: the fallback applies.
+    REQUIRE(r.store->record_source_event("osm", 0, "frozen", "{}", 2).ok());
+    CHECK(up.fetch(ctx, kFallbackLayer, frozen_key).kind == UpstreamReply::Kind::Unavailable);
+    REQUIRE(up.wait_idle(std::chrono::seconds(10)));
+    CHECK(acquired == 2);
+    // ...but still not where the primary has data.
+    CHECK(up.fetch(ctx, kFallbackLayer, served).kind == UpstreamReply::Kind::NotFound);
+    CHECK(acquired == 2);
+}

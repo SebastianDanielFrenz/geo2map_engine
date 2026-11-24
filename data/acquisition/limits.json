@@ -29,6 +29,7 @@
     "import_peak_rss_warn_bytes": 0
   },
   "sources": {
+    "glo30": {},
     "mapterhorn": {},
     "osm": {
       "max_concurrent_requests_per_host": 1,

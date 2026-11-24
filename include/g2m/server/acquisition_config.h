@@ -78,7 +78,7 @@ struct AcquisitionLimits {
 Result<AcquisitionLimits> load_acquisition_limits(std::span<const std::byte> base,
                                                   std::optional<std::span<const std::byte>> overlay = std::nullopt);
 
-enum class AcquisitionSourceKind : std::uint8_t { Pmtiles = 0, OsmExtract = 1 };
+enum class AcquisitionSourceKind : std::uint8_t { Pmtiles = 0, OsmExtract = 1, CogDem = 2 };
 
 struct AcquisitionSource {
     std::string id;                     // "mapterhorn", "osm"
@@ -90,6 +90,9 @@ struct AcquisitionSource {
     std::int32_t halo_m = 0;            // osm_extract only: the extract must contain the key plus this margin
     std::string epoch_rule;             // osm_extract only: "latest_january_first"
     std::string raw_layer;
+    // cog_dem only: index_url is the bucket base URL (tiles at <base>/<name>/<name>.tif); fallback_for names the source whose
+    // tombstone (or frozen state) this one answers for, and only that: it never serves a key that source has data for.
+    std::string fallback_for;
     friend bool operator==(const AcquisitionSource&, const AcquisitionSource&) = default;
 };
 

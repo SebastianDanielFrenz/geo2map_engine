@@ -183,14 +183,25 @@ Result<AcquisitionSources> load_acquisition_sources(std::span<const std::byte> b
                 !rd.integer(e, path, "halo_m", 0, 100000, s.halo_m) || !rd.text(e, path, "epoch_rule", s.epoch_rule) ||
                 !rd.text(e, path, "raw_layer", s.raw_layer)) return fail();
             if (s.epoch_rule != "latest_january_first") { rd.fail(path + ".epoch_rule must be \"latest_january_first\""); return fail(); }
+        } else if (kind == "cog_dem") {
+            s.kind = AcquisitionSourceKind::CogDem;
+            if (!rd.keys(e, path, {"id", "kind", "index_url", "coverage", "raw_layer", "fallback_for"}) ||
+                !rd.text(e, path, "index_url", s.index_url) || !rd.text(e, path, "coverage", s.coverage) ||
+                !rd.text(e, path, "raw_layer", s.raw_layer) || !rd.text(e, path, "fallback_for", s.fallback_for)) return fail();
+            if (s.fallback_for.empty() || s.fallback_for == s.id) { rd.fail(path + ".fallback_for must name another source"); return fail(); }
         } else {
-            rd.fail(path + ".kind must be \"pmtiles\" or \"osm_extract\""); return fail();
+            rd.fail(path + ".kind must be \"pmtiles\", \"osm_extract\" or \"cog_dem\""); return fail();
         }
         if (!valid_url(s.index_url) || (!s.attribution_url.empty() && !valid_url(s.attribution_url))) { rd.fail(path + ": invalid URL"); return fail(); }
         if (s.coverage != "global") { rd.fail(path + ".coverage must be \"global\" in this format version"); return fail(); }
         if (s.raw_layer.empty() || s.raw_layer.size() > 64 || !printable_ascii(s.raw_layer)) { rd.fail(path + ".raw_layer is invalid"); return fail(); }
         out.sources.push_back(std::move(s));
     }
+    for (const auto& s : out.sources)
+        if (!s.fallback_for.empty() && ids.count(s.fallback_for) == 0) {
+            rd.fail("source '" + s.id + "': fallback_for names an unknown source '" + s.fallback_for + "'");
+            return fail();
+        }
     std::sort(out.sources.begin(), out.sources.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     return out;
 }

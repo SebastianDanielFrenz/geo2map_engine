@@ -11,6 +11,14 @@
       "raw_layer": "g2m.src.elev.mapterhorn"
     },
     {
+      "id": "glo30",
+      "kind": "cog_dem",
+      "index_url": "https://copernicus-dem-30m.s3.amazonaws.com",
+      "coverage": "global",
+      "raw_layer": "g2m.src.elev.glo30",
+      "fallback_for": "mapterhorn"
+    },
+    {
       "id": "osm",
       "kind": "osm_extract",
       "index_url": "https://download.geofabrik.de/index-v1.json",

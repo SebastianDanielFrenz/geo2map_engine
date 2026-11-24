@@ -60,6 +60,10 @@ struct AcquiringSource {
     std::string source_id;        // the ledger source id: "osm"
     std::string layer;            // the raw layer it serves: "g2m.src.osm"
     std::string scope;            // the scope of its raw tiles in the raw store
+    // Fallback source (GLO-30): the id of the primary source whose answer this one replaces. fetch() queues a key only
+    // when the primary's ledger row is a tombstone, or the primary is frozen and has no row; a key the primary has data
+    // for answers NotFound, a key it has not decided yet answers Unavailable (nothing is acquired). Empty = no gate.
+    std::string fallback_for;
     // Called on the worker thread when the first key of this source is queued; the fetcher is the server's.
     std::function<Result<std::unique_ptr<IRawAcquirer>>(IFetcher&, std::int64_t now)> create;
 };

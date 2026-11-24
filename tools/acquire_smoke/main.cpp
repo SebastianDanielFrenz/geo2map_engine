@@ -7,9 +7,13 @@
 //       [--lon L --lat B]                                    else N keys around this point
 //   --source osm [--lon L --lat B] [--epoch YYMMDD] [--index-url U]   the OSM acquirer: ONE key at that point (default
 //       Bremen) = one whole Geofabrik extract; use a small extract and a cap that fits it (e.g. --max-total-bytes 157286400)
+//   --source glo30 [--lon L --lat B] [--keys N] [--local-store ...]   the GLO-30 fallback: the primary's tombstone is
+//       written into the SCRATCH store by this tool (a stand-in: Mapterhorn answers a tombstone only offshore), then the
+//       keys are acquired from the real COGs; with --local-store the heights are compared with that layer (DGM1).
 //
 // Not a test: it makes real requests. It refuses to start without --i-understand-this-uses-the-network. The default
 // User-Agent has an empty contact (the operator's contact belongs in a local overlay, never in this tool or the repo).
+#include "g2m/acquire/glo30_acquirer.h"
 #include "g2m/acquire/mapterhorn.h"
 #include "g2m/acquire/osm_acquirer.h"
 #include "g2m/core/geo/utm.h"
@@ -232,6 +236,75 @@ int main(int argc, char** argv) {
                                    static_cast<std::int32_t>(std::floor(f.northing / 1024.0)) + i / 2});
     }
     if (keys.empty()) { std::fprintf(stderr, "no keys\n"); return 1; }
+
+    if (get("source", "mapterhorn") == "glo30") {
+        Glo30Config gc;
+        gc.limits = *lim;
+        gc.source.id = "glo30";
+        gc.source.kind = AcquisitionSourceKind::CogDem;
+        gc.source.index_url = get("base-url", "https://copernicus-dem-30m.s3.amazonaws.com");
+        gc.source.coverage = "global";
+        gc.source.raw_layer = "g2m.src.elev.glo30";
+        gc.source.fallback_for = "mapterhorn";
+        gc.scope = "smoke";
+        gc.layer = "g2m.src.elev.glo30";
+        auto pin = (*store)->put_source_pin("mapterhorn:smoke-standin", Sha256::of(std::string_view("smoke stand-in")), "{}", 1);
+        if (!pin) { std::fprintf(stderr, "pin: %s\n", pin.error().message.c_str()); return 1; }
+        for (const TileKey& key : keys) {
+            LedgerRequest req;
+            req.source_id = "mapterhorn";
+            req.raw_key = key.packed();
+            req.pin_id = pin->id;
+            req.kind = AcquisitionKind::Tombstone;
+            req.reason = "smoke stand-in tombstone";
+            req.created_at = 1;
+            if (auto w = (*store)->append_ledger(req, {}); !w) { std::fprintf(stderr, "ledger: %s\n", w.error().message.c_str()); return 1; }
+        }
+        const auto g0 = std::chrono::steady_clock::now();
+        auto gacq = Glo30Acquirer::create(fetcher, **store, **raw, gc, 1);
+        if (!gacq) { std::fprintf(stderr, "create: %s\n", gacq.error().message.c_str()); return 1; }
+        std::vector<double> diffs;
+        for (const TileKey& key : keys) {
+            const auto k0 = std::chrono::steady_clock::now();
+            auto r = (*gacq)->acquire(key, 2);
+            const double ks = std::chrono::duration<double>(std::chrono::steady_clock::now() - k0).count();
+            if (!r) { std::printf("key %llu: ERROR %s\n", static_cast<unsigned long long>(key.packed()), r.error().message.c_str()); continue; }
+            std::printf("key %llu (x %d y %d): outcome %d in %.1f s\n", static_cast<unsigned long long>(key.packed()), key.x, key.y, static_cast<int>(*r), ks);
+            auto led = (*store)->find_ledger("glo30", key.packed());
+            if (led && *led) std::printf("  ledger row: %s\n", (*led)->reason.c_str());
+            if (*r != AcquireOutcome::Imported) continue;
+            bool ok1 = false;
+            const ElevTile mine = load_elev(**raw, TileAddress{gc.scope, gc.layer, key}, ok1);
+            if (!ok1) continue;
+            std::int32_t lo = INT32_MAX, hi = INT32_MIN;
+            for (auto h : mine.heights.data()) if (h != kHeightNoData) { lo = std::min(lo, h); hi = std::max(hi, h); }
+            std::printf("  heights %.1f .. %.1f m\n", lo / 256.0, hi / 256.0);
+            if (local) {
+                bool ok2 = false;
+                const ElevTile ref = load_elev(*local, TileAddress{local_scope, local_layer, key}, ok2);
+                if (!ok2 || mine.georef.width != ref.georef.width || mine.georef.height != ref.georef.height) continue;
+                for (int pi = 0; pi < 20; ++pi)
+                    for (int pj = 0; pj < 20; ++pj) {
+                        const int col = 20 + pi * (mine.georef.width - 40) / 19, row = 20 + pj * (mine.georef.height - 40) / 19;
+                        const auto h1 = mine.heights.at(col, row), h2 = ref.heights.at(col, row);
+                        if (h1 != kHeightNoData && h2 != kHeightNoData) diffs.push_back(std::abs(static_cast<double>(h1) - static_cast<double>(h2)) / 256.0);
+                    }
+            }
+        }
+        const double gsecs = std::chrono::duration<double>(std::chrono::steady_clock::now() - g0).count();
+        std::printf("requests %llu, bytes %llu, time %.1f s\n", static_cast<unsigned long long>(fetcher.requests()),
+                    static_cast<unsigned long long>(fetcher.bytes()), gsecs);
+        if (!diffs.empty()) {
+            std::sort(diffs.begin(), diffs.end());
+            double mean = 0;
+            for (double d : diffs) mean += d;
+            std::printf("height check vs %s/%s: %zu points, mean abs %.2f m, 95th %.2f m, max %.2f m\n", local_scope.c_str(), local_layer.c_str(),
+                        diffs.size(), mean / static_cast<double>(diffs.size()), diffs[diffs.size() * 95 / 100], diffs.back());
+        }
+        std::printf("frozen: %s\n", (*gacq)->frozen() ? "yes" : "no");
+        std::printf("peak RSS %.0f MB\n", static_cast<double>(peak_rss_bytes()) / 1048576.0);
+        return 0;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     auto acq = MapterhornAcquirer::create(fetcher, **store, **raw, cfg, 1);

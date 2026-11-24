@@ -1,0 +1,19 @@
+{
+  "format": "g2m.credits/1",
+  "note": "Licence and credit texts of the sources the acquirers use, copied verbatim from the cited page (never reworded). Nothing here is a legal opinion; open questions for the owner are in docs/pipeline/acquisition.md 'Credits and licences'.",
+  "entries": [
+    {
+      "source_id": "glo30",
+      "layers": ["g2m.src.elev.glo30"],
+      "name": "Copernicus DEM GLO-30 (WorldDEM-30)",
+      "licence": "Copernicus DEM licence: GLO-30 and GLO-90 are free for the general public; notice obligations below",
+      "licence_url": "https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM",
+      "notice": "© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved",
+      "notice_when_modified": "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved",
+      "citation": "https://doi.org/10.5270/ESA-c5d3d65",
+      "cited_from": "Copernicus Data Space Ecosystem, collection page COP-DEM, section 'Licensing and citation guidelines' > 'User Obligations' (the two notices, quoted exactly) and 'Licensing and citation guidelines' (the DOI).",
+      "also_stated_at": "https://registry.opendata.aws/copernicus-dem/ (the AWS copy used for range reads: 'free basis for the general public under the terms and conditions of the Licence found on' the page above)",
+      "retrieved": "2026-11-24"
+    }
+  ]
+}

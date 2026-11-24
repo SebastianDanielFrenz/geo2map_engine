@@ -240,9 +240,17 @@ TEST_CASE("acquisition sources: the shipped file loads and is pinned", "[server]
     const std::string text = read_text("data/acquisition/sources.json");
     const auto r = load_acquisition_sources(as_bytes(text));
     REQUIRE(r.ok());
-    REQUIRE(r->sources.size() == 2);
-    CHECK(r->sources[0].id == "mapterhorn");   // ascending id
-    CHECK(r->sources[1].id == "osm");
+    REQUIRE(r->sources.size() == 3);
+    CHECK(r->sources[0].id == "glo30");   // ascending id
+    CHECK(r->sources[1].id == "mapterhorn");
+    CHECK(r->sources[2].id == "osm");
+
+    const AcquisitionSource* g = r->find("glo30");
+    REQUIRE(g);
+    CHECK(g->kind == AcquisitionSourceKind::CogDem);
+    CHECK(g->index_url == "https://copernicus-dem-30m.s3.amazonaws.com");
+    CHECK(g->raw_layer == "g2m.src.elev.glo30");
+    CHECK(g->fallback_for == "mapterhorn");
 
     const AcquisitionSource* m = r->find("mapterhorn");
     REQUIRE(m);
@@ -287,13 +295,16 @@ TEST_CASE("acquisition sources: rejections", "[server][acquisition]") {
     rejects([](json& j) { j["bogus"] = 1; }, "unknown key 'bogus'");
     rejects([](json& j) { j["sources"][0]["bogus"] = 1; }, "unknown key 'bogus' in sources[0]");
     rejects([](json& j) { j["sources"][0].erase("max_zoom"); }, "max_zoom");
-    rejects([](json& j) { j["sources"][1]["halo_m"] = -1; }, "halo_m out of range");
-    rejects([](json& j) { j["sources"][1]["epoch_rule"] = "newest"; }, "epoch_rule must be");
+    rejects([](json& j) { j["sources"][2]["halo_m"] = -1; }, "halo_m out of range");
+    rejects([](json& j) { j["sources"][2]["epoch_rule"] = "newest"; }, "epoch_rule must be");
     rejects([](json& j) { j["sources"][0]["kind"] = "zip"; }, "kind must be");
-    rejects([](json& j) { j["sources"][1]["id"] = "mapterhorn"; }, "duplicate id");
+    rejects([](json& j) { j["sources"][2]["id"] = "mapterhorn"; }, "duplicate id");
     rejects([](json& j) { j["sources"][0]["index_url"] = "ftp://x/y"; }, "invalid URL");
     rejects([](json& j) { j["sources"][0]["index_url"] = "https://a b/c"; }, "invalid URL");
     rejects([](json& j) { j["sources"][0]["coverage"] = "region"; }, "coverage must be");
+    rejects([](json& j) { j["sources"][1]["fallback_for"] = "nowhere"; }, "unknown source 'nowhere'");
+    rejects([](json& j) { j["sources"][1]["fallback_for"] = "glo30"; }, "must name another source");
+    rejects([](json& j) { j["sources"][1].erase("fallback_for"); }, "fallback_for");
     rejects([](json& j) { j["sources"] = json::array(); }, "1..32 entries");
     rejects([](json& j) { j["format"] = "g2m.acquisition_sources/2"; }, "format");
     // Not JSON.

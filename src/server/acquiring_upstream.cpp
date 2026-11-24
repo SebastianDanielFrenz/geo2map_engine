@@ -153,6 +153,27 @@ UpstreamReply AcquiringUpstream::fetch(const UpstreamContext& ctx, std::string_v
         return reply;
     }
 
+    if (!def.fallback_for.empty()) {
+        auto primary = im.cfg.store->find_ledger(def.fallback_for, key.packed());
+        if (!primary) return unavailable(im.cfg.retry_after_s, "acquisition ledger: " + primary.error().message);
+        if (*primary) {
+            if ((*primary)->kind != AcquisitionKind::Tombstone) return reply;   // the primary serves it: not needed
+        } else {
+            bool primary_frozen = false;
+            {
+                std::lock_guard lock(im.mu);
+                const std::size_t pi = im.find_source(def.fallback_for);
+                primary_frozen = pi < im.sources.size() && im.sources[pi].acquirer && im.sources[pi].acquirer->frozen();
+            }
+            if (!primary_frozen) {
+                auto events = im.cfg.store->source_events(def.fallback_for);
+                if (!events) return unavailable(im.cfg.retry_after_s, "acquisition ledger: " + events.error().message);
+                for (const auto& e : *events) primary_frozen = primary_frozen || e.kind == "frozen";
+            }
+            if (!primary_frozen) return unavailable(im.cfg.retry_after_s, "waiting for the " + def.fallback_for + " answer for this key");
+        }
+    }
+
     std::lock_guard lock(im.mu);
     SourceState& s = im.sources[si];
     if (s.acquirer && s.acquirer->frozen()) return reply;   // the remote changed: nothing new from this source
