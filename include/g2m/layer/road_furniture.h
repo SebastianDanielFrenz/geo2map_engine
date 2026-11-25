@@ -65,8 +65,10 @@ Result<std::array<LateralPoint, 4>> furniture_quad(const RoadGeomTile& tile, con
 // The contiguous driving-lane groups of `travel` at station s of a cross-section (s clamped to [0, length_m]), ascending
 // by t, unrounded; lanes closer than 0.5 mm form one group. A placed line record spans exactly one group, mm-rounded
 // (the acceptance rule of design 7.2, which the roads.geom validation checks, 9.2). Returns the lane count.
+struct LaneSurfaceRecord;
+// R5 D3: `lane` is the entry's section-9 record (lane_record_of), null for kind 0.
 std::size_t furniture_lane_groups(const RoadCrossSection& xs, double length_m, double station_m, LaneDirection travel,
-    std::vector<std::pair<double, double>>& groups);
+    std::vector<std::pair<double, double>>& groups, const LaneSurfaceRecord* lane = nullptr);
 // The position of a signal post and the unit vector it faces (opposite to the travel direction, so towards the
 // approaching traffic). Not stored: derived from the record and the entry.
 struct SignalPost { double x = 0, y = 0, face_x = 0, face_y = 0; };

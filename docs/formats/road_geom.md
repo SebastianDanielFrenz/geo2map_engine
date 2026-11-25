@@ -313,8 +313,10 @@ scaled by m = smoothstep(distance to the nearest interval of that side / edge ba
 one (`LaneProfileSolver::served_boundaries`). The consumer API (`carriageway_edges`,
 `driving_lane_edges`, `carve_footprint`, `driving_lanes_at`) takes the record as an optional last
 argument (`lane_record_of(tile, entry)`: the kind-1 record or null); without it (kind 0, encoding 10)
-it reads `boundaries_at` as before. The tile's junctions and road surface read kind-1 entries
-through it.
+it reads `boundaries_at` as before. Every tile consumer reads kind-1 entries through it: the
+junctions, the road surface, the furniture (lane groups, crossing and signal edges; the decode-time
+line-span check too), the signal plans, the road envelope, and the terrain carve, whose merged tile
+carries the record of the chosen copy of each entry (test E6b).
 
 Free ends (ROADS ruling 1): a solved way's first or last node that is not a linked node of any of
 its solved components (a fallback component's node, or no link) is governed by no solved rule, so

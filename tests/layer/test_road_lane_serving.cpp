@@ -6,6 +6,7 @@
 #include "g2m/layer/road_lane_serving.h"
 #include "g2m/layer/road_lane_surface.h"
 #include "g2m/layer/terrain_layers.h"
+#include "g2m/layer/terrain_carve.h"
 #include "g2m/core/hash.h"
 #include <set>
 #include <catch2/catch_test_macros.hpp>
@@ -339,6 +340,71 @@ TEST_CASE("E6 a mixed tile: a solved way's free end keeps encoding 10's join ram
     CHECK(kept >= 1);
     CHECK(worst <= 0.001);
     CHECK(worst_blind > 0.01);
+}
+
+TEST_CASE("E6b the terrain carve merges each entry's record with it and reads kind-1 entries with their solved edges", "[layer][roads][lane_surface]") {
+    // E6's mixed graph; the carve model of the level-0 tile holding node 3 loads every level-2 tile it needs, lane pass on.
+    const auto world = chain_graph(true);
+    auto sr = builtin_surface_plan_rules_de();
+    sr.component_max_extent_m = 250;
+    LaneSurfaceRules rules; rules.surface = &sr;
+    const auto key0 = tile_key_at(zone, 0, 2090.0, 500.0); REQUIRE(key0);
+    std::vector<RoadGeomTile> tiles;
+    const auto keys = carve_road_geom_keys(*key0);
+    tiles.reserve(keys.size());
+    std::vector<CarveGeomInput> inputs;
+    for (const auto& key : keys) {
+        auto in = g2m_test::road_geom_inputs(world, key, true); REQUIRE(in);
+        std::vector<HeightTile> heights(in->dem_keys.size());
+        std::vector<const HeightTile*> views;
+        for (std::size_t i = 0; i < heights.size(); ++i) { heights[i].key = in->dem_keys[i]; g2m_test::fill_dem(heights[i], {}); views.push_back(&heights[i]); }
+        const auto dem = RoadDemSampler::make(views); REQUIRE(dem);
+        RoadProfileLimits limits; limits.reference.allow_curvature_exceptions = true;
+        RoadLaneSurfaceOptions options; options.enabled = true; options.rules = &rules;
+        auto tile = build_road_geom_tile(in->tile, *dem, limits, &in->context, builtin_road_rules_de(), {}, nullptr, {}, options);
+        REQUIRE(tile);
+        tiles.push_back(std::move(*tile));
+        inputs.push_back({key, &tiles.back()});
+    }
+    std::vector<HeightTile> dems(9);
+    std::array<const HeightTile*, 9> window{};
+    for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+        const auto i = static_cast<std::size_t>((dy + 1) * 3 + (dx + 1));
+        dems[i].key = TileKey{key0->zone, 0, key0->x + dx, key0->y + dy}; g2m_test::fill_dem(dems[i], {}); window[i] = &dems[i];
+    }
+    const auto terrain = CarveTerrain::make(*key0, window, builtin_carve_default().smoothing); REQUIRE(terrain);
+    const auto model = CarveModel::build(inputs, builtin_carve_default(), *terrain); REQUIRE(model);
+    const auto& kept = model->kept_tile();
+    REQUIRE(kept.lane_surfaces.entries.size() == kept.entries.size());
+    // every merged entry carries the record of its source copy (the same in every tile, E7)
+    std::size_t kind1 = 0, checked = 0;
+    for (std::size_t i = 0; i < kept.entries.size(); ++i) {
+        const auto& e = kept.entries[i];
+        for (const auto& src : tiles) for (std::size_t j = 0; j < src.entries.size(); ++j) {
+            const auto& f = src.entries[j];
+            if (f.way_id != e.way_id || f.stretch.start_ref != e.stretch.start_ref || f.stretch.end_ref != e.stretch.end_ref) continue;
+            CHECK(kept.lane_surfaces.entries[i] == src.lane_surfaces.entries[j]);
+            ++checked;
+        }
+        if (lane_record_of(kept, i)) ++kind1;
+    }
+    CHECK(checked >= kept.entries.size());
+    CHECK(kind1 >= 1);
+    // a kind-1 entry's carve footprint is its solved one: with the record the paved edges differ from the free cross-section's
+    // somewhere along way 10 (the merge's added lane), and the merged tile's footprint equals the source tile's
+    std::size_t differ = 0;
+    for (std::size_t i = 0; i < kept.entries.size(); ++i) {
+        const auto* lane = lane_record_of(kept, i);
+        if (!lane || kept.entries[i].way_id != 10) continue;
+        const auto& xs = *kept.entries[i].cross_section;
+        const double len = kept.entries[i].profile->reference.length_m;
+        for (double s = 0; s <= len; s += 1.0) {
+            const auto a = carve_footprint(xs, s, lane), b = carve_footprint(xs, s);
+            if (std::fabs(a.paved_left - b.paved_left) > 0.01 || std::fabs(a.paved_right - b.paved_right) > 0.01) ++differ;
+        }
+    }
+    CAPTURE(kind1, checked, differ);
+    CHECK(differ > 0);
 }
 
 TEST_CASE("E7 the same way from two tiles gives identical bytes: the ring walk fetches the component's far tile", "[layer][roads][lane_surface]") {

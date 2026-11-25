@@ -874,6 +874,10 @@ Evolution of the entry, not a new product:
   node included): the entry keeps encoding 10's join ramp as exact step parts (`keep_join_ramps`; Hold / Transition offsets and
   band-count mismatches counted, not translated). Test E6: mixed tile, edges at the free end identical to encoding 10 (0.0 m),
   sabotage (kept parts dropped) 1.87 m.
+- **R5 D3 step 3 (the other tile consumers):** furniture (`furniture_lane_groups` takes the record; crossing / signal edges;
+  the decode-time line-span check reads the decoded record), signal plans, the road envelope and the terrain carve pass
+  `lane_record_of`. The carve's merged tile copies each chosen entry's record (a way's record is the same in every tile, E7).
+  lane_graph, surface_plan and lane_profile keep reading the base cross-section: they are the solver's inputs. Test E6b.
 
 ### 2.8 Known R3 limitations (parked by ROADS, 2026-11-24)
 

@@ -253,7 +253,7 @@ Result<void> validate_furniture(const RoadGeomTile& tile) {
         case FurnitureKind::StopLine: case FurnitureKind::GiveWayLine: {
             if (!(f.t_from < f.t_to) || !(f.length_m > 0) || f.pattern != CrossingPattern::None || f.flags != 0) return invalid("line record");
             // The acceptance rule of 7.2: the line spans exactly one lane group of its travel at its own station.
-            furniture_lane_groups(*e.cross_section, length, f.station_m, f.travel, groups);
+            furniture_lane_groups(*e.cross_section, length, f.station_m, f.travel, groups, lane_record_of(tile, f.entry_index));
             const auto llr = [](double v) { return static_cast<double>(std::llround(v * 1000.0)) / 1000.0; };
             const bool spans = std::any_of(groups.begin(), groups.end(), [&](const auto& g) { return llr(g.first) == f.t_from && llr(g.second) == f.t_to; });
             if (!spans) return invalid("line lane span");
