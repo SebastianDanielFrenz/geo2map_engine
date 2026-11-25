@@ -87,6 +87,7 @@
 #include "g2m/server/tile_store.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -99,6 +100,7 @@
 #include <string>
 #include <unordered_map>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 using namespace g2m;
@@ -114,6 +116,8 @@ std::vector<std::pair<std::int64_t, std::int64_t>> g_join_traces;
 // per landed node, old gore nose vs the new path's note
 std::string g_geom_out;
 bool g_markings = false;   // --markings: PM / PG lines
+bool g_frame = false;      // --frame: R5 ruling 2 scratch census (FR / FRSUM lines)
+std::set<std::int64_t> g_frame_dump;   // --frame-dump WAY: FD lines (OSM polyline, served and solver edges) for the DOP sheets
 std::string g_s16_in;
 std::set<std::int64_t> g_geom_comps;   // --geom-comp: also dump these components   // --join-trace A B: JT lines at the node the two ways share
 Result<RoadGraph> derive_graph(TileStore& store, const char* scope, const TileKey& key) {
@@ -446,6 +450,87 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
     struct BoWay { std::size_t nb = 0; double len = 0; std::size_t fc = 0, lc = 0; std::vector<float> b; std::vector<char> ok; };
     std::map<std::int64_t, BoWay> bo_ways;
     std::set<std::pair<std::int64_t, std::int64_t>> bo_landed;
+    struct FrameCensus {
+        std::size_t entries = 0, cand = 0, cand_multi = 0, errors = 0; std::vector<double> res;
+        std::set<std::int64_t> seen;                       // each solved way once (a way appears in several tiles)
+        std::size_t ways = 0, ways_multi = 0, int_total = 0, int_smooth = 0, int_broken = 0;   // AD
+        std::vector<double> xt;                            // a: cross-track, served sample -> solver fit, every 1 m
+        std::vector<double> dev_solver, dev_served;        // b: per way / per stretch, Hausdorff to the OSM polyline
+        std::size_t dev_solver_over = 0, dev_served_over = 0;   // ... above the rank tolerance
+        std::vector<double> dev_solver_ratio, dev_served_ratio; // ... divided by the tolerance
+        std::vector<double> miss;                          // c: anchor node -> solver fit
+        std::vector<double> head;                          // d: |heading| solver vs served stretch end, interior cuts
+        std::vector<std::pair<double, std::int64_t>> top_xt, top_dev, top_miss, top_head;
+        std::vector<double> hdiff; std::vector<std::pair<double, std::int64_t>> top_hdiff;   // ROADS gate condition 1
+        // ROADS AD (e): solved boundaries that cross (self, non-adjacent segments, or another boundary of the same way)
+        std::set<std::int64_t> bx_comps; std::size_t bx_ways = 0, bx_total = 0;
+        std::set<std::int64_t> geometry_fallback;   // ROADS AD (b): components whose solved profile does not build
+        // ROADS X3ts addition 3: per highway class, solved ways / ways with a curvature exception / ways with pieces below the
+        // class min radius / such pieces / the largest fitted curvature (1/m)
+        struct ClassCurv { std::size_t ways = 0, k_ways = 0, below_ways = 0, below_pieces = 0; double kmax = 0; };
+        std::map<std::string, ClassCurv> curv;
+        // ROADS S1 ruling, item 2: degree-2 way-end joins of solved ways (one road continuing, no junction). Per node the end
+        // heading of each solved way's frame, for the X3ts frame (k = 1) and the base fit without the hard corridor (k = 0), and
+        // whether that end segment is rounded-fallback shaped (a straight or a rounded-corner piece; a fitted clothoid end with
+        // exactly zero curvature counts too, it is the straight chord either way).
+        struct JoinEnd { std::int64_t way = 0; double heading[2] = {0, 0}; bool rounded[2] = {false, false}; std::string hw; };
+        std::map<std::int64_t, std::vector<JoinEnd>> join_ends;
+    } fr;
+    const auto fr_way = [&](std::int64_t id) -> const RoadGraphWay* {
+        const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const RoadGraphWay& a, std::int64_t v) { return a.osm_id < v; });
+        return it != merged->ways.end() && it->osm_id == id ? &*it : nullptr;
+    };
+    // points of a fit every `step` m (last point at the end)
+    const auto fr_samples = [](const RoadReferenceLine& L, double step, std::vector<std::array<double, 3>>& out) {
+        out.clear();
+        for (double t = 0;; t += step) {
+            const double tt = std::min(t, L.length_m);
+            const auto q = L.at(tt); if (!q) return false;
+            out.push_back({q->x, q->y, tt});
+            if (tt >= L.length_m) return true;
+        }
+    };
+    // closest distance from (x, y) to the fit: best sample in [i0, i1), then a golden refinement around it
+    const auto fr_closest = [](const RoadReferenceLine& L, const std::vector<std::array<double, 3>>& smp, double step, double x, double y,
+                               std::size_t i0, std::size_t i1) {
+        i1 = std::min(i1, smp.size());
+        double best = 1e18; std::size_t bi = i0;
+        for (std::size_t i = i0; i < i1; ++i) { const double d = (smp[i][0] - x) * (smp[i][0] - x) + (smp[i][1] - y) * (smp[i][1] - y); if (d < best) { best = d; bi = i; } }
+        double a = std::max(0.0, smp[bi][2] - step), b = std::min(L.length_m, smp[bi][2] + step);
+        const auto f = [&](double t) { const auto q = L.at(t); return q ? (q->x - x) * (q->x - x) + (q->y - y) * (q->y - y) : 1e18; };
+        for (int it = 0; it < 40; ++it) { const double m1 = a + (b - a) * 0.382, m2 = a + (b - a) * 0.618; if (f(m1) < f(m2)) b = m2; else a = m1; }
+        return std::sqrt(std::min(best, f(0.5 * (a + b))));
+    };
+    const auto fr_seg_dist = [](double x, double y, double ax, double ay, double bx, double by) {
+        const double dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+        const double t = l2 > 0 ? std::clamp(((x - ax) * dx + (y - ay) * dy) / l2, 0.0, 1.0) : 0.0;
+        const double ex = ax + t * dx - x, ey = ay + t * dy - y;
+        return std::sqrt(ex * ex + ey * ey);
+    };
+    // Hausdorff distance between a fit and the way's polyline refs [r0, r1]
+    const auto fr_hausdorff = [&](const RoadReferenceLine& L, const std::vector<std::array<double, 3>>& smp, const RoadGraphWay& w,
+                                  std::uint32_t r0, std::uint32_t r1) {
+        std::vector<std::array<double, 2>> pl;
+        for (std::uint32_t r = r0; r <= r1 && r < w.node_ids.size(); ++r) { double x, y; if (node_xy(w.node_ids[r], x, y)) pl.push_back({x, y}); }
+        double h = 0;
+        for (std::size_t i = 0; i + 1 < pl.size(); ++i) {   // AD: every 0.25 m of the OSM polyline, not only its vertices
+            const double dx = pl[i + 1][0] - pl[i][0], dy = pl[i + 1][1] - pl[i][1];
+            const int n = std::max(1, static_cast<int>(std::ceil(std::hypot(dx, dy) / 0.25)));
+            for (int k = 0; k <= n; ++k) { const double t = static_cast<double>(k) / n; h = std::max(h, fr_closest(L, smp, 0.25, pl[i][0] + t * dx, pl[i][1] + t * dy, 0, smp.size())); }
+        }
+        if (pl.size() == 1) h = std::max(h, fr_closest(L, smp, 0.25, pl[0][0], pl[0][1], 0, smp.size()));
+        for (const auto& q : smp) {
+            double d = 1e18;
+            for (std::size_t i = 0; i + 1 < pl.size(); ++i) d = std::min(d, fr_seg_dist(q[0], q[1], pl[i][0], pl[i][1], pl[i + 1][0], pl[i + 1][1]));
+            if (pl.size() == 1) d = std::hypot(q[0] - pl[0][0], q[1] - pl[0][1]);
+            h = std::max(h, d);
+        }
+        return h;
+    };
+    const auto fr_top = [](std::vector<std::pair<double, std::int64_t>>& v, double val, std::int64_t way) {
+        v.push_back({val, way}); std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return std::tie(b.first, a.second) < std::tie(a.first, b.second); });
+        if (v.size() > 5) v.pop_back();
+    };
     // ROADS ruling J2b: the final partition after merging conflicting components
     const MergedProfiles mp = solve_components(solver, plan, sr, pr);
     {
@@ -531,6 +616,197 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                                 static_cast<long long>(b.secondary_way), b.secondary_s, b.gap_m);
             }
         }
+        if (g_frame) {   // R5 ruling 2 (scratch census): option (b) re-maps the solver's knots per served stretch by its start station
+            const std::vector<std::int64_t> closed_fr = solver.junction_nodes(cp);
+            for (const auto& p : cp.ways) {
+                const auto sts = builder->stretches(p.way_id);
+                if (!sts) { ++fr.errors; continue; }
+                const bool multi = sts->size() > 1;
+                fr.entries += sts->size();
+                if (cp.fallback != ProfileFallback::None) continue;
+                fr.cand += sts->size();
+                if (!multi) continue;
+                fr.cand_multi += sts->size();
+                const auto whole = builder->fit(p.way_id, lane_profile_fit_limits(rr, pr));
+                if (!whole || whole->anchors.size() != sts->size() + 1) { fr.errors += sts->size(); continue; }
+                const std::size_t nb = p.free.bands.size() + 1;
+                std::vector<double> bd(nb);
+                for (std::size_t k = 0; k < sts->size(); ++k) {
+                    const auto served = builder->fit_stretch(p.way_id, (*sts)[k], glim);
+                    if (!served) { ++fr.errors; continue; }
+                    const double s0 = whole->anchors[k].station_m, lw = whole->anchors[k + 1].station_m - s0, ls = served->length_m;
+                    double worst = 0, worst_t = 0;
+                    for (double t = 0;; t += 1.0) {
+                        const double tt = std::min(t, ls);
+                        const auto pw = whole->at(std::min(s0 + tt, whole->length_m));
+                        const auto ps = served->at(tt);
+                        if (!pw || !ps) { worst = 1e9; break; }
+                        double sw, cw, ss, cs; det::sincos(pw->heading, sw, cw); det::sincos(ps->heading, ss, cs);
+                        const bool okb = solver.served_boundaries(p.way_id, &p, closed_fr, std::min(s0 + tt, p.length_m), std::span<double>(bd));
+                        const auto upd = [&](double b) {
+                            const double dx = (pw->x - sw * b) - (ps->x - ss * b), dy = (pw->y + cw * b) - (ps->y + cs * b);
+                            const double r = std::sqrt(dx * dx + dy * dy);
+                            if (r > worst) { worst = r; worst_t = tt; }
+                        };
+                        upd(0.0);
+                        if (okb) for (const double b : bd) upd(b);
+                        if (tt >= ls) break;
+                    }
+                    fr.res.push_back(worst);
+                    (void)lw; (void)worst_t;
+                }
+            }
+            for (const auto& p : cp.ways) {   // ROADS frame ruling: a-d, each solved way once
+                if (cp.fallback != ProfileFallback::None || !fr.seen.insert(p.way_id).second) continue;
+                const auto sts = builder->stretches(p.way_id);
+                const auto* w = fr_way(p.way_id);
+                const auto whole = builder->fit(p.way_id, lane_profile_fit_limits(rr, pr));
+                if (!sts || !w || !whole || whole->anchors.size() != sts->size() + 1) { ++fr.errors; continue; }
+                ++fr.ways;
+                const double tol = w->rank >= 5 ? 0.5 : 3.0;   // fit_stretch's class policy (both limit sets leave max_deviation_m 0)
+                std::vector<std::array<double, 3>> ws;
+                if (!fr_samples(*whole, 0.25, ws)) { ++fr.errors; continue; }
+                {   // b, solver
+                    const double h = fr_hausdorff(*whole, ws, *w, 0, static_cast<std::uint32_t>(w->node_ids.size() - 1));
+                    fr.dev_solver.push_back(h); fr.dev_solver_ratio.push_back(h / tol); if (h > tol) ++fr.dev_solver_over;
+                    std::size_t below = 0; double kmax = 0;
+                    for (const auto& sg : whole->segments) {
+                        const double k = std::max(std::abs(sg.curve.curvature0), std::abs(sg.curve.curvature0 + sg.curve.curvature_rate * sg.curve.length));
+                        kmax = std::max(kmax, k); if (whole->requested_min_radius_m > 0 && k > 1.0 / whole->requested_min_radius_m + 1e-9) ++below;
+                    }
+                    std::printf("FRB %lld %d %.4f %zu %d %d %.3f %.3f %zu %.6f %s\n", static_cast<long long>(p.way_id), w->rank, h, whole->segments.size(),
+                                whole->curvature_exception ? 1 : 0, whole->chord_bound_relaxed ? 1 : 0, whole->requested_min_radius_m, whole->fitted_min_radius_m,
+                                below, kmax, tag_of(*w, "highway").c_str());
+                    auto& cc = fr.curv[tag_of(*w, "highway")];
+                    ++cc.ways; if (whole->curvature_exception) ++cc.k_ways; if (below) ++cc.below_ways;
+                    cc.below_pieces += below; cc.kmax = std::max(cc.kmax, kmax);
+                    fr_top(fr.top_dev, h, p.way_id);
+                }
+                {   // ROADS S1 ruling, item 2: end headings at way-end nodes for the join heading-break row
+                    auto base_lim = lane_profile_fit_limits(rr, pr); base_lim.hard_corridor_m = 0;
+                    const auto base = builder->fit(p.way_id, base_lim);
+                    const RoadReferenceLine* fits[2] = {base ? &*base : nullptr, &*whole};
+                    for (const bool at_end : {false, true}) {
+                        FrameCensus::JoinEnd je; je.way = p.way_id; je.hw = tag_of(*w, "highway");
+                        bool ok = true;
+                        for (int k = 0; k < 2; ++k) {
+                            const auto* L = fits[k];
+                            if (!L || L->segments.empty()) { ok = false; break; }
+                            const auto q = L->at(at_end ? L->length_m : 0.0);
+                            if (!q) { ok = false; break; }
+                            je.heading[k] = q->heading;
+                            const auto& sg = at_end ? L->segments.back() : L->segments.front();
+                            je.rounded[k] = sg.piece_index == 1 || (sg.curve.curvature0 == 0 && sg.curve.curvature_rate == 0);
+                        }
+                        if (ok) fr.join_ends[at_end ? w->node_ids.back() : w->node_ids.front()].push_back(je);
+                    }
+                }
+                {   // AD (e): boundary crossings of the solved way, edges every 0.5 m
+                    std::vector<double> bb(p.free.bands.size() + 1);
+                    std::vector<std::vector<std::array<double, 2>>> E(bb.size());
+                    for (double t = 0;; t += 0.5) {
+                        const double tt = std::min(t, whole->length_m);
+                        const auto q = whole->at(tt);
+                        if (q && solver.served_boundaries(p.way_id, &p, closed_fr, std::min(tt, p.length_m), std::span<double>(bb))) {
+                            double sn, cs; det::sincos(q->heading, sn, cs);
+                            for (std::size_t b = 0; b < bb.size(); ++b) E[b].push_back({q->x - sn * bb[b], q->y + cs * bb[b]});
+                        }
+                        if (tt >= whole->length_m) break;
+                    }
+                    struct Sg { double x0, y0, x1, y1; std::size_t b, i; };
+                    std::vector<Sg> sg;
+                    for (std::size_t b = 0; b < E.size(); ++b)
+                        for (std::size_t i = 0; i + 1 < E[b].size(); ++i) sg.push_back({E[b][i][0], E[b][i][1], E[b][i + 1][0], E[b][i + 1][1], b, i});
+                    std::sort(sg.begin(), sg.end(), [](const Sg& a, const Sg& c) { return std::tie(std::min(a.x0, a.x1), a.b, a.i) < std::tie(std::min(c.x0, c.x1), c.b, c.i); });
+                    const auto orient = [](double ax, double ay, double bx, double by, double cx, double cy) { return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax); };
+                    std::size_t n = 0;
+                    for (std::size_t u = 0; u < sg.size(); ++u)
+                        for (std::size_t v = u + 1; v < sg.size() && std::min(sg[v].x0, sg[v].x1) <= std::max(sg[u].x0, sg[u].x1); ++v) {
+                            const auto& A = sg[u]; const auto& B = sg[v];
+                            if (A.b == B.b && (A.i + 1 == B.i || B.i + 1 == A.i || A.i == B.i)) continue;
+                            const double d1 = orient(B.x0, B.y0, B.x1, B.y1, A.x0, A.y0), d2 = orient(B.x0, B.y0, B.x1, B.y1, A.x1, A.y1);
+                            const double d3 = orient(A.x0, A.y0, A.x1, A.y1, B.x0, B.y0), d4 = orient(A.x0, A.y0, A.x1, A.y1, B.x1, B.y1);
+                            if (d1 * d2 < 0 && d3 * d4 < 0) ++n;
+                        }
+                    if (n) { ++fr.bx_ways; fr.bx_total += n; fr.bx_comps.insert(cp.id); std::printf("BX %lld %lld %zu\n", static_cast<long long>(cp.id), static_cast<long long>(p.way_id), n); }
+                }
+                for (const auto& a : whole->anchors) {   // c
+                    double x, y; if (!node_xy(a.node_id, x, y)) { ++fr.errors; continue; }
+                    const auto c = static_cast<std::size_t>(a.station_m / 0.25);
+                    const double d = fr_closest(*whole, ws, 0.25, x, y, c > 200 ? c - 200 : 0, c + 200);
+                    fr.miss.push_back(d); fr_top(fr.top_miss, d, p.way_id);
+                }
+                if (sts->size() > 1) ++fr.ways_multi;
+                for (std::size_t k = 1; k + 1 < whole->anchors.size(); ++k) {   // AD: interior stretch boundaries, smoothed or broken
+                    const double s = whole->anchors[k].station_m;
+                    const auto hi = whole->at(std::max(0.0, s - 1e-4)), ho = whole->at(std::min(whole->length_m, s + 1e-4));
+                    ++fr.int_total;
+                    if (hi && ho && std::abs(std::remainder(hi->heading - ho->heading, 2 * 3.14159265358979323846)) < 1e-5) ++fr.int_smooth; else ++fr.int_broken;
+                }
+                std::vector<std::array<double, 3>> ss;
+                const double h_solver = fr.dev_solver.back();
+                double h_served_max = 0;
+                const bool dump = g_frame_dump.count(p.way_id) != 0;
+                std::vector<double> db(p.free.bands.size() + 1);
+                const auto dump_edges = [&](const char* tag, std::size_t k, const RoadReferenceLine& L, double s_off, bool solver_frame) {
+                    for (std::size_t b = 0; b < db.size(); ++b) {
+                        std::printf("%s %lld %zu %zu", tag, static_cast<long long>(p.way_id), k, b);
+                        for (double t = 0;; t += 0.5) {
+                            const double tt = std::min(t, L.length_m);
+                            const auto q = L.at(tt);
+                            const bool ok = solver_frame ? solver.served_boundaries(p.way_id, &p, closed_fr, std::min(s_off + tt, p.length_m), std::span<double>(db))
+                                                         : p.free.boundaries_at(tt, std::span<double>(db));
+                            if (q && ok) { double sn, cs; det::sincos(q->heading, sn, cs); std::printf(" %.3f,%.3f", q->x - sn * db[b], q->y + cs * db[b]); }
+                            if (tt >= L.length_m) break;
+                        }
+                        std::printf("\n");
+                    }
+                };
+                if (dump) {
+                    std::printf("FDO %lld %d", static_cast<long long>(p.way_id), w->rank);
+                    for (const auto n : w->node_ids) { double x, y; if (node_xy(n, x, y)) std::printf(" %.3f,%.3f", x, y); }
+                    std::printf("\n");
+                    dump_edges("FDW", 0, *whole, 0.0, true);
+                }
+                for (std::size_t k = 0; k < sts->size(); ++k) {
+                    const auto served = builder->fit_stretch(p.way_id, (*sts)[k], glim);
+                    if (!served || !fr_samples(*served, 0.25, ss)) { ++fr.errors; continue; }
+                    {   // b, served
+                        const double h = fr_hausdorff(*served, ss, *w, (*sts)[k].start_ref, (*sts)[k].end_ref);
+                        fr.dev_served.push_back(h); fr.dev_served_ratio.push_back(h / tol); if (h > tol) ++fr.dev_served_over;
+                        h_served_max = std::max(h_served_max, h);
+                    }
+                    if (dump) dump_edges("FDS", k, *served, 0.0, false);
+                    if (sts->size() == 1) continue;
+                    const double s0 = whole->anchors[k].station_m;
+                    for (double t = 0;; t += 1.0) {   // a
+                        const double tt = std::min(t, served->length_m);
+                        const auto q = served->at(tt); if (!q) { ++fr.errors; break; }
+                        const auto c = static_cast<std::size_t>((s0 + tt) / 0.25);
+                        const double d = fr_closest(*whole, ws, 0.25, q->x, q->y, c > 200 ? c - 200 : 0, c + 200);
+                        fr.xt.push_back(d); fr_top(fr.top_xt, d, p.way_id);
+                        if (tt >= served->length_m) break;
+                    }
+                    const auto wrap = [](double a) { while (a > 3.14159265358979) a -= 6.28318530717959; while (a < -3.14159265358979) a += 6.28318530717959; return std::abs(a); };
+                    if (k > 0) {   // d: start of stretch k at cut k
+                        const auto hw = whole->at(s0); const auto hs = served->at(0.0);
+                        if (hw && hs) { const double d = wrap(hw->heading - hs->heading); fr.head.push_back(d); fr_top(fr.top_head, d, p.way_id); }
+                    }
+                    if (k + 1 < sts->size()) {   // d: end of stretch k at cut k+1
+                        const auto hw = whole->at(whole->anchors[k + 1].station_m); const auto hs = served->at(served->length_m);
+                        if (hw && hs) { const double d = wrap(hw->heading - hs->heading); fr.head.push_back(d); fr_top(fr.top_head, d, p.way_id); }
+                    }
+                }
+                if (sts->size() > 1) {
+                    const double d = h_solver - h_served_max;
+                    fr.hdiff.push_back(d);
+                    fr.top_hdiff.push_back({d, p.way_id});
+                    std::sort(fr.top_hdiff.begin(), fr.top_hdiff.end(), [](const auto& a, const auto& b) { return std::tie(b.first, a.second) < std::tie(a.first, b.second); });
+                    if (fr.top_hdiff.size() > 10) fr.top_hdiff.pop_back();
+                    if (dump) std::printf("FDH %lld %.4f %.4f %.4f\n", static_cast<long long>(p.way_id), h_solver, h_served_max, d);
+                }
+            }
+        }
         if (!cp.ways.empty()) {   // ROADS ruling Q2 (census): served boundaries for the band-overlap count
             const std::vector<std::int64_t> closed_bo = solver.junction_nodes(cp);
             for (const auto& ld : cp.landings)
@@ -570,6 +846,24 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
                     r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions, cp.tangled, r.worst_tag[0], r.worst_tag[1], r.worst_tag[2], r.worst_tag[3], r.worst_tag[4],
                     r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4], cp.order_cycle ? 1 : 0, cp.late_writes, cp.late_width_writes, cp.late_offset_writes, i6m, r.i6_worst_tag, static_cast<long long>(r.i6_worst_way), r.i6_worst_s, r.i6_negative, r.i6_folds, cp.outer_overlap_landings, cp.order_sweeps, cp.order_change_m, r.free_overlap_pairs, cp.nose_moved, cp.nose_beyond_claim, cp.nose_beyond_claim_max_m);
+        if (cp.fallback == ProfileFallback::Geometry) fr.geometry_fallback.insert(c.id);
+        if (cp.fallback == ProfileFallback::Geometry)   // AD (d): why the solved profile does not build - FGE comp way rank error sharpest_turn_deg shortest_seg_m
+            for (const auto wid : c.ways) {
+                const auto fit = builder->fit(wid, lane_profile_fit_limits(rr, pr));
+                const auto* wy = way_at(wid);
+                double turn = 0, seg = 1e9;
+                if (wy) {
+                    std::vector<std::array<double, 2>> q;
+                    for (const auto n : wy->node_ids) { double x, y; if (node_xy(n, x, y) && (q.empty() || x != q.back()[0] || y != q.back()[1])) q.push_back({x, y}); }
+                    for (std::size_t i = 0; i + 1 < q.size(); ++i) seg = std::min(seg, std::hypot(q[i + 1][0] - q[i][0], q[i + 1][1] - q[i][1]));
+                    for (std::size_t i = 1; i + 1 < q.size(); ++i) {
+                        const double ax = q[i][0] - q[i - 1][0], ay = q[i][1] - q[i - 1][1], bx = q[i + 1][0] - q[i][0], by = q[i + 1][1] - q[i][1];
+                        turn = std::max(turn, std::abs(std::atan2(ax * by - ay * bx, ax * bx + ay * by)) * 180.0 / 3.14159265358979323846);
+                    }
+                }
+                std::printf("FGE %lld %lld %d %s %.1f %.2f %s\n", static_cast<long long>(c.id), static_cast<long long>(wid), wy ? wy->rank : -1,
+                            fit ? "ok" : "fail", turn, seg, fit ? "-" : ("\"" + fit.error().message + "\"").c_str());
+            }
         // ROADS ruling Q1 (census): BE comp way end band node degree via (0 shared, 1 continue, 2 group, -1 none: no taper)
         for (const auto& x : cp.begin_ends)
             std::printf("BE %lld %lld %d %d %lld %u %d\n", static_cast<long long>(c.id), static_cast<long long>(x.way_id), x.end, x.band,
@@ -894,6 +1188,91 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
     // ROADS gore-start ruling: the pre-nose bulges, the 10 largest gaps (ties by component, node, way)
     std::sort(mk.bulge_list.begin(), mk.bulge_list.end(), [](const auto& a, const auto& b) {
         return std::tie(b.second.gap_m, a.first, a.second.node_id, a.second.secondary_way) < std::tie(a.second.gap_m, b.first, b.second.node_id, b.second.secondary_way); });
+    if (g_frame) {
+        auto r = fr.res; std::sort(r.begin(), r.end());
+        const auto q = [&](double f) { return r.empty() ? 0.0 : r[std::min(r.size() - 1, static_cast<std::size_t>(f * static_cast<double>(r.size())))]; };
+        std::size_t g1 = 0, g10 = 0; for (const double v : r) { if (v > 0.001) ++g1; if (v > 0.010) ++g10; }
+        std::printf("FRSUM entries %zu kind1_candidates %zu on_multi_stretch_ways %zu measured %zu errors %zu max %.6f p50 %.6f p99 %.6f over_1mm %zu over_10mm %zu\n",
+                    fr.entries, fr.cand, fr.cand_multi, r.size(), fr.errors, r.empty() ? 0.0 : r.back(), q(0.5), q(0.99), g1, g10);
+        const auto stats = [](const char* name, std::vector<double> v, double c1, double c2) {
+            std::sort(v.begin(), v.end());
+            const auto qq = [&](double f) { return v.empty() ? 0.0 : v[std::min(v.size() - 1, static_cast<std::size_t>(f * static_cast<double>(v.size())))]; };
+            std::size_t n1 = 0, n2 = 0; for (const double x : v) { if (x > c1) ++n1; if (x > c2) ++n2; }
+            std::printf("FR2 %s n %zu p50 %.4f p99 %.4f max %.4f over_%g %zu over_%g %zu\n", name, v.size(), qq(0.5), qq(0.99), v.empty() ? 0.0 : v.back(), c1, n1, c2, n2);
+        };
+        std::printf("FR2 ways %zu multi_stretch %zu errors %zu\n", fr.ways, fr.ways_multi, fr.errors);
+        std::printf("FR2 interior_nodes total %zu smoothed %zu broken %zu\n", fr.int_total, fr.int_smooth, fr.int_broken);
+        stats("a_cross_track_m", fr.xt, 0.1, 0.5);
+        stats("b_dev_solver_m", fr.dev_solver, 0.5, 3.0);
+        {   // ROADS AD (b): the absolute row, every solved way's two-sided Hausdorff to its raw OSM polyline (gate: over_0.5 == 0)
+            auto v = fr.dev_solver; std::sort(v.begin(), v.end());
+            const auto qq = [&](double f) { return v.empty() ? 0.0 : v[std::min(v.size() - 1, static_cast<std::size_t>(f * static_cast<double>(v.size())))]; };
+            std::size_t a = 0, b = 0, c3 = 0; for (const double x : v) { if (x > 0.5) ++a; if (x > 1.0) ++b; if (x > 3.0) ++c3; }
+            std::printf("FR2 abs_hausdorff_osm_m n %zu p50 %.4f p99 %.4f max %.4f over_0.5 %zu over_1 %zu over_3 %zu\n", v.size(), qq(0.5), qq(0.99),
+                        v.empty() ? 0.0 : v.back(), a, b, c3);
+            std::printf("FR2 geometry_fallback components %zu\n", fr.geometry_fallback.size());
+            std::printf("FR2 boundary_crossings components %zu ways %zu total %zu\n", fr.bx_comps.size(), fr.bx_ways, fr.bx_total);
+            for (const auto& [hw, cc] : fr.curv)   // ROADS X3ts addition 3, no gate yet
+                std::printf("FR2C %s ways %zu k_ways %zu below_ways %zu below_pieces %zu min_radius_m %.1f\n", hw.c_str(), cc.ways, cc.k_ways,
+                            cc.below_ways, cc.below_pieces, cc.kmax > 0 ? 1.0 / cc.kmax : 0.0);
+            {   // ROADS S1 ruling, item 2: heading break at degree-2 way-end joins of solved ways, base and X3ts frame, by cause
+                std::map<std::int64_t, std::pair<std::size_t, std::size_t>> deg;   // node -> (way ends, interior uses), whole graph
+                for (const auto& gw : merged->ways)
+                    for (std::size_t i = 0; i < gw.node_ids.size(); ++i) {
+                        if (!fr.join_ends.count(gw.node_ids[i])) continue;
+                        auto& d = deg[gw.node_ids[i]];
+                        if (i == 0 || i + 1 == gw.node_ids.size()) ++d.first; else ++d.second;
+                    }
+                // new_*: joins the base fit runs through (break <= 1 deg) that the X3ts frame breaks by more than 3 deg; base breaks are
+                // OSM corners the reference fit already keeps. chord: the X3ts end segment on either side is straight or a
+                // rounded-corner piece, the rounded fallback's shape.
+                struct JoinRow { std::size_t n = 0, o1 = 0, o3 = 0, o5 = 0, n3 = 0, n3c = 0; double mx = 0, nmx = 0; };
+                std::map<std::string, JoinRow> rows[2];
+                const double deg1 = 3.14159265358979323846 / 180.0;
+                for (const auto& [node, ends] : fr.join_ends) {
+                    const auto d = deg.find(node);
+                    if (ends.size() != 2 || d == deg.end() || d->second.first != 2 || d->second.second != 0 || ends[0].way == ends[1].way) continue;
+                    const std::string hw = ends[0].hw == ends[1].hw ? ends[0].hw : std::min(ends[0].hw, ends[1].hw) + "|" + std::max(ends[0].hw, ends[1].hw);
+                    double r[2];
+                    for (int k = 0; k < 2; ++k) r[k] = std::abs(std::remainder(ends[0].heading[k] - ends[1].heading[k], 3.14159265358979323846));   // direction-free
+                    const bool fresh = r[0] <= deg1 && r[1] > 3 * deg1, chord = ends[0].rounded[1] || ends[1].rounded[1];
+                    for (int k = 0; k < 2; ++k)
+                        for (auto* row : {&rows[k][hw], &rows[k]["all"]}) {
+                            ++row->n; row->mx = std::max(row->mx, r[k]);
+                            if (r[k] > deg1) ++row->o1;
+                            if (r[k] > 3 * deg1) ++row->o3;
+                            if (r[k] > 5 * deg1) ++row->o5;
+                            if (k == 1 && fresh) { ++row->n3; if (chord) ++row->n3c; row->nmx = std::max(row->nmx, r[1]); }
+                        }
+                    if (fresh)
+                        std::printf("FRJ %lld %lld %lld %.4f %.4f %d %s\n", static_cast<long long>(node), static_cast<long long>(ends[0].way),
+                                    static_cast<long long>(ends[1].way), r[0] / deg1, r[1] / deg1, chord ? 1 : 0, hw.c_str());
+                }
+                for (int k = 0; k < 2; ++k)
+                    for (const auto& [hw, row] : rows[k])
+                        std::printf("FR2J %s %s joins %zu over_1deg %zu over_3deg %zu over_5deg %zu max_deg %.2f new_over_3deg %zu new_chord %zu new_other %zu new_max_deg %.2f\n",
+                                    k ? "x3ts" : "base", hw.c_str(), row.n, row.o1, row.o3, row.o5, row.mx / deg1, row.n3, row.n3c, row.n3 - row.n3c, row.nmx / deg1);
+            }
+        }
+        stats("b_dev_served_m", fr.dev_served, 0.5, 3.0);
+        stats("b_dev_solver_over_tol", fr.dev_solver_ratio, 1.0, 2.0);
+        stats("b_dev_served_over_tol", fr.dev_served_ratio, 1.0, 2.0);
+        std::printf("FR2 b_over_tolerance solver %zu served %zu\n", fr.dev_solver_over, fr.dev_served_over);
+        stats("c_node_miss_m", fr.miss, 0.05, 0.5);
+        stats("d_heading_rad", fr.head, 0.01, 0.05);
+        const auto tops = [](const char* name, const std::vector<std::pair<double, std::int64_t>>& v) {
+            for (const auto& [val, way] : v) std::printf("FR2TOP %s %.4f way %lld\n", name, val, static_cast<long long>(way));
+        };
+        {
+            auto v = fr.hdiff; std::sort(v.begin(), v.end());
+            const auto qq = [&](double f) { return v.empty() ? 0.0 : v[std::min(v.size() - 1, static_cast<std::size_t>(f * static_cast<double>(v.size())))]; };
+            std::size_t n5 = 0, nneg = 0; for (const double x : v) { if (x > 0.5) ++n5; if (x < -0.5) ++nneg; }
+            std::printf("FR2 h_diff_solver_minus_served_m n %zu p50 %.4f p99 %.4f max %.4f min %.4f over_0.5 %zu under_-0.5 %zu\n", v.size(), qq(0.5), qq(0.99),
+                        v.empty() ? 0.0 : v.back(), v.empty() ? 0.0 : v.front(), n5, nneg);
+            tops("h_diff", fr.top_hdiff);
+        }
+        tops("a", fr.top_xt); tops("b_solver", fr.top_dev); tops("c", fr.top_miss); tops("d", fr.top_head);
+    }
     std::printf("MKBULGE pre_nose_bulges %zu max_gap_m %.3f\n", mk.bulges, mk.bulge_max);
     for (std::size_t i = 0; i < mk.bulge_list.size() && i < 10; ++i) {
         const auto& [cid, b] = mk.bulge_list[i];
@@ -1125,6 +1504,8 @@ int main(int argc, char** argv) {
         else if (a == "--surfaces") surfaces = true;
         else if (a == "--profiles") profiles = true;
         else if (a == "--markings") g_markings = true;
+        else if (a == "--frame") g_frame = true;
+        else if (a == "--frame-dump" && i + 1 < argc) g_frame_dump.insert(std::atoll(argv[++i]));
         else if (a == "--dump-component" && i + 1 < argc) g_dump_components.insert(std::atoll(argv[++i]));
         else if (a == "--geom-out" && i + 1 < argc) g_geom_out = argv[++i];
         else if (a == "--geom-comp" && i + 1 < argc) g_geom_comps.insert(std::atoll(argv[++i]));

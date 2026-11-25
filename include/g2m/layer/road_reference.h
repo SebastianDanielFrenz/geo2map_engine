@@ -47,6 +47,13 @@ struct ReferenceFitLimits {
     // segment heading. Junctions at a way's end are untouched (a different-way continuation is ambiguous: the reference is
     // shared by every chain through the node). Set by the lane profile only.
     bool smooth_interior_junctions = false;
+    // ROADS ruling X3t (2026-11-24; owner: the OSM line is the position reference): > 0 makes every stretch's curve stay within
+    // this distance of its OSM polyline (two-sided Hausdorff) whatever the class. It replaces the class deviation and the
+    // width-scaled chord bound; the vertices may be smoothed but the bound is checked against the raw OSM segments (ruling
+    // X3ts); a stretch that cannot hold it fails (no relaxation), and
+    // an AA1 interior-junction heading stays only when the stretch holds the corridor with it (else the stretch breaks
+    // there and takes the served end heading). Zero = off. Set by the lane profile only (lane_profile_fit_limits).
+    double hard_corridor_m = 0;
 };
 struct RoadStretch { std::uint32_t start_ref = 0, end_ref = 0; };
 // The single other way at a degree-two stretch end (a way join), as seen in the

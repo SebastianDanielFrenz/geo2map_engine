@@ -55,6 +55,7 @@ struct LaneProfileRules {
     // between two sweeps, at most order_max_sweeps sweeps; not converged -> fallback plan
     double order_converge_m = 0;
     std::int32_t order_max_sweeps = 0;
+    double frame_corridor_m = 0;         // ROADS ruling X3t: the hard corridor of the lane-profile frame (ReferenceFitLimits::hard_corridor_m)
     ContentHash content_sha256{};
     friend bool operator==(const LaneProfileRules&, const LaneProfileRules&) = default;
 };
@@ -63,8 +64,9 @@ struct LaneProfileRules {
 Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> json);
 const LaneProfileRules& builtin_lane_profile_rules_de();
 // The planar reference fit the lane profile uses for its frames: the served limits (chord bound from the road rules,
-// curvature exceptions) plus smooth_interior_junctions (ROADS ruling AA1).
-ReferenceFitLimits lane_profile_fit_limits(const RoadRules& rules);
+// curvature exceptions) plus smooth_interior_junctions (ROADS ruling AA1) and the hard corridor to the OSM line from the
+// profile rules (ROADS ruling X3t).
+ReferenceFitLimits lane_profile_fit_limits(const RoadRules& rules, const LaneProfileRules& profile);
 
 struct ProfileKnot {
     double s_m = 0, v_m = 0;

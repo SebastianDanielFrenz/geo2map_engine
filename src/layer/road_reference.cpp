@@ -4,6 +4,7 @@
 #include "g2m/core/det_math.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 namespace g2m {
 namespace {
@@ -24,6 +25,15 @@ std::optional<double> bisector_heading(const Direction& in, const Direction& out
     const auto angle = det::atan2(in.x * out.y - in.y * out.x, in.x * out.x + in.y * out.y);
     return det::atan2(in.y, in.x) + angle * in.length / (in.length + out.length);
 }
+// How fit_geometry treats the chord bound. Default: the chord of each knot pair, a violation takes the rounded fallback.
+struct CorridorCheck {
+    // The hard corridor (ReferenceFitLimits::hard_corridor_m) with moved knots: the bound is checked against the OSM polyline
+    // these knots came from (same indices), not against the moved knots' chords.
+    const std::vector<Knot>* raw = nullptr;
+    // An interior-junction attempt: a chord violation fails ("road reference: corridor") instead of rounding, so the
+    // caller can drop the smoothed junction heading and refit.
+    bool fail_on_violation = false;
+};
 // Distance from (px, py) to the segment (ax, ay)-(bx, by), metres.
 double point_segment_distance(double px, double py, double ax, double ay, double bx, double by) {
     const auto dx = bx - ax, dy = by - ay, norm = dx * dx + dy * dy;
@@ -33,7 +43,7 @@ double point_segment_distance(double px, double py, double ax, double ay, double
 }
 Result<RoadReferenceLine> fit_geometry(const std::vector<Knot>& knots, bool closed, std::int64_t id,
     double radius, double deviation, const ReferenceFitLimits& limits, std::size_t coincident_pairs,
-    const JoinHeadings& joins, double chord_bound) {
+    const JoinHeadings& joins, double chord_bound, const CorridorCheck& check = {}) {
     RoadReferenceLine out; out.way_id = id; out.coincident_pairs = coincident_pairs;
     std::vector<double> headings(knots.size());
     const auto unit = [&](std::size_t a, std::size_t b) {
@@ -160,8 +170,16 @@ Result<RoadReferenceLine> fit_geometry(const std::vector<Knot>& knots, bool clos
                 if (det::sqrt(dx * dx + dy * dy) + allowance > limits.max_bow_m)
                     return rounded();
                 // The curve itself must stay near the chord the mapper drew (perpendicular, not at the same parameter).
-                if (chord_bound > 0 && point_segment_distance(pose->x, pose->y, a.x / 1000.0, a.y / 1000.0, b.x / 1000.0, b.y / 1000.0) + allowance > chord_bound)
-                    return rounded();
+                double chord_d = point_segment_distance(pose->x, pose->y, a.x / 1000.0, a.y / 1000.0, b.x / 1000.0, b.y / 1000.0);
+                if (check.raw) {   // moved knots: distance to the OSM segments next to this pair (a knot moves within its two)
+                    const auto& raw = *check.raw;
+                    chord_d = std::numeric_limits<double>::infinity();
+                    for (std::size_t j = i > 0 ? i - 1 : 0; j <= i + 1 && j + 1 < raw.size(); ++j)
+                        chord_d = std::min(chord_d, point_segment_distance(pose->x, pose->y, raw[j].p.x / 1000.0, raw[j].p.y / 1000.0,
+                                                                           raw[j + 1].p.x / 1000.0, raw[j + 1].p.y / 1000.0));
+                }
+                if (chord_bound > 0 && chord_d + allowance > chord_bound)
+                    return check.fail_on_violation ? Result<RoadReferenceLine>(make_error(ErrorCode::LimitExceeded, "road reference: corridor")) : rounded();
             }
         }
         out.segments.push_back({knots[i].index, out.length_m, *curve}); out.length_m += curve->length;
@@ -174,8 +192,8 @@ Result<RoadReferenceLine> fit_geometry(const std::vector<Knot>& knots, bool clos
 namespace {
 Result<RoadReferenceLine> fit_shape(const std::vector<Knot>& knots, bool closed, std::int64_t id,
     double radius, double deviation, const ReferenceFitLimits& limits, std::size_t coincident_pairs,
-    const JoinHeadings& joins, double chord_bound) {
-    auto original = fit_geometry(knots, closed, id, radius, deviation, limits, coincident_pairs, joins, chord_bound);
+    const JoinHeadings& joins, double chord_bound, bool hard = false, bool fail_on_violation = false) {
+    auto original = fit_geometry(knots, closed, id, radius, deviation, limits, coincident_pairs, joins, chord_bound, {nullptr, fail_on_violation});
     if (original || original.error().code != ErrorCode::LimitExceeded) return original;
     // Smooth only shape vertices. Shared branch nodes and endpoints stay fixed.
     // Each moved vertex remains within half the original corridor; the fitted
@@ -219,6 +237,8 @@ Result<RoadReferenceLine> fit_shape(const std::vector<Knot>& knots, bool closed,
         smoothed = std::move(next); changed = true;
     }
     if (!changed) return original;
+    // The hard corridor (ROADS ruling X3ts): the full bound, checked against the OSM polyline the vertices came from.
+    if (hard) return fit_geometry(smoothed, closed, id, radius, deviation * 0.5, limits, coincident_pairs, joins, chord_bound, {&knots, fail_on_violation});
     // The smoothed vertices moved at most half the corridor from the original ones: the chord bound loses that much.
     return fit_geometry(smoothed, closed, id, radius, deviation * 0.5, limits, coincident_pairs, joins,
         chord_bound > 0 ? std::max(chord_bound - deviation * 0.5, 0.05) : 0.0);
@@ -320,7 +340,8 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
         !std::isfinite(limits.max_bow_m) || limits.max_bow_m <= 0 || limits.max_bow_m > 100 ||
         !std::isfinite(limits.max_length_m) || limits.max_length_m <= 0 || limits.max_length_m > 100000 ||
         !std::isfinite(limits.chord_half_width_factor) || limits.chord_half_width_factor < 0 || limits.chord_half_width_factor > 10 ||
-        !std::isfinite(limits.chord_margin_m) || limits.chord_margin_m < 0 || limits.chord_margin_m > 100)
+        !std::isfinite(limits.chord_margin_m) || limits.chord_margin_m < 0 || limits.chord_margin_m > 100 ||
+        !std::isfinite(limits.hard_corridor_m) || limits.hard_corridor_m < 0 || limits.hard_corridor_m > 100)
         return make_error(ErrorCode::InvalidArgument, "road reference: fitting limits");
     std::vector<Knot> knots; std::size_t coincident = 0;
     for (std::size_t i = stretch.start_ref; i <= stretch.end_ref; ++i) {
@@ -345,6 +366,7 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
     // Degree-two way joins: both stretches take the shared-bisector heading, so
     // lateral offsets do not jump by t * delta-heading across the join.
     JoinHeadings joins;
+    bool interior_join_start = false, interior_join_end = false;   // AA1 headings (the hard corridor may drop them)
     if (!closed) for (const bool at_end : {false, true}) {
         if ((at_end ? knots.back() : knots.front()).junction) {
             // ROADS ruling AA1: an interior junction of the way takes the way's own continuation as the far point.
@@ -362,6 +384,7 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
             (at_end ? joins.end : joins.start) = at_end ?
                 bisector_heading(direction(knots[knots.size() - 2].p, here), direction(here, *far)) :
                 bisector_heading(direction(*far, here), direction(here, knots[1].p));
+            (at_end ? interior_join_end : interior_join_start) = true;
             continue;
         }
         const auto neighbour = join(id, stretch, at_end); if (!neighbour) return neighbour.error();
@@ -385,7 +408,11 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
         (at_end ? joins.end : joins.start) = heading;
     }
     const bool chord_limited = limits.chord_half_width_factor > 0 || limits.chord_margin_m > 0;
-    const double chord_bound = chord_limited ? limits.chord_half_width_factor * (attrs->width_mm / 2000.0) + limits.chord_margin_m : 0.0;
+    const bool hard = limits.hard_corridor_m > 0;
+    // The hard corridor replaces both the class deviation and the width-scaled chord bound: one distance to the OSM line.
+    const double chord_bound = hard ? limits.hard_corridor_m :
+        chord_limited ? limits.chord_half_width_factor * (attrs->width_mm / 2000.0) + limits.chord_margin_m : 0.0;
+    const double tolerance = hard ? limits.hard_corridor_m : deviation;
     // Only geometric infeasibility permits a retry. Resource/invalid-data errors
     // must never be hidden by the exception policy. Each retry keeps the original
     // corridor, junctions, bow and construction budgets unchanged.
@@ -395,22 +422,34 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
              error.message == "road reference: overlapping rounded corners");
     };
     double fitted_radius = radius;
-    const auto fit_with = [&](double bound) {
+    const auto fit_with = [&](double bound, bool fail_on_violation) {
         fitted_radius = radius;
-        auto result = fit_shape(knots, closed, id, radius, deviation, limits, coincident, joins, bound);
+        auto result = fit_shape(knots, closed, id, radius, tolerance, limits, coincident, joins, bound, hard, fail_on_violation);
         for (unsigned retry = 0; limits.allow_curvature_exceptions && !result &&
              retryable(result.error()) && fitted_radius > 1 && retry < 17; ++retry) {
             fitted_radius = std::max(1.0, fitted_radius * 0.5);
-            result = fit_shape(knots, closed, id, fitted_radius, deviation, limits, coincident, joins, bound);
+            result = fit_shape(knots, closed, id, fitted_radius, tolerance, limits, coincident, joins, bound, hard, fail_on_violation);
         }
         return result;
     };
-    auto out = fit_with(chord_bound);
+    std::optional<Result<RoadReferenceLine>> smoothed_junctions;
+    if (hard && (interior_join_start || interior_join_end)) {
+        // ROADS ruling X3t node rule: the smoothed heading at an interior junction stays only when the stretch holds the
+        // corridor with it; else the stretch breaks there (the served end heading) and takes the ordinary fit.
+        auto attempt = fit_with(chord_bound, true);
+        if (attempt) smoothed_junctions = std::move(attempt);
+        else {
+            if (interior_join_start) joins.start.reset();
+            if (interior_join_end) joins.end.reset();
+        }
+    }
+    auto out = smoothed_junctions ? std::move(*smoothed_junctions) : fit_with(chord_bound, false);
     bool relaxed = false;
     // A stretch the chord bound makes unfittable (the rounded fallback cannot place its corners) keeps the fit it had
     // before the bound: a bowed road is better than no road.
-    if (!out && chord_bound > 0 && out.error().code == ErrorCode::LimitExceeded) {
-        auto unbounded = fit_with(0.0);
+    // The hard corridor never relaxes: a stretch that cannot hold it fails.
+    if (!hard && !out && chord_bound > 0 && out.error().code == ErrorCode::LimitExceeded) {
+        auto unbounded = fit_with(0.0, false);
         if (unbounded) { out = std::move(unbounded); relaxed = true; }
     }
     if (!out) return out.error();

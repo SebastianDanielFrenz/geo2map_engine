@@ -98,7 +98,7 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
     if (!rd.keys(*p, "profile", {"max_shift_per_m", "min_lane_mm", "max_lane_mm", "overlap_tol_mm", "continuity_tol_mm", "max_knots",
                                     "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm",
                                     "junction_open_rate", "max_merge_rounds", "order_converge_m", "order_max_sweeps",
-                                    "shift_max_m_per_m"})) return fail();
+                                    "shift_max_m_per_m", "frame_corridor_m"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
@@ -110,19 +110,21 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
         !real_entry(rd, *p, "junction_open_rate", 0.001, 100.0, r.junction_open_rate) ||
         !int_entry(rd, *p, "max_merge_rounds", 0, 100, r.max_merge_rounds) ||
         !real_entry(rd, *p, "order_converge_m", 0.0001, 10.0, r.order_converge_m) ||
-        !int_entry(rd, *p, "order_max_sweeps", 1, 100, r.order_max_sweeps))
+        !int_entry(rd, *p, "order_max_sweeps", 1, 100, r.order_max_sweeps) ||
+        !real_entry(rd, *p, "frame_corridor_m", 0.05, 3.0, r.frame_corridor_m))
         return fail();
     if (r.min_lane_mm > r.max_lane_mm) { rd.fail("profile: min_lane_mm <= max_lane_mm required"); return fail(); }
     if (!shift_max_entry(rd, *p, r)) return fail();
     r.content_sha256 = Sha256::of(bytes);
     return r;
 }
-ReferenceFitLimits lane_profile_fit_limits(const RoadRules& rules) {
+ReferenceFitLimits lane_profile_fit_limits(const RoadRules& rules, const LaneProfileRules& profile) {
     ReferenceFitLimits served;
     served.allow_curvature_exceptions = true;
     served.chord_half_width_factor = static_cast<double>(rules.reference.chord_half_width_percent) / 100.0;
     served.chord_margin_m = static_cast<double>(rules.reference.chord_margin_mm) / 1000.0;
     served.smooth_interior_junctions = true;   // ROADS ruling AA1: the lane-profile frame has no corner at a way's interior junctions
+    served.hard_corridor_m = profile.frame_corridor_m;   // ROADS ruling X3t: the frame stays within this of the OSM line
     return served;
 }
 const LaneProfileRules& builtin_lane_profile_rules_de() {
@@ -525,7 +527,7 @@ std::string_view way_tag(const RoadGraphWay& w, std::string_view key) {
     for (const auto& [k, v] : w.tags) if (k == key) return v;
     return {};
 }
-ReferenceFitLimits served_fit_limits(const RoadRules& rules) { return lane_profile_fit_limits(rules); }
+ReferenceFitLimits served_fit_limits(const RoadRules& rules, const LaneProfileRules& profile) { return lane_profile_fit_limits(rules, profile); }
 double mm(std::int64_t v) { return static_cast<double>(v) / 1000.0; }
 
 // One 1 m sample of a fitted reference.
@@ -570,7 +572,7 @@ struct LaneProfileSolver::Impl {
 
     Impl(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneGraphRules& lg_rules, const SurfacePlanRules& surface_rules,
          const LaneProfileRules& r, const SurfacePlan& p)
-        : b(builder), rr(road_rules), lg(lg_rules), sr(surface_rules), rules(r), plan(p), limits(served_fit_limits(road_rules)) {
+        : b(builder), rr(road_rules), lg(lg_rules), sr(surface_rules), rules(r), plan(p), limits(served_fit_limits(road_rules, r)) {
         for (const auto& f : plan.fallback_nodes) fb_nodes.push_back(f.node_id);
         std::sort(fb_nodes.begin(), fb_nodes.end());
         fb_nodes.erase(std::unique(fb_nodes.begin(), fb_nodes.end()), fb_nodes.end());

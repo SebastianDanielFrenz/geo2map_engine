@@ -738,6 +738,70 @@ Evolution of the entry, not a new product:
   is in `docs/formats/road_geom.md` section 9. An entry is kind 0 (section 3 serves it) or kind 1 (a lane-profile
   record). All values are integers: mm, and Hermite slopes in nm/m (exact). Per tile the section adds gores and the
   touched components with their fallback. The deriver does not write it yet (switch off, goldens unchanged).
+- **R5 frame (ROADS ruling, 2026-11-24): option (a), one reference.** A solved way (kind 1) has one reference, the solver's
+  whole-way fit (`lane_profile_fit_limits`, smoothed interior junctions, AA1). Its entries are that curve cut at the stations
+  of its interior junction nodes; section 3 of those entries holds the free cross-section on that reference, and the knots
+  become per-entry stations by exact subtraction of the cut station (no re-map, no residual). Kind-0 ways (fallback
+  components) keep the served per-stretch fit exactly as in encoding 10. Carving, junction rings and trims, terrain and every
+  other consumer read the entry reference from the tile, so they follow. At a node shared by a kind-1 and a kind-0 way the two
+  references are independent fits; the kind-1 way takes the exact step part at the boundary (ruling 1) and E6 checks it
+  against the node-side end points as the junction core sees them.
+  - Measured on home-2026-09r1, each solved way once (25409 ways, 7188 with interior junctions):
+    - Station re-map residual (option b), 22022 deduplicated entries on multi-stretch ways: p50 0.114, p90 1.44,
+      p99 4.30, max 11.33 m; 86.8 % over 1 mm.
+    - a. cross-track, served fit sampled every 1 m to the closest point of the solver fit (2.12 M samples): p50 0,
+      p99 2.72 m, max 8.57 m; 21.1 % over 0.1 m, 9.0 % over 0.5 m.
+    - b. Hausdorff to the OSM polyline: solver fit p99 4.29 m, served fits p99 4.06 m, same worst way (10.68 m) in both.
+    - c. every anchor node (interior and end, 65652) to the solver fit: 0.000 m.
+    - d. heading at interior cuts, solver vs served stretch end (29668): p50 0.014, p99 1.43, max 2.83 rad.
+  - Why (a): one frame, and it is the frame every R3 gate was measured in. The move is large but neutral in fidelity (b);
+    nodes are exact (c); its cause is the heading at degree >= 3 nodes (d): the solver fit runs the through road smoothly
+    (AA1 bisector), the served stretches leave the node on end-segment headings.
+  - Rejected: (b) re-map the knots by station onto the served stretch (residual above, 86.8 % over 1 mm); (c) re-map by
+    projection (a nonlinear station map changes the Hermite shapes, so it is not exact); (d) re-solve R3 in the served
+    per-stretch frame (throws away AA1 and every R3 gate).
+  - **Fit reference is the OSM line (owner, 2026-11-24).** On the DOP sheet of way 25458920 the owner judged "both the
+    blue and red lines are wrong, the yellow line is right". So positional fidelity is measured as absolute distance to
+    the raw OSM polyline (true two-sided Hausdorff), never relative to the served fit. ROADS then ruled that (a) stays a
+    principle, but the solver's frame must change: smoothing across an interior junction may not pull the line off the
+    road. This pulls G2M-20 (fit exceeds class tolerance) into R5 for the solver frame. Experiment AD measures the
+    candidates (X1 tolerance-gated smoothing, X2 turn-angle-gated smoothing, X3/X3t hard corridor); its outcome follows.
+  - **Outcome: X3ts (ROADS ruling, 2026-11-24).** The solver frame (`lane_profile_fit_limits`) fits inside a hard corridor of
+    `profile.frame_corridor_m` (0.5 m, de_lane_graph.json) around the raw OSM polyline. Interior junction headings are
+    smoothed (AA1) only where the smoothed fit stays inside it, otherwise the frame breaks at that node. Non-junction
+    vertices are smoothed as before, but the corridor is checked against the raw OSM line, not the smoothed one. No
+    relaxation: a stretch that cannot fit takes the rounded fallback, and a component whose way cannot be fitted at all
+    takes the geometry fallback. Tests: test_road_reference.cpp "X3t frame" and "X3ts" cases, with recorded sabotages.
+    - **Gate (permanent census row):** `FR2 abs_hausdorff_osm_m over_0.5 == 0`, every solved way's two-sided Hausdorff
+      distance to its raw OSM polyline. The census also prints `geometry_fallback`, `boundary_crossings`, the per-class
+      curvature rows `FR2C` and the way-end join rows `FR2J`.
+    - **Raw vs smoothed check (addition 2):** 30000 random polylines with hill-climbing never separated the two checks
+      (max 0.4996 m against the smoothed line). The region census with the check against the smoothed line gives 8 ways
+      over 0.5 m (max 0.5845 m; tracks, residential, unclassified); the worst one is the test fixture.
+    - Region census rows (home box, scope home-2026-09r1):
+
+      | run | R3 fm | failing | geometry-fallback comps | abs H p50 | p99 | max | > 0.5 m |
+      |---|---|---|---|---|---|---|---|
+      | baseline 3e36e3d (no frame corridor) | 695 | 28 | 1 | 0.264 | 4.293 | 10.676 | 9236 |
+      | X3t (junction rule only, smoothed check) | 695 | 31 | 80 | 0.117 | 0.484 | 0.500 | 0 |
+      | **X3ts (this commit)** | 695 | 32 | 78 | 0.123 | 0.487 | 0.500 | 0 |
+
+      X1, X2 and X3 rows: vault G2M-037. R3 class changes against 3e36e3d: new 5 I5, 3 geometry (the geometry fallback,
+      cause A), 1 I4; 1 I1 -> I4; cleared 2 I5, 1 knots, 1 shear. Totals: I1 3, I4 9, I5 10, geometry 3, length 2, plan 2,
+      shear 3.
+    - **Known limitations of the frame:**
+      - Cause A: a non-junction vertex turning more than 96.4 deg cannot be rounded inside 0.5 m at the 1 m minimum radius
+        (r(sec(theta/2) - 1) > 0.5 m), so its way does not fit and the component takes the geometry fallback (76 components).
+      - Cause B: 4 components whose corner tangents are longer than the segment ("overlapping rounded corners").
+      - End-node variant of A/B: a way whose join-headed clothoid leaves the corridor takes the rounded fallback, which
+        ignores join headings, so the frame kinks at a plain way-end join (S1k in test_road_lane_profile.cpp). Census row
+        FR2J counts these joins (`new_over_3deg`: the base fit runs through, X3ts breaks by more than 3 deg). Home region,
+        13614 degree-2 way-end joins: over 3 deg base 2971 (real OSM corners, up to 90 deg), X3ts 5066; new 1973, every one
+        a rounded-fallback chord break (max 89.9 deg). On the main classes: motorway 3 (max 3.6 deg), trunk 6 (7.2), primary
+        12 (9.6), secondary 64, tertiary 40, track 959, service 357, residential 172. Above ROADS' threshold (> 50, or any on
+        motorway/trunk/primary): the fallback that honours join headings comes before the R5 deriver.
+      - `boundary_crossings` (solved boundaries that cross) is counted, not gated.
+      - No design speed in the data: a lateral-acceleration check on the fitted curvature (FR2C) has no input. Not invented.
 
 ### 2.8 Known R3 limitations (parked by ROADS, 2026-11-24)
 
@@ -782,6 +846,11 @@ Evolution of the entry, not a new product:
    | 392776649 | 392776649 | 34248410 | 4.000 m | 0.472 m |
    | 482636 | 2053307537 | 1272524460 | 6.000 m | 0.259 m |
    | 601576693 | 601576693 | 396813644 | 6.000 m | 0.257 m |
+
+4. **Fit tolerance (a defect in main, HyDPP G2M-20).** Both reference fit paths leave the OSM line by more than their class
+   tolerance (0.5 / 3.0 m): solver fit 9.4 % of solved ways, served fits 6.5 % of stretches, max ratio 12.6 (way 24327054,
+   10.68 m); suspected chord-bound relaxation. The solver frame is settled by X3ts (section 2.7 outcome: every solved way
+   within 0.5 m of its OSM line); the served limit set stays open until R6.
 
 ## 3. What stays, what goes
 

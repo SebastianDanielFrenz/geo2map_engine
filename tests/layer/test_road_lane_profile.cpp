@@ -606,8 +606,13 @@ TEST_CASE("O1 lane profile: a secondary holds its gap against its primary's solv
 // Deviation from the ruling's bound: the step is held to 2 x shared_fit_tol, not shared_fit_tol. Each way's data stretch is a
 // Hermite held to the fit tolerance of the same target, so the two sides can differ by twice it; measured 0.026 m (g_solved
 // -0.0065 on 12, +0.0178 on 13, each within shared_fit_tol of the touching edge).
+// X3ts frame (ROADS ruling 2026-11-25): node 6 moved from (400, -70) to (400, -42). On the old geometry the frame's hard 0.5 m
+// corridor makes 13's join-headed clothoid leave the corridor, 13 takes the rounded fallback (its chord heading) and the frame
+// breaks by 0.0774 rad at node 5; g_solved went -0.0065/+0.0178 -> -0.0299/0 (12's side over shared_fit_tol). That case is S1k.
+// With 13 nearly in line with 12's end heading it stays a clothoid and S1's asserts hold unchanged: step 0.0232 m, |g_solved| 0.0055 on 12,
+// 0.0165 on 13.
 TEST_CASE("S1 lane profile: a secondary's width ramp read by rule 3 is not squeezed by its own data stretch (ROADS item 3)", "[layer][lane_profile][roads]") {
-    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {400, 0}}, {5, {52, -5}}, {6, {400, -70}}},
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {400, 0}}, {5, {52, -5}}, {6, {400, -42}}},
         {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link")),
          way(13, {5, 6}, oneway(2, "trunk_link"))});
     const auto b = RoadReferenceBuilder::make(g);
@@ -661,6 +666,60 @@ TEST_CASE("S1 lane profile: a secondary's width ramp read by rule 3 is not squee
     CHECK(jump <= 2 * tol + 1e-9);
     CHECK(std::abs(before) <= tol + 1e-9);
     CHECK(std::abs(after) <= tol + 1e-9);
+}
+
+// S1k, a characterisation of today's X3ts frame on S1's old geometry (node 6 at (400, -70)). KNOWN LIMITATION, expected to change
+// when the rounded fallback honours join headings. Way 13 (node 5 -> 6, 354 m) cannot keep the join heading at node 5 inside the
+// frame's 0.5 m corridor to OSM, so it takes the rounded fallback, which ignores join headings: its start heading is its chord,
+// atan2(-65, 348) = -0.18465, against 12's -0.10728 at node 5 - a heading break of 0.0774 rad (4.4 deg), position continuous. The
+// base fit (no hard corridor) keeps both at -0.10728. Measured: step 0.0380 m (g_solved -0.0299 on 12 -> 0 on 13); 12's side
+// exceeds shared_fit_tol, so no one-sided bound is asserted here. ROADS ruling 2026-11-25 item 1; census row FR2J counts such joins.
+TEST_CASE("S1k lane profile: a rounded-fallback way breaks the frame heading at a plain way-end join (known limitation)", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {400, 0}}, {5, {52, -5}}, {6, {400, -70}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5}, oneway(1, "trunk_link")),
+         way(13, {5, 6}, oneway(2, "trunk_link"))});
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto frame = lane_profile_fit_limits(builtin_road_rules_de(), builtin_lane_profile_rules_de());
+    auto base = frame; base.hard_corridor_m = 0;
+    const auto f12 = b->fit(12, frame), f13 = b->fit(13, frame), b12 = b->fit(12, base), b13 = b->fit(13, base);
+    REQUIRE(f12); REQUIRE(f13); REQUIRE(b12); REQUIRE(b13);
+    const auto e12 = f12->at(f12->length_m), s13 = f13->at(0.0), be12 = b12->at(b12->length_m), bs13 = b13->at(0.0);
+    REQUIRE(e12); REQUIRE(s13); REQUIRE(be12); REQUIRE(bs13);
+    CHECK(std::hypot(e12->x - s13->x, e12->y - s13->y) <= 1e-3);   // position continuous at node 5
+    // 13 took the rounded fallback: a straight start on the chord heading, no join heading
+    const auto& first = f13->segments.front();
+    CHECK(first.curve.curvature0 == 0);
+    CHECK(first.curve.curvature_rate == 0);
+    CHECK(std::abs(s13->heading - std::atan2(-65.0, 348.0)) <= 1e-9);
+    const double brk = std::abs(std::remainder(e12->heading - s13->heading, 2 * 3.14159265358979323846));
+    CHECK(brk > 0.07);    // the break (0.0774 rad)
+    CHECK(std::abs(std::remainder(be12->heading - bs13->heading, 2 * 3.14159265358979323846)) <= 1e-9);   // base: no break
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                             builtin_lane_profile_rules_de(), plan);
+    solver.set_trace(true);
+    std::optional<ComponentProfile> cp;
+    for (std::size_t i = 0; i < plan.components.size(); ++i)
+        if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), std::int64_t{12})) cp = solver.solve(i);
+    REQUIRE(cp);
+    const ProfileLanding* ld = nullptr;
+    for (const auto& l : cp->landings) if (l.node_id == 2 && l.secondary_way == 12) ld = &l;
+    REQUIRE(ld);
+    const double tol = builtin_lane_profile_rules_de().shared_fit_tol_mm / 1000.0;
+    double jump = -1, before = 0, after = 0;
+    const auto& t = ld->trace;
+    for (std::size_t i = 2; i < t.size(); ++i) {   // the join sample, as in S1
+        if (!t[i].valid || !t[i - 1].valid || !t[i - 2].valid) continue;
+        if (std::abs((t[i].s - t[i - 1].s) - (t[i].dd - t[i - 1].dd)) < 1e-6) continue;
+        jump = std::abs(t[i].g_solved - (2 * t[i - 1].g_solved - t[i - 2].g_solved));
+        before = t[i - 1].g_solved;
+        after = t[i].g_solved;
+        break;
+    }
+    INFO("heading break " << brk << " rad; step " << jump << " m (g_solved " << before << " -> " << after << ")");
+    REQUIRE(jump >= 0);
+    CHECK(jump <= 2 * tol + 1e-9);
 }
 
 TEST_CASE("J2b lane profile: a part's live support is its knot span, widened to the way end on a side holding a value (ROADS ruling J2b)", "[layer][lane_profile][roads]") {
@@ -1212,8 +1271,11 @@ TEST_CASE("AA1 lane profile: the frame has no corner at a way's interior junctio
         const auto g = graph_of(std::move(pts), std::move(w));
         const auto b = RoadReferenceBuilder::make(g);
         REQUIRE(b);
-        auto limits = lane_profile_fit_limits(builtin_road_rules_de());
+        auto limits = lane_profile_fit_limits(builtin_road_rules_de(), builtin_lane_profile_rules_de());
         if (!smooth) limits.smooth_interior_junctions = false;
+        // AA1 alone: on this fixture the smoothed 5 -> 4 stretch leaves the X3t corridor and would break at node 5 (the corridor
+        // case is test_road_reference.cpp's 'X3t frame: an interior junction ... breaks').
+        limits.hard_corridor_m = 0;
         const auto ref = b->fit(12, limits);
         REQUIRE(ref);
         const auto pose = ref->at(st);
