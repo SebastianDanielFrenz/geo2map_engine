@@ -493,3 +493,9 @@ What a world shows the player about the data behind it.
    screen of tiles?
 5. **DSM vs DTM.** GLO-30 is a surface model (canopy, buildings); the credit text says nothing on that. Shown to players?
 6. **OSM peak memory.** Hessen needs 11.7 GB peak RSS (item 5); the strategy for large extracts is open.
+
+### OSM index (item 8, in progress)
+Big extracts are no longer imported whole (11.7 GB peak RSS for Hessen): stage 1 streams the PBF once into a derived on-disk
+index (`docs/formats/osm_index.md`, memory bounded by `osm.import_rss_budget_bytes`), stage 2 builds a requested tile and its
+ring from it on demand (`g2m/import/osm_index_tiles.h`; byte-identical to the whole-extract clip). 8.4 delivers stage 2 as a
+library with its gates on fixtures; the acquirer switch (8.5) and the Hessen smoke (8.6) follow.

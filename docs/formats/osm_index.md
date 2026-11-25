@@ -53,6 +53,28 @@ Every file starts with a 32-byte header: 8-byte magic (`G2MNID01` nodes_by_id, `
 ...), `u32 version` (= 1), `u32 record_size`, `u64 record_count`, 8 reserved zero bytes. A wrong magic, version, record size or a
 size that is not `32 + count * record_size` is `Malformed`.
 
+## Stage 2: one tile from the index (`g2m/import/osm_index_tiles.h`)
+A `g2m.src.osm` tile is a pure function of (the pinned PBF bytes of the index/indices, tile key, halo): `osm_index_tile_set`
+builds S_tile with clip_osm's own rules (same projection `project_e7_to_mm`, same exact `segment_touches_box`) and
+`osm_index_clip` = `clip_osm(S_tile, key)`, byte-identical to `clip_osm(S_full, key)`. Per tile:
+1. the lat/lon bounding box of the dilated box B (its boundary sampled through the inverse projection, 64 points per side)
+   widened by `kCellMargin` = 2 cells gives the cell range; for every cell the nodes of `nodes_by_cell` are projected and kept
+   when inside B;
+2. candidate ways = the ways listed in those cells (`way_by_cell`) plus every long way; each is resolved to its first extract,
+   its refs looked up (`nodes_by_id`), and kept when a node is inside B or a segment touches B;
+3. the kept nodes are the nodes inside B plus every ref of a kept way; tags come from `tagged_nodes`;
+4. relations: every relation with a kept node or kept way as member, closed upwards over `rel_members` (relations that contain
+   an included relation);
+5. the elements go through `OsmBuilder` and `clip_osm` (identity on the selection, canonical form, string interning).
+Several indices (priority order) merge like `merge_osm_data`: a node or way id present in an earlier extract is taken from it
+(a later extract's copy is shadowed and ignored, positions included), of a relation present in several the longer member list
+wins, a tie the earlier. Build order, worker count and the other tiles cannot matter; `import_osm_from_index` fans a key list
+out with `ordered_for` over a pool of reader sets and puts the non-empty tiles in key order (an empty clip is counted, the
+caller records the tombstone). Tests `[import][osm][index][tiles]` (fixtures: every tile equals the whole-extract clip, 1 vs N
+workers and shuffled order equal, a deleted-and-rebuilt index and an index built with other chunk sizes give equal tiles, two
+extracts equal merge-then-clip incl. the synthetic conflicting pair `merge_a/b.osm.pbf` made by
+`g2m_fixture_cut write-merge-pair`). The margin of two cells is a safety bound proven by the sampling rule, not by a fixture.
+
 ## Stage 1 memory
 Peak resident memory is bounded by `osm.import_rss_budget_bytes` (2 GiB) whatever the extract size:
 decode buffers + the partition spill buffers (`index_spill_buffer_bytes`) + one partition sorted at a time

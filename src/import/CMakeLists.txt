@@ -11,6 +11,7 @@ add_library(g2m_import STATIC
   dem.cpp
   osm.cpp
   osm_index.cpp
+  osm_index_tiles.cpp
   landcover.cpp
   soil.cpp
   bake.cpp
