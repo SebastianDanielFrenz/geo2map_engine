@@ -86,3 +86,13 @@ decode buffers + the partition spill buffers (`index_spill_buffer_bytes`) + one 
 (sha256 `d47545d160a78bc791b09391cc34b56fe331cbce16fd51159e8ee1b4d40e9aaa`): `<TileKey::packed() as 16 hex digits> <body sha256>`,
 sorted by key, 17,763 lines. SHA-256 of the file: `908078c5597b4a411ce8f5c90cc7d8fc8640272c2bde41336512a290efab1309`.
 The index path must reproduce every line (opt-in smoke, not CTest).
+
+## Hessen smoke (gates b and f)
+
+`g2m_acquire_smoke --source osm-index --pbf hessen.osm.pbf --golden tools/acquire_smoke/golden/hessen_260101_tiles.txt --out DIR --limits data/acquisition/limits.json [--jobs N] [--reuse-index 1] [--limit-tiles N]`
+(offline, no network flag; the PBF needs the `.osm.pbf` extension). Measured 2026-11-25, Hessen 260101 (331 MB PBF, 30.75 M nodes,
+4.76 M ways, 60 k relations), Windows release, 8 jobs:
+
+- Stage 1: 47.8 s, peak RSS 486 MB, index 1920 MB on disk (whole-extract import before: 11.7 GB RSS).
+- Stage 2: all 17,763 tiles in 487 s (27 ms/tile), peak RSS 657 MB. Gate (b): 17,763 of 17,763 body hashes equal the golden list. Gate (f): 657 MB <= 2 GiB.
+- `node_cache_bytes` is a TOTAL split over the workers and indexes: with the budget per worker, 8 workers peaked at 2521 MB.

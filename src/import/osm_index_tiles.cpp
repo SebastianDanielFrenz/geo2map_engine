@@ -277,6 +277,8 @@ Result<OsmImportReport> import_osm_from_index(std::span<const std::shared_ptr<co
     unsigned jobs = options.jobs;
     if (jobs == 0) jobs = std::max(1u, std::thread::hardware_concurrency());
 
+    // The node cache budget is a TOTAL: split over the workers and indexes (8 workers x 256 MB each pushed Hessen to 2.5 GB RSS).
+    const std::uint64_t per_reader_cache = options.node_cache_bytes / std::max<std::size_t>(1, std::max<std::size_t>(1, options.jobs) * indices.size());
     // A pool of reader sets, one in use per running produce().
     struct ReaderSet {
         std::vector<std::unique_ptr<OsmIndexReader>> own;
@@ -295,7 +297,7 @@ Result<OsmImportReport> import_osm_from_index(std::span<const std::shared_ptr<co
         }
         auto s = std::make_unique<ReaderSet>();
         for (const auto& ix : indices) {
-            s->own.push_back(std::make_unique<OsmIndexReader>(ix, options.node_cache_bytes));
+            s->own.push_back(std::make_unique<OsmIndexReader>(ix, per_reader_cache));
             s->ptrs.push_back(s->own.back().get());
         }
         return s;

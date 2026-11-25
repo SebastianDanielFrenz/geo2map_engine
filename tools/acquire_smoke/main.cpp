@@ -7,6 +7,8 @@
 //       [--lon L --lat B]                                    else N keys around this point
 //   --source osm [--lon L --lat B] [--epoch YYMMDD] [--index-url U]   the OSM acquirer: ONE key at that point (default
 //       Bremen) = one whole Geofabrik extract; use a small extract and a cap that fits it (e.g. --max-total-bytes 157286400)
+//   --source osm-index --pbf FILE --golden FILE [--limit-tiles N] [--jobs N] [--reuse-index 1]   OFFLINE (no flag needed): the OSM
+//       index gates (b) all golden tile hashes equal and (f) peak RSS within import_rss_budget_bytes, see run_osm_index
 //   --source glo30 [--lon L --lat B] [--keys N] [--local-store ...]   the GLO-30 fallback: the primary's tombstone is
 //       written into the SCRATCH store by this tool (a stand-in: Mapterhorn answers a tombstone only offshore), then the
 //       keys are acquired from the real COGs; with --local-store the heights are compared with that layer (DGM1).
@@ -17,7 +19,10 @@
 #include "g2m/acquire/mapterhorn.h"
 #include "g2m/acquire/osm_acquirer.h"
 #include "g2m/core/geo/utm.h"
+#include "g2m/core/hash.h"
 #include "g2m/http/http_fetcher.h"
+#include "g2m/import/osm_index.h"
+#include "g2m/import/osm_index_tiles.h"
 #include "g2m/layer/src_elev.h"
 #include "g2m/layer/tile_container.h"
 
@@ -29,6 +34,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -101,6 +107,106 @@ ElevTile load_elev(TileStore& st, const TileAddress& a, bool& ok) {
     return std::move(*e);
 }
 
+// --source osm-index: gates (b) and (f) of the OSM index (docs/formats/osm_index.md). NO network: builds the index of a local
+// PBF (stage 1), then every tile listed in a golden file (`<TileKey::packed hex> <body sha256>` per line) through stage 2 and
+// compares each tile's body hash on the spot (a hashing sink: nothing is kept in memory). Reports stage 1 time and peak RSS,
+// total time, tiles equal / different / missing, peak RSS against import_rss_budget_bytes.
+class HashSink final : public g2m::import::ITileSink {
+public:
+    explicit HashSink(const std::map<std::uint64_t, std::string>& golden) : golden_(golden) {}
+    g2m::Result<void> put(const std::string&, const g2m::TileKey& key, g2m::TileHeader, std::span<const std::uint8_t> body) override {
+        const auto it = golden_.find(key.packed());
+        if (it == golden_.end()) { ++extra; return {}; }
+        const auto d = g2m::Sha256::of(std::span<const std::byte>(reinterpret_cast<const std::byte*>(body.data()), body.size()));
+        if (g2m::to_hex(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(d.data()), d.size())) == it->second) ++equal;
+        else { ++different; if (different <= 5) std::printf("DIFFERENT tile %016llx\n", static_cast<unsigned long long>(key.packed())); }
+        seen.insert(key.packed());
+        return {};
+    }
+    std::uint64_t equal = 0, different = 0, extra = 0;
+    std::set<std::uint64_t> seen;
+
+private:
+    const std::map<std::uint64_t, std::string>& golden_;
+};
+
+int run_osm_index(std::map<std::string, std::string>& a, const g2m::AcquisitionLimits& lim) {
+    namespace fs = std::filesystem;
+    if (!a.count("pbf") || !a.count("golden")) { std::fprintf(stderr, "--source osm-index needs --pbf FILE and --golden FILE\n"); return 2; }
+    const auto limits = lim.for_source("osm");
+    std::map<std::uint64_t, std::string> golden;
+    {
+        std::ifstream in(a["golden"]);
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();   // git may have turned LF into CRLF
+            if (line.size() < 18) continue;
+            golden[std::stoull(line.substr(0, 16), nullptr, 16)] = line.substr(17);
+        }
+    }
+    std::vector<g2m::TileKey> keys;
+    for (const auto& [packed, h] : golden) {
+        const auto k = g2m::TileKey::unpack(packed);
+        if (k) keys.push_back(*k);
+    }
+    if (a.count("limit-tiles")) keys.resize(std::min<std::size_t>(keys.size(), std::stoull(a["limit-tiles"])));
+    const fs::path dir = fs::path(a["out"]) / "osm_index_check";
+    if (!a.count("reuse-index")) { std::error_code ec; fs::remove_all(dir, ec); }
+    std::printf("golden tiles %zu, checking %zu\n", golden.size(), keys.size());
+
+    g2m::import::OsmIndexOptions io;
+    if (limits.index_spill_buffer_bytes > 0) io.spill_buffer_bytes = static_cast<std::uint64_t>(limits.index_spill_buffer_bytes);
+    if (limits.index_node_cache_bytes > 0) io.node_cache_bytes = static_cast<std::uint64_t>(limits.index_node_cache_bytes);
+    if (limits.index_sort_chunk_bytes > 0) io.sort_chunk_bytes = static_cast<std::uint64_t>(limits.index_sort_chunk_bytes);
+    auto last = std::chrono::steady_clock::now();
+    std::string last_stage;
+    io.progress = [&](const std::string& stage, std::uint64_t done) {
+        if (stage != last_stage) {
+            std::printf("  stage %s (%llu) at %.1f s, RSS %.0f MB\n", stage.c_str(), static_cast<unsigned long long>(done),
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count(), static_cast<double>(peak_rss_bytes()) / 1048576.0);
+            last_stage = stage;
+        }
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!fs::exists(dir / "index.json")) {
+        auto built = g2m::import::build_osm_index(a["pbf"], dir, io);
+        if (!built) { std::printf("ERROR index: %s\n", built.error().message.c_str()); return 1; }
+        std::printf("index: %llu nodes, %llu ways (%llu incomplete, %llu long), %llu relations\n", static_cast<unsigned long long>(built->nodes),
+                    static_cast<unsigned long long>(built->ways), static_cast<unsigned long long>(built->ways_incomplete),
+                    static_cast<unsigned long long>(built->long_ways), static_cast<unsigned long long>(built->relations));
+    }
+    const double stage1_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const std::uint64_t rss1 = peak_rss_bytes();
+    auto opened = g2m::import::OsmIndex::open(dir, false);
+    if (!opened) { std::printf("ERROR open: %s\n", opened.error().message.c_str()); return 1; }
+    std::printf("stage 1: %.1f s, peak RSS %.0f MB, index %.0f MB\n", stage1_s, static_cast<double>(rss1) / 1048576.0,
+                static_cast<double>((*opened)->total_bytes()) / 1048576.0);
+
+    HashSink sink(golden);
+    g2m::import::OsmIndexImportOptions opt;
+    opt.jobs = static_cast<unsigned>(std::stoi(a.count("jobs") ? a["jobs"] : "4"));
+    if (limits.index_node_cache_bytes > 0) opt.node_cache_bytes = static_cast<std::uint64_t>(limits.index_node_cache_bytes);
+    const std::shared_ptr<const g2m::import::OsmIndex> idx[] = {*opened};
+    const auto t1 = std::chrono::steady_clock::now();
+    auto rep = g2m::import::import_osm_from_index(idx, keys, sink, opt);
+    if (!rep) { std::printf("ERROR tiles: %s\n", rep.error().message.c_str()); return 1; }
+    const double stage2_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+    std::uint64_t missing = 0;
+    for (const auto& k : keys)
+        if (!sink.seen.count(k.packed())) ++missing;
+    const std::uint64_t rss = peak_rss_bytes();
+    std::printf("stage 2: %.1f s for %zu tiles (%.1f ms/tile)\n", stage2_s, keys.size(), 1000.0 * stage2_s / static_cast<double>(std::max<std::size_t>(1, keys.size())));
+    std::printf("gate (b): equal %llu, different %llu, missing %llu, tiles written %llu, empty %llu\n", static_cast<unsigned long long>(sink.equal),
+                static_cast<unsigned long long>(sink.different), static_cast<unsigned long long>(missing), static_cast<unsigned long long>(rep->tiles_written),
+                static_cast<unsigned long long>(rep->tiles_empty));
+    std::printf("gate (f): peak RSS %.0f MB (budget %.0f MB), total %.1f s\n", static_cast<double>(rss) / 1048576.0,
+                static_cast<double>(limits.import_rss_budget_bytes) / 1048576.0, stage1_s + stage2_s);
+    const bool ok_b = sink.different == 0 && missing == 0 && sink.equal == keys.size();
+    const bool ok_f = limits.import_rss_budget_bytes == 0 || rss <= static_cast<std::uint64_t>(limits.import_rss_budget_bytes);
+    std::printf("RESULT (b) %s, (f) %s\n", ok_b ? "PASS" : "FAIL", ok_f ? "PASS" : "FAIL");
+    return ok_b && ok_f ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -111,6 +217,11 @@ int main(int argc, char** argv) {
         if (k == "--i-understand-this-uses-the-network") { understood = true; continue; }
         if (k.rfind("--", 0) != 0 || i + 1 >= argc) { std::fprintf(stderr, "bad argument %s\n", k.c_str()); return 2; }
         a[k.substr(2)] = argv[++i];
+    }
+    if (a.count("source") && a["source"] == "osm-index" && a.count("out") && a.count("limits")) {   // offline: no network
+        auto limits = load_acquisition_limits(read_file(a["limits"]));
+        if (!limits) { std::fprintf(stderr, "limits: %s\n", limits.error().message.c_str()); return 1; }
+        return run_osm_index(a, *limits);
     }
     if (!understood || !a.count("out") || !a.count("limits")) {
         std::fprintf(stderr, "usage: g2m_acquire_smoke --i-understand-this-uses-the-network --out DIR --limits FILE [options], see the header of main.cpp\n");

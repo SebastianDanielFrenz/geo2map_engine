@@ -43,7 +43,7 @@ Result<OsmTile> osm_index_clip(std::span<OsmIndexReader* const> readers, const T
 
 struct OsmIndexImportOptions {
     unsigned jobs = 0;                              // 0 = hardware concurrency
-    std::uint64_t node_cache_bytes = 256ull << 20;  // per reader set; the pool holds `jobs` of them
+    std::uint64_t node_cache_bytes = 256ull << 20;  // TOTAL, split over the `jobs` reader sets and the indexes
 };
 
 // Builds the tiles of `keys` (in this order) and puts every non-empty one into `sink` as layer g2m.src.osm; a key whose
