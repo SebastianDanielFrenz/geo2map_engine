@@ -442,8 +442,8 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
             section.gores.push_back(std::move(rec));
         }
         for (const auto& way : graph.graph.ways) {
-            const auto id = served->component_of(way.osm_id);
-            if (const auto* c = id ? served->component(id) : nullptr) section.components.push_back(*c);
+            for (const auto id : served->components_of(way.osm_id))
+                if (const auto* c = served->component(id)) section.components.push_back(*c);
         }
         std::sort(section.components.begin(), section.components.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         section.components.erase(std::unique(section.components.begin(), section.components.end()), section.components.end());

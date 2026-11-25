@@ -1,6 +1,9 @@
 #include "g2m/layer/road_lane_serving.h"
+#include "g2m/layer/road_graph_tile.h"
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <set>
 #include <string>
 
 namespace g2m {
@@ -39,9 +42,11 @@ const ServedLaneWay* ServedLaneSurfaces::find(std::int64_t way_id) const noexcep
     const auto it = std::lower_bound(ways.begin(), ways.end(), way_id, [](const ServedLaneWay& w, std::int64_t id) { return w.way_id < id; });
     return it != ways.end() && it->way_id == way_id ? &*it : nullptr;
 }
-std::int64_t ServedLaneSurfaces::component_of(std::int64_t way_id) const noexcept {
-    const auto it = std::lower_bound(way_component.begin(), way_component.end(), way_id, [](const auto& p, std::int64_t id) { return p.first < id; });
-    return it != way_component.end() && it->first == way_id ? it->second : 0;
+std::vector<std::int64_t> ServedLaneSurfaces::components_of(std::int64_t way_id) const {
+    std::vector<std::int64_t> out;
+    auto it = std::lower_bound(way_component.begin(), way_component.end(), way_id, [](const auto& p, std::int64_t id) { return p.first < id; });
+    for (; it != way_component.end() && it->first == way_id; ++it) out.push_back(it->second);
+    return out;
 }
 const LaneComponentRecord* ServedLaneSurfaces::component(std::int64_t id) const noexcept {
     const auto it = std::lower_bound(components.begin(), components.end(), id, [](const LaneComponentRecord& c, std::int64_t x) { return c.id < x; });
@@ -56,6 +61,15 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
     LaneProfileSolver solver(builder, road_rules, lg, sr, pr, plan);
     const MergedProfiles mp = solve_components(solver, plan, sr, pr);
     ServedLaneSurfaces out;
+    // one piece per (solved component, way): merged per way below
+    struct Piece {
+        std::int64_t way_id = 0, component = 0;
+        std::size_t index = 0;                       // into mp.components
+        const WayProfile* profile = nullptr;
+        std::vector<std::int64_t> closed;            // the component's junction nodes
+        std::vector<BoundaryMarkings> boundaries;
+    };
+    std::vector<Piece> pieces;
     for (std::size_t i = 0; i < mp.components.size(); ++i) {
         const auto& c = mp.components[i];
         const auto& cp = mp.profiles[i];
@@ -65,20 +79,96 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
         const std::vector<std::int64_t> closed = solver.junction_nodes(cp);
         ComponentMarkings mk = solver.markings(c, cp, rules.marking_table());
         for (const auto& p : cp.ways) {
-            ServedLaneWay sw;
-            sw.way_id = p.way_id; sw.component = c.id; sw.profile = p;
-            sw.open = solver.served_open(p.way_id, closed);
-            for (auto& b : mk.boundaries) if (b.way_id == p.way_id) sw.boundaries.push_back(std::move(b));
-            out.ways.push_back(std::move(sw));
+            Piece piece; piece.way_id = p.way_id; piece.component = c.id; piece.index = i; piece.profile = &p; piece.closed = closed;
+            for (auto& b : mk.boundaries) if (b.way_id == p.way_id) piece.boundaries.push_back(std::move(b));
+            pieces.push_back(std::move(piece));
         }
         for (auto& g : mk.gores) out.gores.push_back(std::move(g));
+    }
+    std::sort(pieces.begin(), pieces.end(), [](const Piece& a, const Piece& b) { return a.way_id != b.way_id ? a.way_id < b.way_id : a.component < b.component; });
+    const auto& graph = builder.graph();
+    for (std::size_t lo = 0; lo < pieces.size();) {
+        std::size_t hi = lo + 1;
+        while (hi < pieces.size() && pieces[hi].way_id == pieces[lo].way_id) ++hi;
+        const std::int64_t way_id = pieces[lo].way_id;
+        if (hi - lo > 2) return bad("way " + std::to_string(way_id) + " in more than two solved components");
+        ServedLaneWay sw; sw.way_id = way_id;
+        if (hi - lo == 1) {
+            auto& p = pieces[lo];
+            sw.components = {p.component}; sw.profile = *p.profile;
+            sw.open = solver.served_open(way_id, p.closed);
+            sw.boundaries = std::move(p.boundaries);
+            out.ways.push_back(std::move(sw)); lo = hi; continue;
+        }
+        // two components: order them in way direction by the first node of the way that lies in each (a node lies in exactly one)
+        const auto gwi = std::lower_bound(graph.ways.begin(), graph.ways.end(), way_id, [](const RoadGraphWay& w, std::int64_t id) { return w.osm_id < id; });
+        if (gwi == graph.ways.end() || gwi->osm_id != way_id) return bad("way " + std::to_string(way_id) + " not in the graph");
+        const RoadGraphWay* gw = &*gwi;
+        const auto first_at = [&](const Piece& p) {
+            const auto& nodes = mp.components[p.index].nodes;
+            for (std::size_t k = 0; k < gw->node_ids.size(); ++k)
+                if (std::binary_search(nodes.begin(), nodes.end(), gw->node_ids[k])) return k;
+            return gw->node_ids.size();
+        };
+        Piece* a = &pieces[lo]; Piece* b = &pieces[lo + 1];
+        if (first_at(*b) < first_at(*a)) std::swap(a, b);
+        if (a->profile->width.size() != b->profile->width.size() || !(a->profile->free == b->profile->free) ||
+            a->profile->length_m != b->profile->length_m) return bad("way " + std::to_string(way_id) + ": two components disagree on its frame");
+        sw.components = {a->component, b->component};
+        sw.profile = *a->profile;
+        for (const auto& part : b->profile->offset) sw.profile.offset.push_back(part);
+        for (std::size_t band = 0; band < sw.profile.width.size(); ++band)
+            for (const auto& part : b->profile->width[band]) sw.profile.width[band].push_back(part);
+        sw.profile.scale_end = b->profile->scale_end;   // rule 4 scales each end's own parts: the start's from a, the end's from b
+        // open intervals: the way's served intervals with either component's junction nodes closed
+        std::vector<std::int64_t> closed = a->closed;
+        closed.insert(closed.end(), b->closed.begin(), b->closed.end());
+        std::sort(closed.begin(), closed.end()); closed.erase(std::unique(closed.begin(), closed.end()), closed.end());
+        sw.open = solver.served_open(way_id, closed);
+        // the marking split: the middle of the anchor gap
+        const auto sp = std::lower_bound(plan.ways.begin(), plan.ways.end(), way_id, [](const SurfaceWay& w, std::int64_t id) { return w.way_id < id; });
+        if (sp == plan.ways.end() || sp->way_id != way_id || !(sp->length_m > 0.0)) return bad("way " + std::to_string(way_id) + " not planned");
+        const double scale = sw.profile.length_m / sp->length_m;
+        const double gap0 = sp->start.claim_m, gap1 = sp->length_m - sp->end.claim_m;
+        const std::int64_t len_mm = std::llround(sw.profile.length_m * 1000.0);
+        const auto mm = [&](double poly_m) { return std::clamp<std::int64_t>(std::llround(poly_m * scale * 1000.0), 0, len_mm); };
+        sw.split_mm = mm(gap0 + 0.5 * (gap1 - gap0));
+        const std::int64_t g0 = mm(std::min(gap0, gap1)), g1 = mm(std::max(gap0, gap1));
+        SplitDisagreement dis; dis.way_id = way_id;
+        std::size_t ia = 0, ib = 0;
+        while (ia < a->boundaries.size() || ib < b->boundaries.size()) {
+            if (ia == a->boundaries.size() || ib == b->boundaries.size() || a->boundaries[ia].boundary != b->boundaries[ib].boundary)
+                return bad("way " + std::to_string(way_id) + ": its two components mark different boundaries");
+            const auto& ra = a->boundaries[ia].runs; const auto& rb = b->boundaries[ib].runs;
+            BoundaryMarkings bm; bm.way_id = way_id; bm.boundary = a->boundaries[ia].boundary;
+            ++ia; ++ib;
+            const auto add = [&](const MarkingRun& run, std::int64_t from, std::int64_t to) {
+                if (to <= from) return;
+                // one run across the split where both sides agree: no restart
+                if (!bm.runs.empty() && bm.runs.back().kind == run.kind && bm.runs.back().to_mm == from) { bm.runs.back().to_mm = to; return; }
+                MarkingRun r = run; r.from_mm = from; r.to_mm = to; bm.runs.push_back(r);
+            };
+            for (const auto& r : ra) add(r, std::max<std::int64_t>(r.from_mm, 0), std::min(r.to_mm, sw.split_mm));
+            for (const auto& r : rb) add(r, std::max(r.from_mm, sw.split_mm), r.to_mm);
+            // disagreement inside the anchor gap
+            std::int64_t differ = 0;
+            for (const auto& x : ra) for (const auto& y : rb) {
+                if (x.kind == y.kind) continue;
+                const std::int64_t f = std::max({x.from_mm, y.from_mm, g0}), t = std::min({x.to_mm, y.to_mm, g1});
+                if (t > f) differ += t - f;
+            }
+            if (differ > 0) { ++dis.boundaries; dis.length_mm += differ; }
+            sw.boundaries.push_back(std::move(bm));
+        }
+        if (dis.length_mm > 0) out.split_disagreements.push_back(dis);
+        ++out.two_component_ways;
+        out.ways.push_back(std::move(sw));
+        lo = hi;
     }
     std::sort(out.way_component.begin(), out.way_component.end());
     std::sort(out.ways.begin(), out.ways.end(), [](const ServedLaneWay& a, const ServedLaneWay& b) { return a.way_id < b.way_id; });
     std::sort(out.gores.begin(), out.gores.end(), [](const GoreArea& a, const GoreArea& b) {
         return a.node_id != b.node_id ? a.node_id < b.node_id : a.secondary_way < b.secondary_way; });
-    for (std::size_t i = 1; i < out.way_component.size(); ++i)
-        if (out.way_component[i].first == out.way_component[i - 1].first) return bad("a way in two components");
     for (auto& w : out.ways)
         std::sort(w.boundaries.begin(), w.boundaries.end(), [](const BoundaryMarkings& a, const BoundaryMarkings& b) { return a.boundary < b.boundary; });
     return out;
@@ -86,7 +176,7 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
 
 Result<LaneSurfaceRecord> lane_surface_record(const ServedLaneWay& way, double cut_m, double length_m, const LaneSurfaceLimits& L) {
     LaneSurfaceRecord r;
-    r.component = way.component;
+    r.components = way.components;
     r.offset = cut_parts(way.profile.offset, cut_m, length_m, L);
     for (const auto& band : way.profile.width) r.width.push_back(cut_parts(band, cut_m, length_m, L));
     const auto q = [](double metres, std::int64_t step) { return std::llround(metres * 1000.0 / static_cast<double>(step)) * step; };
@@ -131,6 +221,71 @@ Result<LaneSurfaceRecord> lane_surface_record(const ServedLaneWay& way, double c
         r.boundaries.push_back(std::move(rec));
     }
     return r;
+}
+
+Result<std::vector<InputTileRef>> lane_surface_dependencies(const RoadGraph& tile_graph, const RoadGraph& context, geo::UtmZone zone,
+    const RoadRules& road_rules, const LaneSurfaceRules& rules, const TileKey* exclude) {
+    const auto builder = RoadReferenceBuilder::make(context); if (!builder) return builder.error();
+    const auto& sr = rules.surface_rules();
+    const SurfacePlan plan = plan_road_surfaces(*builder, road_rules, rules.lane_graph_rules(), sr);
+    const auto& g = builder->graph();
+    const auto node_at = [&](std::int64_t id) -> const RoadGraphNode* {
+        const auto it = std::lower_bound(g.nodes.begin(), g.nodes.end(), id, [](const RoadGraphNode& n, std::int64_t x) { return n.osm_id < x; });
+        return it != g.nodes.end() && it->osm_id == id ? &*it : nullptr;
+    };
+    // the bounding box of every node of the tile's ways (whole ways: a long way's component sits at its far end)
+    std::set<std::int64_t> tile_ways;
+    bool any = false;
+    std::int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    for (const auto& way : tile_graph.ways) {
+        tile_ways.insert(way.osm_id);
+        for (const auto id : way.node_ids) {
+            const auto* n = node_at(id); if (!n) continue;
+            if (!any) { x0 = x1 = n->position.x; y0 = y1 = n->position.y; any = true; continue; }
+            x0 = std::min(x0, n->position.x); x1 = std::max(x1, n->position.x);
+            y0 = std::min(y0, n->position.y); y1 = std::max(y1, n->position.y);
+        }
+    }
+    if (!any) return std::vector<InputTileRef>{};
+    const std::int64_t reach_mm = (2 * static_cast<std::int64_t>(sr.component_max_extent_m) + sr.shared_max_m) * 1000;
+    const auto within = [&](std::int64_t id) {
+        const auto* n = node_at(id); if (!n) return false;
+        const std::int64_t dx = std::max<std::int64_t>({x0 - n->position.x, n->position.x - x1, 0});
+        const std::int64_t dy = std::max<std::int64_t>({y0 - n->position.y, n->position.y - y1, 0});
+        return dx <= reach_mm && dy <= reach_mm && static_cast<double>(dx) * dx + static_cast<double>(dy) * dy <= static_cast<double>(reach_mm) * reach_mm;
+    };
+    // the components of every way (an anchored way's two ends may lie in two components), by index into plan.components
+    std::map<std::int64_t, std::vector<std::size_t>> of_way;
+    for (std::size_t i = 0; i < plan.components.size(); ++i) for (const auto w : plan.components[i].ways) of_way[w].push_back(i);
+    std::vector<char> taken(plan.components.size(), 0);
+    std::vector<std::size_t> stack;
+    for (const auto w : tile_ways) if (const auto it = of_way.find(w); it != of_way.end())
+        for (const auto i : it->second) if (!taken[i]) { taken[i] = 1; stack.push_back(i); }
+    while (!stack.empty()) {
+        const auto i = stack.back(); stack.pop_back();
+        for (const auto w : plan.components[i].ways) for (const auto j : of_way[w]) {
+            if (taken[j]) continue;
+            const auto& nodes = plan.components[j].nodes;
+            if (!std::any_of(nodes.begin(), nodes.end(), within)) continue;
+            taken[j] = 1; stack.push_back(j);
+        }
+    }
+    // the ways to complete: those of the taken components and those their shared intervals walked
+    std::set<std::int64_t> ways, linked;
+    for (std::size_t i = 0; i < plan.components.size(); ++i) if (taken[i]) {
+        ways.insert(plan.components[i].ways.begin(), plan.components[i].ways.end());
+        linked.insert(plan.components[i].nodes.begin(), plan.components[i].nodes.end());
+    }
+    for (const auto& si : plan.intervals) if (linked.count(si.node_id)) {
+        ways.insert(si.secondary_ways.begin(), si.secondary_ways.end());
+        ways.insert(si.primary_ways.begin(), si.primary_ways.end());
+    }
+    if (ways.empty()) return std::vector<InputTileRef>{};
+    RoadGraph sub;
+    std::set<std::int64_t> nodes;
+    for (const auto& way : g.ways) if (ways.count(way.osm_id)) nodes.insert(way.node_ids.begin(), way.node_ids.end());
+    for (const auto id : nodes) if (const auto* n = node_at(id)) sub.nodes.push_back(*n);
+    return road_context_dependencies(sub, zone, exclude);
 }
 
 } // namespace g2m

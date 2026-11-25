@@ -5,6 +5,9 @@
 #include "g2m/layer/road_geom_tile.h"
 #include "g2m/layer/road_lane_serving.h"
 #include "g2m/layer/road_lane_surface.h"
+#include "g2m/layer/terrain_layers.h"
+#include "g2m/core/hash.h"
+#include <set>
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
 #include <cmath>
@@ -50,6 +53,94 @@ Result<RoadGeomTile> build(const RoadGraph& world, bool lanes, bool plain = fals
     if (plain) return build_road_geom_tile(in->tile, *dem, limits, &in->context);
     RoadLaneSurfaceOptions options; options.enabled = lanes;
     return build_road_geom_tile(in->tile, *dem, limits, &in->context, builtin_road_rules_de(), {}, nullptr, {}, options);
+}
+// ---- D2: the deriver and its lane-surface ring walk ----
+InputTile input_tile(std::string layer, TileKey key, const TileBody& body, VerticalDatum datum = VerticalDatum::None) {
+    InputTile out; out.ref = {std::move(layer), key}; out.body = *encode_body(body);
+    TileHeader h; h.layer = out.ref.layer; h.layer_version = 1; h.key = key; h.datum = datum;
+    h.body_size = out.body.size(); h.body_hash = content_hash(out.body); out.header = h; return out;
+}
+// The server protocol (inputs_for, then additional_inputs_for until nothing new, then derive) over `world` with a flat DEM;
+// `graph_tiles` receives the roads.graph tiles the deriver asked for.
+RoadGeomTile derive_tile(const RoadGraph& world, const TileKey& target, bool lanes, std::vector<TileKey>* graph_tiles = nullptr) {
+    RoadGeomDeriver deriver(RoadGeomDeriverOptions{lanes});
+    std::vector<InputTile> inputs;
+    const auto resolve = [&](const InputTileRef& ref) {
+        if (ref.layer == kRoadGraphLayer) {
+            const auto g = select_road_graph_tile(world, ref.key); REQUIRE(g);
+            return input_tile(ref.layer, ref.key, *encode_road_graph(*g));
+        }
+        HeightTile t; t.key = ref.key; t.h.fill(25600);
+        return input_tile(ref.layer, ref.key, *encode_height_tile(t), VerticalDatum::DHHN2016);
+    };
+    for (const auto& ref : deriver.inputs_for(target)) inputs.push_back(resolve(ref));
+    const auto sort_inputs = [&] { std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) { return a.ref < b.ref; }); };
+    sort_inputs();
+    for (std::size_t stage = 0; stage < deriver.discovery_stages(); ++stage) {
+        const auto more = deriver.additional_inputs_for({target, 0, inputs}); REQUIRE(more);
+        std::size_t added = 0;
+        for (const auto& ref : *more) {
+            if (std::any_of(inputs.begin(), inputs.end(), [&](const auto& in) { return in.ref == ref; })) continue;
+            inputs.push_back(resolve(ref)); ++added;
+        }
+        sort_inputs();
+        if (added == 0) break;
+    }
+    if (graph_tiles) for (const auto& in : inputs) if (in.ref.layer == kRoadGraphLayer) graph_tiles->push_back(in.ref.key);
+    const auto result = deriver.derive({target, 0, inputs});
+    if (!result) FAIL(result.error().message);
+    const auto body = decode_body(result->body); REQUIRE(body);
+    auto tile = decode_road_geom(*body); REQUIRE(tile);
+    return *tile;
+}
+geom::PointMm at(double x, double y) { return geom::PointMm{std::llround(x * m), std::llround(y * m)}; }
+RoadGraph with_edges(RoadGraph g, std::vector<RoadGraphWay> ways) {
+    std::sort(g.nodes.begin(), g.nodes.end(), [](const auto& a, const auto& b) { return a.osm_id < b.osm_id; });
+    std::sort(ways.begin(), ways.end(), [](const auto& a, const auto& b) { return a.osm_id < b.osm_id; });
+    g.ways = std::move(ways);
+    for (const auto& w : g.ways) for (std::size_t i = 1; i < w.node_ids.size(); ++i)
+        g.edges.push_back({w.osm_id, static_cast<std::uint32_t>(i - 1), w.node_ids[i - 1], w.node_ids[i]});
+    return g;
+}
+// Tiles are 1024 m (level 2), y at 500 m. A 3-lane trunk forks at x = 1000 m (tile 0) into a 2-lane trunk (ways 10, 15) and a
+// 1-lane link (ways 12, 13, 10 m to the side) that merges back at x = 2300 m (tile 2), leaving with 3 lanes (way 21). The link
+// reaches its nose, so fork and merge are separate components and the link's way 12 is anchored between them. Tile 0's stage-1
+// context (the tiles of its ways' nodes) stops at tile 1, whose graph (128 m halo, to x = 2176 m) does not hold way 21: only the
+// ring walk (2 * component_max_extent_m + shared_max_m) brings tile 2.
+RoadGraph rejoin_graph() {
+    RoadGraph g;
+    g.nodes = {{1, at(900, 500)}, {2, at(1000, 500)}, {3, at(1600, 500)}, {5, at(1200, 490)}, {9, at(2100, 490)}, {6, at(2300, 500)},
+               {8, at(2450, 500)}};
+    return with_edges(std::move(g), {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(15, {3, 6}, oneway(2)),
+        way(12, {2, 5}, oneway(1, "trunk_link")), way(13, {5, 9, 6}, oneway(1, "trunk_link")), way(21, {6, 8}, oneway(3))});
+}
+// A 2-lane trunk (way 11) takes a 1-lane link (31) at x = 1000 m and runs on as the 3-lane trunk way 10 to x = 2100 m, where a
+// 1-lane link (32) leaves and the trunk goes on with 2 lanes (15). Way 10 is anchored: its start lies in the merge's component,
+// its end in the diverge's. `slow_diverge` (E7c): link 32 drifts off over 400 m, so the diverge's claim (and component extent)
+// is larger than the merge's.
+RoadGraph chain_graph(bool slow_diverge = false) {
+    RoadGraph g;
+    g.nodes = {{1, at(800, 500)}, {4, at(800, 488)}, {2, at(1000, 500)}, {3, at(2100, 500)},
+               {6, slow_diverge ? at(2500, 500) : at(2300, 500)}, {7, slow_diverge ? at(2500, 488) : at(2300, 488)}};
+    return with_edges(std::move(g), {way(11, {1, 2}, oneway(2)), way(31, {4, 2}, oneway(1, "trunk_link")), way(10, {2, 3}, oneway(3)),
+        way(15, {3, 6}, oneway(2)), way(32, {3, 7}, oneway(1, "trunk_link"))});
+}
+// A way's entries with their section-9 records, in tile order.
+std::vector<std::pair<RoadGeomEntry, std::optional<LaneSurfaceRecord>>> records_of(const RoadGeomTile& tile, std::int64_t way_id) {
+    std::vector<std::pair<RoadGeomEntry, std::optional<LaneSurfaceRecord>>> out;
+    for (std::size_t i = 0; i < tile.entries.size(); ++i)
+        if (tile.entries[i].way_id == way_id) out.emplace_back(tile.entries[i], tile.lane_surfaces.entries[i]);
+    return out;
+}
+// Two entries carry the same geometry: profile reference length, cross-section and decline state.
+bool same_entry(const RoadGeomEntry& x, const RoadGeomEntry& y) {
+    if (x.profile.has_value() != y.profile.has_value() || x.decline.has_value() != y.decline.has_value()) return false;
+    if (x.profile && x.profile->reference.length_m != y.profile->reference.length_m) return false;
+    return x.cross_section == y.cross_section;
+}
+const LaneComponentRecord* component_in(const RoadGeomTile& tile, std::int64_t id) {
+    for (const auto& c : tile.lane_surfaces.components) if (c.id == id) return &c;
+    return nullptr;
 }
 } // namespace
 
@@ -126,4 +217,155 @@ TEST_CASE("SV2 a solved way's entries are its whole-way solve cut at the stretch
     CHECK(back->lane_surfaces == tile->lane_surfaces);
     const auto again = encode_road_geom(*back); REQUIRE(again);
     CHECK(*again == *body);
+}
+
+TEST_CASE("E7 the same way from two tiles gives identical bytes: the ring walk fetches the component's far tile", "[layer][roads][lane_surface]") {
+    const auto world = rejoin_graph();
+    const TileKey t0{zone, 2, 0, 0}, t1{zone, 2, 1, 0}, t2{zone, 2, 2, 0};
+    // off: the deriver is as before
+    CHECK(RoadGeomDeriver{}.discovery_stages() == 24);
+    CHECK(RoadGeomDeriver(RoadGeomDeriverOptions{true}).discovery_stages() == 48);
+    CHECK(road_geom_config_text() == road_geom_config_text(RoadGeomDeriverOptions{false}));
+    CHECK(road_geom_config_text(RoadGeomDeriverOptions{true}) != road_geom_config_text());
+    std::vector<TileKey> read_off, read_on;
+    const auto off = derive_tile(world, t0, false, &read_off);
+    CHECK(off.encoding < kRoadGeomEncodingLaneSurfaces);
+    CHECK(read_off == std::vector<TileKey>{t0, t1});
+    // on: ways 10 and 12 lie in tiles 0 and 1; tile 1's stage-1 context already reaches tile 2, tile 0's needs the walk
+    const auto a = derive_tile(world, t0, true, &read_on), b = derive_tile(world, t1, true);
+    CHECK(read_on == std::vector<TileKey>{t0, t1, t2});
+    REQUIRE(a.encoding == kRoadGeomEncodingLaneSurfaces);
+    std::size_t solved = 0;
+    for (const std::int64_t id : {10, 12}) {
+        CAPTURE(id);
+        const auto ra = records_of(a, id), rb = records_of(b, id);
+        REQUIRE_FALSE(ra.empty());
+        REQUIRE(ra.size() == rb.size());
+        for (std::size_t i = 0; i < ra.size(); ++i) {
+            CAPTURE(i);
+            CHECK(same_entry(ra[i].first, rb[i].first));
+            CHECK(ra[i].second == rb[i].second);
+            if (!ra[i].second) continue;
+            ++solved;
+            for (const auto c : ra[i].second->components) {
+                const auto* ca = component_in(a, c); const auto* cb = component_in(b, c);
+                REQUIRE(ca); REQUIRE(cb); CHECK(*ca == *cb);
+            }
+        }
+    }
+    CHECK(solved >= 2);
+}
+
+TEST_CASE("E7b an anchored way in two solved components: both sides' parts, one marking run across the split", "[layer][roads][lane_surface]") {
+    const auto world = chain_graph();
+    const auto builder = RoadReferenceBuilder::make(world); REQUIRE(builder);
+    const auto served = solve_lane_surfaces(*builder, builtin_road_rules_de()); REQUIRE(served);
+    const auto* sw = served->find(10); REQUIRE(sw);
+    REQUIRE(sw->components.size() == 2);
+    CHECK(served->two_component_ways >= 1);
+    CHECK(served->split_disagreements.empty());
+    // the components themselves, solved as solve_lane_surfaces does
+    const auto& sr = builtin_surface_plan_rules_de(); const auto& pr = builtin_lane_profile_rules_de();
+    const auto plan = plan_road_surfaces(*builder, builtin_road_rules_de(), builtin_lane_graph_rules_de(), sr);
+    LaneProfileSolver solver(*builder, builtin_road_rules_de(), builtin_lane_graph_rules_de(), sr, pr, plan);
+    const auto mp = solve_components(solver, plan, sr, pr);
+    const auto profile_in = [&](std::int64_t comp) -> const WayProfile* {
+        for (std::size_t i = 0; i < mp.components.size(); ++i) if (mp.components[i].id == comp)
+            for (const auto& w : mp.profiles[i].ways) if (w.way_id == 10) return &w;
+        return nullptr;
+    };
+    const auto nodes_of = [&](std::int64_t comp) {
+        for (const auto& c : mp.components) if (c.id == comp) return c.nodes;
+        return std::vector<std::int64_t>{};
+    };
+    const auto* pa = profile_in(sw->components[0]); const auto* pb = profile_in(sw->components[1]);
+    REQUIRE(pa); REQUIRE(pb);
+    // in way direction: the start side holds the way's first node (2), the end side its last (3)
+    const auto na = nodes_of(sw->components[0]), nb = nodes_of(sw->components[1]);
+    CHECK(std::binary_search(na.begin(), na.end(), 2));
+    CHECK(std::binary_search(nb.begin(), nb.end(), 3));
+    // disjoint ownership: every live part of the start side lies before every live part of the end side, so the start side's
+    // support, the anchor gap and the end side's support tile [0, L], no station owned twice
+    const double L = sw->profile.length_m;
+    double a_hi = 0, b_lo = L, lo = 0, hi = 0;
+    std::size_t a_parts = 0, b_parts = 0;
+    const auto each = [&](const WayProfile& p, const auto& fn) {
+        for (const auto& q : p.offset) if (profile_part_support(q, p.length_m, lo, hi)) fn(lo, hi);
+        for (const auto& band : p.width) for (const auto& q : band) if (profile_part_support(q, p.length_m, lo, hi)) fn(lo, hi);
+    };
+    each(*pa, [&](double, double h) { a_hi = std::max(a_hi, h); ++a_parts; });
+    each(*pb, [&](double l, double) { b_lo = std::min(b_lo, l); ++b_parts; });
+    CHECK(a_parts + b_parts >= 1);
+    CAPTURE(a_hi, b_lo, L);
+    CHECK(a_hi <= b_lo);
+    CHECK(0.0 <= a_hi); CHECK(b_lo <= L);
+    // the served profile is the sum of both sides' parts
+    CHECK(sw->profile.offset.size() == pa->offset.size() + pb->offset.size());
+    for (double s = 0; s <= L; s += 1.0) CHECK(std::abs(sw->profile.offset_m(s) - (pa->offset_m(s) + pb->offset_m(s))) < 1e-12);
+    // open intervals: each belongs to one side, the start side's before the end side's
+    double oa_hi = 0, ob_lo = L;
+    for (const auto& o : sw->open) {
+        bool in_a = true, in_b = true;
+        for (const auto n : o.nodes) { in_a = in_a && std::binary_search(na.begin(), na.end(), n); in_b = in_b && std::binary_search(nb.begin(), nb.end(), n); }
+        CHECK(in_a != in_b);
+        if (in_a) oa_hi = std::max(oa_hi, o.to_m); else ob_lo = std::min(ob_lo, o.from_m);
+    }
+    CHECK(oa_hi <= ob_lo);
+    // markings: one run across the split wherever both sides agree there (no restart, no zero-length piece)
+    REQUIRE(sw->split_mm > 0);
+    REQUIRE(sw->split_mm < std::llround(L * 1000.0));
+    for (const auto& bm : sw->boundaries) {
+        CAPTURE(bm.boundary);
+        REQUIRE_FALSE(bm.runs.empty());
+        CHECK(bm.runs.front().from_mm == 0);
+        CHECK(bm.runs.back().to_mm == std::llround(L * 1000.0));
+        for (std::size_t i = 0; i < bm.runs.size(); ++i) {
+            CHECK(bm.runs[i].to_mm > bm.runs[i].from_mm);
+            if (i > 0) { CHECK(bm.runs[i].from_mm == bm.runs[i - 1].to_mm); CHECK(bm.runs[i].kind != bm.runs[i - 1].kind); }
+        }
+        // the split is interior to a run when both sides classify it alike (the free middle of the anchored way)
+        bool across = false;
+        for (const auto& r : bm.runs) across = across || (r.from_mm < sw->split_mm && sw->split_mm < r.to_mm);
+        CHECK(across);
+    }
+    // the deriver: tiles 1 and 2 both hold way 10 and serve it identically, listing both components in way direction
+    const auto a = derive_tile(world, TileKey{zone, 2, 1, 0}, true), b = derive_tile(world, TileKey{zone, 2, 2, 0}, true);
+    const auto ra = records_of(a, 10), rb = records_of(b, 10);
+    REQUIRE_FALSE(ra.empty());
+    REQUIRE(ra.size() == rb.size());
+    for (std::size_t i = 0; i < ra.size(); ++i) {
+        CHECK(same_entry(ra[i].first, rb[i].first));
+        CHECK(ra[i].second == rb[i].second);
+        if (ra[i].second) CHECK(ra[i].second->components == sw->components);
+    }
+}
+
+TEST_CASE("E7c one solved and one fallback component: the record lists the solved one, the fallback end is served as before", "[layer][roads][lane_surface]") {
+    // the slow diverge's component (extent 314 m) exceeds a test bound of 250 m and falls back (OverExtent); the merge's (172 m) is
+    // solved. Only the extent bound differs from the shipped rules.
+    const auto world = chain_graph(true);
+    const auto builder = RoadReferenceBuilder::make(world); REQUIRE(builder);
+    auto sr = builtin_surface_plan_rules_de();
+    sr.component_max_extent_m = 250;
+    LaneSurfaceRules rules; rules.surface = &sr;
+    const auto served = solve_lane_surfaces(*builder, builtin_road_rules_de(), rules); REQUIRE(served);
+    const auto all = served->components_of(10);
+    REQUIRE(all.size() == 2);
+    std::size_t fallbacks = 0;
+    for (const auto c : all) { const auto* rec = served->component(c); REQUIRE(rec); if (rec->fallback != ProfileFallback::None) ++fallbacks; }
+    CHECK(fallbacks == 1);
+    CHECK(served->two_component_ways == 0);
+    const auto* sw = served->find(10); REQUIRE(sw);
+    REQUIRE(sw->components.size() == 1);
+    CHECK(served->component(sw->components[0])->fallback == ProfileFallback::None);
+    CHECK(sw->split_mm == -1);
+    // the fallback side adds nothing: the served way equals the solved component's own profile of it
+    const auto& pr = builtin_lane_profile_rules_de();
+    const auto plan = plan_road_surfaces(*builder, builtin_road_rules_de(), builtin_lane_graph_rules_de(), sr);
+    LaneProfileSolver solver(*builder, builtin_road_rules_de(), builtin_lane_graph_rules_de(), sr, pr, plan);
+    const auto mp = solve_components(solver, plan, sr, pr);
+    std::size_t compared = 0;
+    for (std::size_t i = 0; i < mp.components.size(); ++i) if (mp.components[i].id == sw->components[0])
+        for (const auto& w : mp.profiles[i].ways) if (w.way_id == 10) { CHECK(w == sw->profile); ++compared; }
+    CHECK(compared == 1);
 }

@@ -1,5 +1,6 @@
 #include "g2m/layer/road_geom_tile.h"
 #include "g2m/layer/road_dem_dependencies.h"
+#include "g2m/layer/road_lane_serving.h"
 #include "g2m/layer/road_underpass.h"
 #include "g2m/layer/terrain_layers.h"
 #include "g2m/core/hash.h"
@@ -69,8 +70,11 @@ Result<std::optional<std::vector<InputTileRef>>> bridge_dependencies(const RoadG
 // the context (decoded from `inputs` when resolved) and the walk runs again, until a round names no new graph tile. Absent
 // from `inputs` = the caller must resolve it first (complete = false, the refs so far are returned, a later stage repeats).
 // A pure function of (tile, inputs) once complete: the closure is the component, whatever tile asks.
-Result<std::vector<InputTileRef>> component_dependencies(const RoadGraphTile& graph, geo::UtmZone zone, std::span<const InputTile> inputs,
-    std::span<const InputTileRef> stage_one_context, bool* complete) {
+// `step_of` is one round over the context known so far: road_component_dependencies (tunnels, 7a-2) or lane_surface_dependencies
+// (R5 D2, the lane-surface ring).
+template <class Step>
+Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& graph, std::span<const InputTile> inputs,
+    std::span<const InputTileRef> stage_one_context, bool* complete, const Step& step_of, const char* what) {
     std::set<InputTileRef> known(stage_one_context.begin(), stage_one_context.end());
     std::vector<RoadGraphTile> tiles;
     for (const auto& ref : stage_one_context) {
@@ -87,7 +91,7 @@ Result<std::vector<InputTileRef>> component_dependencies(const RoadGraphTile& gr
         std::vector<const RoadGraph*> graphs{&graph.graph};
         for (const auto& tile : tiles) graphs.push_back(&tile.graph);
         const auto context = merge_road_graphs(graphs); if (!context) return context.error();
-        auto step = road_component_dependencies(graph.graph, *context, zone, &graph.key); if (!step) return step.error();
+        auto step = step_of(*context); if (!step) return step.error();
         refs = std::move(*step);
         bool progress = false, missing = false;
         for (const auto& ref : refs) {
@@ -103,7 +107,18 @@ Result<std::vector<InputTileRef>> component_dependencies(const RoadGraphTile& gr
         if (missing) { *complete = false; return refs; }
         if (!progress) return refs;
     }
-    return make_error(ErrorCode::LimitExceeded, "roads.geom: tunnel component closure did not converge");
+    return make_error(ErrorCode::LimitExceeded, std::string("roads.geom: ") + what + " closure did not converge");
+}
+Result<std::vector<InputTileRef>> component_dependencies(const RoadGraphTile& graph, geo::UtmZone zone, std::span<const InputTile> inputs,
+    std::span<const InputTileRef> stage_one_context, bool* complete) {
+    return closure_dependencies(graph, inputs, stage_one_context, complete,
+        [&](const RoadGraph& context) { return road_component_dependencies(graph.graph, context, zone, &graph.key); }, "tunnel component");
+}
+Result<std::vector<InputTileRef>> lane_dependencies(const RoadGraphTile& graph, geo::UtmZone zone, std::span<const InputTile> inputs,
+    std::span<const InputTileRef> stage_context, bool* complete) {
+    return closure_dependencies(graph, inputs, stage_context, complete,
+        [&](const RoadGraph& context) { return lane_surface_dependencies(graph.graph, context, zone, builtin_road_rules_de(), {}, &graph.key); },
+        "lane surface");
 }
 // The roads.graph tiles holding every way that crosses a segment of the tile's ways (D57, underpass decks); empty with
 // the rules' underpass block off. Part of stage 1.
@@ -114,7 +129,7 @@ Result<std::vector<InputTileRef>> crossing_dependencies(const RoadGraphTile& gra
 // Stage 1 plus, once the context is resolved, stage 2: sorted and unique. `crossings_out` (optional) receives the
 // crossing tiles (D57), which are part of the set but never of the stretch context.
 Result<std::vector<InputTileRef>> all_dependencies(const RoadGraphTile& graph, geo::UtmZone zone, std::span<const InputTile> inputs,
-    bool* complete = nullptr, std::vector<InputTileRef>* context_out = nullptr, std::vector<InputTileRef>* crossings_out = nullptr) {
+    bool lanes, bool* complete = nullptr, std::vector<InputTileRef>* context_out = nullptr, std::vector<InputTileRef>* crossings_out = nullptr) {
     auto deps = dependencies(graph, zone); if (!deps) return deps.error();
     const auto bridges = bridge_dependencies(graph, zone, inputs); if (!bridges) return bridges.error();
     bool is_complete = bridges->has_value();
@@ -126,6 +141,12 @@ Result<std::vector<InputTileRef>> all_dependencies(const RoadGraphTile& graph, g
         const auto stage = *deps;
         const auto components = component_dependencies(graph, zone, inputs, stage, &is_complete); if (!components) return components.error();
         deps->insert(deps->end(), components->begin(), components->end());
+        std::sort(deps->begin(), deps->end()); deps->erase(std::unique(deps->begin(), deps->end()), deps->end());
+    }
+    if (is_complete && lanes) {   // R5 D2: the lane-surface ring, after the tunnel walk
+        const auto stage = *deps;
+        const auto ring = lane_dependencies(graph, zone, inputs, stage, &is_complete); if (!ring) return ring.error();
+        deps->insert(deps->end(), ring->begin(), ring->end());
         std::sort(deps->begin(), deps->end()); deps->erase(std::unique(deps->begin(), deps->end()), deps->end());
     }
     if (complete) *complete = is_complete;
@@ -142,13 +163,14 @@ LayerDesc road_geom_desc() {
         {std::string(kRoadGraphLayer), std::string(kElevBaseLayer)}, "complete parametric road profiles and explicit declined stretches"};
 }
 namespace {
+std::string hex_of(const ContentHash& h) { return to_hex(std::span<const std::uint8_t>(h.data(), h.size())); }
 // An option value in the config text: integral values as integers, anything else with 17 significant digits.
 std::string option_value(double v) {
     if (v > -1e15 && v < 1e15 && static_cast<double>(static_cast<long long>(v)) == v) return std::to_string(static_cast<long long>(v));
     char buf[64]; std::snprintf(buf, sizeof buf, "%.17g", v); return buf;
 }
 }
-std::string road_geom_config_text() {
+std::string road_geom_config_text(const RoadGeomDeriverOptions& options) {
     // xs=1: the cross-section and feature sections (P1); enc=9: junctions, furniture and provenance (P2 slice 8) with
     // tunnel floors (D47) and underpass decks (D56). The
     // rules hash ties a release to the exact de.json bytes (junction and furniture blocks included); every value of the
@@ -198,21 +220,26 @@ std::string road_geom_config_text() {
         // ROADS-14: at a landed lane-add node the through pair's residual counts the added lanes at full width (gap-checked).
         " landed-align=ROADS-14"
         // ROADS-16: a landing's centre correction on a stretch whose ramps are scaled uses the served lengths (gap-checked).
-        " landed-centre=ROADS-16";
+        " landed-centre=ROADS-16"
+        // R5: lane surfaces (encoding 11) with the lane rule files' bytes (lane graph + surface plan + profile block, marking table,
+        // section-9 limits) and the ring walk to 2 * component_max_extent_m + shared_max_m.
+        + (options.lane_surfaces ? " lane-surfaces=R5 lane-graph=" + hex_of(builtin_lane_graph_rules_de().content_sha256) +
+            " markings=" + hex_of(builtin_marking_table_de().content_sha256) +
+            " lane-limits=" + hex_of(builtin_lane_surface_limits_de().content_sha256) + " lane-ring=R5D2" : std::string());
 }
-ContentHash RoadGeomDeriver::config_hash() const { return Sha256::of(road_geom_config_text()); }
+ContentHash RoadGeomDeriver::config_hash() const { return Sha256::of(road_geom_config_text(options_)); }
 std::vector<InputTileRef> RoadGeomDeriver::inputs_for(const TileKey& target) const {
     if (!target.valid() || target.level != 2) return {}; return {{std::string(kRoadGraphLayer), target}};
 }
 Result<std::vector<InputTileRef>> RoadGeomDeriver::additional_inputs_for(const DeriveRequest& request) const {
     const auto graph = graph_input(request); if (!graph) return graph.error();
-    return all_dependencies(*graph, request.target.zone, request.inputs);
+    return all_dependencies(*graph, request.target.zone, request.inputs, options_.lane_surfaces);
 }
 Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const {
     const auto graph = graph_input(request); if (!graph) return graph.error();
     bool complete = false;
     std::vector<InputTileRef> context_refs, crossing_refs;
-    auto expected = all_dependencies(*graph, request.target.zone, request.inputs, &complete, &context_refs, &crossing_refs);
+    auto expected = all_dependencies(*graph, request.target.zone, request.inputs, options_.lane_surfaces, &complete, &context_refs, &crossing_refs);
     if (!expected) return expected.error();
     if (!complete) return make_error(ErrorCode::InvalidArgument, "roads.geom: incomplete dependency set");
     expected->push_back({std::string(kRoadGraphLayer), request.target}); std::sort(expected->begin(), expected->end());
@@ -271,8 +298,9 @@ Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const
     std::vector<const HeightTile*> views; for (const auto& height : heights) views.push_back(&height);
     const auto dem = RoadDemSampler::make(views); if (!dem) return dem.error();
     RoadProfileLimits limits; limits.reference.allow_curvature_exceptions = true;
+    RoadLaneSurfaceOptions lanes; lanes.enabled = options_.lane_surfaces;
     const auto geometry = build_road_geom_tile(*graph, *dem, limits, &*context, builtin_road_rules_de(), served_road_completion_options(),
-        nullptr, underpass);
+        nullptr, underpass, lanes);
     if (!geometry) return geometry.error();
     const auto body = encode_road_geom(*geometry); if (!body) return body.error();
     auto encoded = encode_body(*body); if (!encoded) return encoded.error();

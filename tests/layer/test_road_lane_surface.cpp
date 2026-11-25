@@ -52,7 +52,7 @@ LaneSurfaceSection section_for(const RoadGeomTile& tile) {
     const auto shapes = lane_surface_shapes(tile);
     REQUIRE(shapes[0].bands >= 3); REQUIRE(shapes[1].bands == 0);
     const auto len = shapes[0].length_mm;
-    LaneSurfaceRecord r; r.component = 7;
+    LaneSurfaceRecord r; r.components = {7};
     r.offset = {hermite_part(1), step_part(2, {{len - 20000, 0}, {len + 4000, -350}})};   // the last knot brackets the entry end
     r.width.resize(shapes[0].bands);
     r.width[1] = {step_part(1, {{-2000, -3500}, {60000, 0}}, true)};   // the first knot brackets the entry start
@@ -164,8 +164,12 @@ TEST_CASE("LS3 section 9 rejects every malformed record", "[layer][roads][lane_s
     rejects("open intervals overlap", [](LaneSurfaceSection& s, std::int64_t len) { s.entries[0]->open[2].from_mm = 11000; (void)len; });
     rejects("open side order", [](LaneSurfaceSection& s, std::int64_t) { std::swap(s.entries[0]->open[0], s.entries[0]->open[1]); });
     rejects("open without node", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->open[0].nodes.clear(); });
-    rejects("record of a fallback component", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->component = 3; });
-    rejects("component not listed", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->component = 8; });
+    rejects("record of a fallback component", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->components = {3}; });
+    rejects("component not listed", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->components = {8}; });
+    rejects("no record component", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->components.clear(); });
+    rejects("record component repeated", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->components = {7, 7}; });
+    rejects("three record components", [](LaneSurfaceSection& s, std::int64_t) {
+        s.components.push_back({9, ProfileFallback::None}); s.components.push_back({11, ProfileFallback::None}); s.entries[0]->components = {7, 9, 11}; });
     rejects("component order", [](LaneSurfaceSection& s, std::int64_t) { std::swap(s.components[0], s.components[1]); });
     rejects("record on a declined entry", [](LaneSurfaceSection& s, std::int64_t) { s.entries[1] = s.entries[0]; });
     rejects("entry count", [](LaneSurfaceSection& s, std::int64_t) { s.entries.pop_back(); });
@@ -203,7 +207,7 @@ TEST_CASE("LS6 every format bound and quantisation step comes from the limits da
     const auto& L = builtin_lane_surface_limits_de();
     CHECK(L.max_knots == 128);
     CHECK(L.max_parts == 64); CHECK(L.max_open == 64); CHECK(L.max_open_nodes == 16); CHECK(L.max_boundaries == 64);
-    CHECK(L.max_runs == 1024); CHECK(L.max_gore_points == 512);
+    CHECK(L.max_runs == 1024); CHECK(L.max_gore_points == 512); CHECK(L.max_record_components == 2);
     CHECK(L.max_value_mm == 100000); CHECK(L.max_length_mm == 100000000);
     CHECK(L.station_step_mm == 1); CHECK(L.value_step_mm == 1); CHECK(L.slope_step_nm_per_m == 1);
 

@@ -845,6 +845,20 @@ Evolution of the entry, not a new product:
   until the ring walk (D2) widens the context. Tests: test_road_lane_serving.cpp SV1 (off = before, on without links = only
   the encoding differs), SV2 (records equal the whole-way solve within 1.5 mm at every metre, round trip);
   test_road_lane_surface.cpp LS3 bracketing-knot rejections.
+- **R5 D2 (ring walk, two-component ways):** `RoadGeomDeriverOptions::lane_surfaces` switches the deriver to encoding 11 (off:
+  deriver, config text and tiles as before, 24 discovery stages; on: 48, and the config text adds the lane rule files' hashes).
+  After the tunnel walk, `lane_surface_dependencies` adds every roads.graph tile within 2 x `component_max_extent_m` +
+  `shared_max_m` (1500 + 400 m) of the bbox of the tile ways' nodes, repeated until a round adds nothing: a component's claimed
+  geometry fits the extent bound, so two rounds of that reach cover every component touching the tile, plus the shared-interval
+  search. An anchored way whose ends lie in two solved components is served by both (ROADS ruling D2, 2026-11-25; decision
+  record in `docs/formats/road_geom.md` section 9): the union of parts and open intervals (disjoint after the merge rounds), the
+  start side's marking runs up to the midpoint of the anchor gap and the end side's after it (one run across where they agree),
+  component ids in way direction, at most `max_record_components` (2, limits data). A solved + fallback pair lists the solved
+  side only. Disagreements inside the anchor gap are counted (census `MKSPLIT`, gate 0). Tests: test_road_lane_serving.cpp E7
+  (two tiles serve the shared ways byte-identically; tile 0 fetches tile 2 only with the walk: the recorded sabotage, walk off,
+  fails here), E7b (two solved components: disjoint parts, summed profile, one run across the split, two tiles agree), E7c
+  (solved + fallback); test_road_lane_surface.cpp component-count rejections. On synthetic graphs a component's parts are local
+  to its junctions, so a far tile did not change tile 0's bytes in any variant tried; the walk is a guarantee by construction.
 
 ### 2.8 Known R3 limitations (parked by ROADS, 2026-11-24)
 

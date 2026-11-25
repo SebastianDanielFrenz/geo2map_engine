@@ -59,6 +59,7 @@
     "max_open_nodes":   { "value": 16,     "source": "[assumed] ROADS R5 addition a: nodes per open interval (merged intervals list every node that opened them)" },
     "max_boundaries":   { "value": 64,     "source": "[assumed] ROADS R5 addition a: marked interior boundaries per section-9 entry, lane_graph.max_lanes_per_side on both sides" },
     "max_runs":         { "value": 1024,   "source": "[assumed] ROADS R5 addition a: marking runs per boundary (the R4 census has fewer than 20 on any boundary)" },
+    "max_record_components": { "value": 2, "source": "[assumed] ROADS ruling D2 (2026-11-25): solved components per section-9 record; a way has two ends and anchors exist only at way ends, so a way lies in at most two components" },
     "max_gore_points":  { "value": 512,    "source": "[assumed] ROADS R5 addition a: vertices per gore polygon (1 m samples on both facing edges up to the open end)" },
     "max_value_mm":     { "value": 100000, "source": "[assumed] ROADS R5 addition a: |knot value| of an offset or width part, 100 m" },
     "max_length_mm":    { "value": 100000000, "source": "[assumed] ROADS R5 addition a: an entry's length, a knot station delta, a run, a gore's widest, 100 km = the reference fitter's max_length_m" },

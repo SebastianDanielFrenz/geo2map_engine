@@ -293,11 +293,17 @@ Result<void> validate_road_geom_tile(const RoadGeomTile& tile);
 Result<TileBody> encode_road_geom(const RoadGeomTile& tile);
 Result<RoadGeomTile> decode_road_geom(const TileBody& body);
 LayerDesc road_geom_desc();
-// The text RoadGeomDeriver hashes into its config hash (design 9.3).
-std::string road_geom_config_text();
+// The deriver's switches. lane_surfaces (street fidelity P3 phase R5): the lane-surface ring walk (lane_surface_dependencies,
+// one discovery stage per round after the tunnel walk) and build_road_geom_tile's lane-surface pass with the built-in rule
+// sets (encoding 11). Off: the deriver, its config text and every tile are exactly as before.
+struct RoadGeomDeriverOptions {
+    bool lane_surfaces = false;
+};
+// The text RoadGeomDeriver hashes into its config hash (design 9.3); with lane_surfaces it adds the lane rule files' hashes.
+std::string road_geom_config_text(const RoadGeomDeriverOptions& options = {});
 class RoadGeomDeriver final : public IDeriver {
 public:
-    RoadGeomDeriver() : desc_(road_geom_desc()) {}
+    explicit RoadGeomDeriver(RoadGeomDeriverOptions options = {}) : desc_(road_geom_desc()), options_(options) {}
     const LayerDesc& output() const override { return desc_; }
     ContentHash config_hash() const override;
     std::span<const std::string> coverage_inputs() const override { return std::span<const std::string>(desc_.inputs).first(1); }
@@ -305,9 +311,11 @@ public:
     Result<std::vector<InputTileRef>> additional_inputs_for(const DeriveRequest& request) const override;
     // Up to 24 stages: the stretch context first (D35), then the far ends of the bridges incident to the tile's nodes, then one stage per
     // ring of roads.graph tiles the tile's tunnel components reach (7a-2, road_component_dependencies); a tile with no tunnel stops at 2.
-    std::size_t discovery_stages() const override { return 24; }
+    // With lane_surfaces, 24 more for the lane-surface walk's rounds.
+    std::size_t discovery_stages() const override { return options_.lane_surfaces ? 48 : 24; }
     Result<DeriveResult> derive(const DeriveRequest& request) const override;
 private:
     LayerDesc desc_;
+    RoadGeomDeriverOptions options_;
 };
 }

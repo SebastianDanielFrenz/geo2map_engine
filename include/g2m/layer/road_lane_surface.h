@@ -28,6 +28,7 @@ struct LaneSurfaceLimits {
     std::int32_t max_boundaries = 0;       // marked boundaries per entry
     std::int32_t max_runs = 0;             // runs per boundary
     std::int32_t max_gore_points = 0;      // vertices per gore polygon
+    std::int32_t max_record_components = 0;   // solved components per record (an anchored way's two ends)
     std::int64_t max_value_mm = 0;         // |knot value|
     std::int64_t max_length_mm = 0;        // an entry's length, a station delta, a run, a gore's widest
     std::int64_t station_step_mm = 0;      // quantisation of stations (and open-interval / run ends)
@@ -70,7 +71,9 @@ struct LaneBoundaryRecord {
     friend bool operator==(const LaneBoundaryRecord&, const LaneBoundaryRecord&) = default;
 };
 struct LaneSurfaceRecord {
-    std::int64_t component = 0;                        // listed in LaneSurfaceSection::components with fallback None
+    // 1..max_record_components, distinct, each listed in LaneSurfaceSection::components with fallback None; in way direction (the
+    // component of the way's start side first), never sorted by id
+    std::vector<std::int64_t> components;
     std::vector<LanePartRecord> offset;                // c(s), positive left of the reference
     std::vector<std::vector<LanePartRecord>> width;    // per band of the entry's cross-section: the width delta
     std::vector<LaneOpenRecord> open;                  // ascending (left, from_mm); non-overlapping per side

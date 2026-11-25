@@ -216,8 +216,15 @@ Encoding 11 (street fidelity P3 layer 5, phase R5, design
 `docs/street_fidelity/p3_lane_surface_design.md` 2.7, vault G2M-037) is encoding
 10 plus section 9. Sections 1-8 are byte-identical to encoding 10's. The decoder
 requires exactly sections 1 to 9 for encoding 11. Encoding 10 and older reject
-a tile with lane surfaces, and an encoding-10 decoder rejects 11. As of R5 part 1
-only the codec exists: the deriver still writes 10 (goldens unchanged).
+a tile with lane surfaces, and an encoding-10 decoder rejects 11. The deriver
+writes 11 only with `RoadGeomDeriverOptions::lane_surfaces` (off by default; with
+it off the deriver, its config text and every tile are as before, so the
+encoding-10 goldens are unchanged). With it on, the deriver also walks the
+lane-surface ring (`lane_surface_dependencies`, after the tunnel walk, 24 more
+discovery stages): every roads.graph tile within 2 x `component_max_extent_m` +
+`shared_max_m` (1500 + 400 m) of the tile ways' nodes, round after round until
+nothing new, so every tile holding a way sees that way's whole components and
+writes the same bytes for it.
 
 All values are integers: stations, values and lengths in mm, Hermite slopes in
 nm/m. The solver truncates its slopes to 1e-9 m/m, so the slopes are stored
@@ -240,7 +247,9 @@ Layout:
   - 0: no record. Section 3's cross-section serves the entry (a fallback
     component, or a way with no linked end).
   - 1: a lane-profile record:
-    - `svarint component`;
+    - `varint component_count`, then that many `svarint` component ids, in way
+      direction (the component holding the way's start side first), never
+      sorted by id;
     - the offset parts;
     - the width parts of each band of the entry's section-3 cross-section;
     - `varint open_count`, then per open interval: `u8 side` (1 left),
@@ -280,14 +289,53 @@ Validation (hard errors, `tests/layer/test_road_lane_surface.cpp` LS3, LS6, LS7)
   - at most `max_boundaries` (64), interior (1..bands-1), ascending and unique;
   - 1..`max_runs` (1024) runs: length > 0 and on the grid, a valid kind, neighbours differ, lengths sum to the
     entry's length in mm.
-- Components: a record's component is listed with fallback 0; the component
-  list is ascending and unique.
+- Components: a record lists 1..`max_record_components` (2) components, distinct,
+  each listed with fallback 0; the section's component list is ascending and
+  unique.
 - Gores: 3..`max_gore_points` (512) vertices, 0 <= widest <= `max_length_mm`, ascending and unique by (node,
   secondary way).
 - The section has no trailing bytes.
 
 `lane_part_function` evaluates a stored part as the solver's `KnotFunction`, and
 `lane_part_record` converts a solved part.
+
+### A way in two solved components (ROADS ruling D2, 2026-11-25)
+
+An anchored way (length > start claim + end claim) has its two ends in two
+components (design 2.5). When both are solved, its record serves both:
+- **Parts and open intervals**: the union of both components' parts and open
+  intervals. After the merge rounds the two sides' parts live on disjoint
+  stations (the start side's support, the anchor gap, the end side's support
+  tile [0, L]), so the summed profile equals each component's solve on its own
+  side. Tested in `test_road_lane_serving.cpp` E7b.
+- **Markings**: each component classifies the whole way. The split lies at
+  start.claim + (L - start.claim - end.claim) / 2 (polyline metres scaled to the
+  fit length); the start side's runs serve [0, split], the end side's
+  [split, L], and a station exactly on the split belongs to the start side.
+  Where both sides give the same kind at the split, the run continues across it
+  as one run. Where they differ inside the anchor gap, the length is counted as a
+  split disagreement (census row `MKSPLIT`, by class `MKSPLITC`, worst ways
+  `MKSPLITX`; gate: 0).
+- **One solved, one fallback**: the record lists the solved component only; the
+  fallback end adds nothing and is served as before (E7c).
+- **Component ids** in the record are written in way direction. The bound
+  `max_record_components` (2) is limits data: a way has two ends and anchors
+  exist only at way ends.
+
+Decision record. Chosen: one record per entry listing both components, with the
+summed parts and a midpoint marking split. Alternatives:
+- *A single owning component per way* (the start or the larger side): one id per
+  record and no split, but the other side's parts are dropped, so the served
+  profile is wrong on one side of every anchored way. Rejected.
+- *Two records per entry*, one per component: each side exact on its own, but the
+  client must sum them and pick markings, doubling the decoder's work and the
+  section's size for the common case. Rejected.
+- *Merging the two components at serving time* into one solve: no split at all,
+  but it breaks the component bounds (extent, way count) the solver is sized
+  for, and a tile's bytes would depend on a larger context. Rejected by ROADS.
+The chosen form keeps every component's solve unchanged, needs one extra count
+byte per record, and keeps the marking choice local to the anchor gap, where the
+solver puts no parts.
 
 ## Junction, furniture and provenance validation (encoding 7)
 

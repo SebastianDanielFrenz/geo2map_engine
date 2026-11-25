@@ -54,6 +54,10 @@
 //      MKFE way boundary   (ROADS ruling 2: up to 10 examples)
 //      MKBULGE pre_nose_bulges max_gap_m, MKBX component node secondary_way station gap (the 10 largest; ROADS gore-start
 //      ruling: a landing gap above overlap_tol before its monotone opening, an R3 solve defect); --markings: PB per bulge
+//      MKSPLIT two_component_ways disagreeing_ways metres   (R5 D2, ROADS ruling 2026-11-25: an anchored way in two solved
+//      components; its marking runs switch from the start side's classification to the end side's at the split; a disagreement is
+//      the length inside the anchor gap where the two sides classify a boundary differently; gate: 0)
+//      MKSPLITC highway ways metres   (by class)   MKSPLITX way highway boundaries metres   (the three worst ways)
 //   --geom-out also writes M way boundary from_m to_m kind (the views colour the boundary between the two stations)
 //   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length free_ov shared_pair (V2)
 //      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
@@ -81,6 +85,7 @@
 #include "g2m/layer/road_graph_tile.h"
 #include "g2m/layer/road_lane_graph.h"
 #include "g2m/layer/road_lane_profile.h"
+#include "g2m/layer/road_lane_serving.h"
 #include "g2m/layer/road_reference.h"
 #include "g2m/layer/road_rules.h"
 #include "g2m/layer/road_surface_plan.h"
@@ -1327,6 +1332,31 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         tops("a", fr.top_xt); tops("b_solver", fr.top_dev); tops("c", fr.top_miss); tops("d", fr.top_head);
     }
     std::printf("MKBULGE pre_nose_bulges %zu max_gap_m %.3f\n", mk.bulges, mk.bulge_max);
+    {   // R5 D2: split disagreements of ways in two solved components, through the serving pass itself
+        LaneSurfaceRules lsr; lsr.lane_graph = &lg; lsr.surface = &sr; lsr.profile = &pr;
+        const auto served = solve_lane_surfaces(*builder, rr, lsr);
+        if (!served) std::printf("MKSPLIT error %s\n", served.error().message.c_str());
+        else {
+            std::int64_t total_mm = 0;
+            std::map<std::string, std::pair<std::size_t, std::int64_t>> by_class;
+            for (const auto& d : served->split_disagreements) {
+                const auto* w = way_at(d.way_id);
+                auto& c = by_class[w ? tag_of(*w, "highway") : std::string("?")];
+                ++c.first; c.second += d.length_mm; total_mm += d.length_mm;
+            }
+            std::printf("MKSPLIT two_component_ways %zu disagreeing_ways %zu metres %.3f\n", served->two_component_ways,
+                        served->split_disagreements.size(), static_cast<double>(total_mm) / 1000.0);
+            for (const auto& [hw, c] : by_class) std::printf("MKSPLITC %s %zu %.3f\n", hw.c_str(), c.first, static_cast<double>(c.second) / 1000.0);
+            auto worst = served->split_disagreements;
+            std::sort(worst.begin(), worst.end(), [](const SplitDisagreement& a, const SplitDisagreement& b) {
+                return a.length_mm != b.length_mm ? a.length_mm > b.length_mm : a.way_id < b.way_id; });
+            for (std::size_t i = 0; i < worst.size() && i < 3; ++i) {
+                const auto* w = way_at(worst[i].way_id);
+                std::printf("MKSPLITX %lld %s %u %.3f\n", static_cast<long long>(worst[i].way_id), w ? tag_of(*w, "highway").c_str() : "?",
+                            static_cast<unsigned>(worst[i].boundaries), static_cast<double>(worst[i].length_mm) / 1000.0);
+            }
+        }
+    }
     for (std::size_t i = 0; i < mk.bulge_list.size() && i < 10; ++i) {
         const auto& [cid, b] = mk.bulge_list[i];
         std::printf("MKBX %lld %lld %lld %.3f %.3f\n", static_cast<long long>(cid), static_cast<long long>(b.node_id),

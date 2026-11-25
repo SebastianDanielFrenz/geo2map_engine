@@ -11,6 +11,7 @@
 // lie before it, only the last beyond it), so the stored function equals the solver's on the entry exactly up to the mm rounding.
 #pragma once
 #include "g2m/core/result.h"
+#include "g2m/layer/deriver.h"
 #include "g2m/layer/road_lane_profile.h"
 #include "g2m/layer/road_lane_surface.h"
 #include "g2m/layer/road_marking_table.h"
@@ -36,20 +37,38 @@ struct LaneSurfaceRules {
     const LaneSurfaceLimits& surface_limits() const { return limits ? *limits : builtin_lane_surface_limits_de(); }
 };
 
-// One way of a solved component (fallback None).
+// One way of one or two solved components (fallback None). An anchored way's two ends may lie in two components (design 2.5); its
+// served profile is then both components' parts together (ROADS ruling D2, 2026-11-25): the parts are additive and, after the
+// merge rounds, live on disjoint stations, so the sum is each component's solve on its own side. A fallback component adds
+// nothing: its end of the way is served as any fallback component's way is.
 struct ServedLaneWay {
-    std::int64_t way_id = 0, component = 0;
+    std::int64_t way_id = 0;
+    std::vector<std::int64_t> components;     // the solved components, in way direction: the one nearer the way's start first
     WayProfile profile;                       // stations along the solver's whole-way fit
     std::vector<OpenInterval> open;           // LaneProfileSolver::served_open: reference stations, junction-only intervals dropped
     std::vector<BoundaryMarkings> boundaries; // ascending boundary; runs tile [0, round(profile.length_m)] in mm
+    // Two components: the marking split in mm along the fit. Each component classifies the whole way; the start side's runs serve
+    // [0, split_mm], the end side's [split_mm, length]. The split is the middle of the anchor gap, start.claim + (L - start.claim -
+    // end.claim) / 2 in polyline metres, scaled to the fit length. -1 with one component.
+    std::int64_t split_mm = -1;
+};
+// A way served from two components whose marking classifications differ inside the anchor gap (census row, ROADS ruling D2: 0
+// expected). length_mm sums the differing stretches over every boundary.
+struct SplitDisagreement {
+    std::int64_t way_id = 0;
+    std::uint16_t boundaries = 0;   // boundaries with a difference
+    std::int64_t length_mm = 0;
 };
 struct ServedLaneSurfaces {
     std::vector<LaneComponentRecord> components;              // every component of the final partition, ascending id
     std::vector<std::pair<std::int64_t, std::int64_t>> way_component;   // (way, component) of every planned way, ascending way
     std::vector<ServedLaneWay> ways;                          // the ways of solved components, ascending way id
     std::vector<GoreArea> gores;                              // of solved components, ascending (node, secondary way)
+    std::size_t two_component_ways = 0;                       // served ways with two solved components
+    std::vector<SplitDisagreement> split_disagreements;       // ascending way id
     const ServedLaneWay* find(std::int64_t way_id) const noexcept;
-    std::int64_t component_of(std::int64_t way_id) const noexcept;   // 0: the way has no linked end
+    // every component of the way (solved or not), ascending id; empty: the way has no linked end
+    std::vector<std::int64_t> components_of(std::int64_t way_id) const;
     const LaneComponentRecord* component(std::int64_t id) const noexcept;
 };
 // plan_road_surfaces, LaneProfileSolver, solve_components (merge rounds) and the marking table over `builder`'s graph. A component
@@ -62,5 +81,18 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
 // [round(cut_m), round(cut_m) + round(length_m)] in mm and re-tiled (the last run ends at the entry length). Fails when the record
 // breaks a format limit.
 Result<LaneSurfaceRecord> lane_surface_record(const ServedLaneWay& way, double cut_m, double length_m, const LaneSurfaceLimits& limits);
+
+// One round of the deriver's lane-surface ring walk (R5 D2, design 2.5). Every tile holding a way must see the same solve of its
+// component, so the context must hold, completely (every way incident to every node of their ways), the component of each tile way
+// and every component its merge rounds can meet. Over `context` (the context known so far) the plan is built; the walk starts at
+// the plan components holding a way of `tile_graph` and follows shared ways to further components, taking one only when one of its
+// linked nodes lies within the reach of the bounding box of every node of the tile's ways. The reach is 2 * component_max_extent_m +
+// shared_max_m: a served component (at most component_max_extent_m) holding a tile way has every linked node within
+// component_max_extent_m of a node of that way, a component whose parts can overlap its parts on a shared way lies within one more
+// extent, and the nose search reads up to shared_max_m beyond a node. Returned: the roads.graph tiles of every node of every way of
+// the taken components and of the ways their shared intervals walked (road_context_dependencies, `exclude` omitted), sorted and
+// unique. The deriver repeats the round with the tiles it gets until a round names no new tile (derive_road_geom.cpp).
+Result<std::vector<InputTileRef>> lane_surface_dependencies(const RoadGraph& tile_graph, const RoadGraph& context, geo::UtmZone zone,
+    const RoadRules& road_rules, const LaneSurfaceRules& rules = {}, const TileKey* exclude = nullptr);
 
 } // namespace g2m

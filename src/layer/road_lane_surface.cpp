@@ -115,10 +115,14 @@ Result<void> validate_lane_surface_section(const LaneSurfaceSection& section, st
         const auto& rec = *section.entries[e]; const auto& sh = shapes[e];
         if (sh.bands == 0 || sh.length_mm <= 0) return bad("record on an entry without a cross-section");
         if (sh.length_mm > L.max_length_mm) return bad("entry length");
-        const auto comp = std::lower_bound(section.components.begin(), section.components.end(), rec.component,
-            [](const LaneComponentRecord& x, std::int64_t id) { return x.id < id; });
-        if (comp == section.components.end() || comp->id != rec.component) return bad("record component not listed");
-        if (comp->fallback != ProfileFallback::None) return bad("record of a fallback component");
+        if (rec.components.empty() || rec.components.size() > static_cast<std::size_t>(L.max_record_components)) return bad("record component count");
+        for (std::size_t i = 0; i < rec.components.size(); ++i) {
+            for (std::size_t j = 0; j < i; ++j) if (rec.components[j] == rec.components[i]) return bad("record component repeated");
+            const auto comp = std::lower_bound(section.components.begin(), section.components.end(), rec.components[i],
+                [](const LaneComponentRecord& x, std::int64_t id) { return x.id < id; });
+            if (comp == section.components.end() || comp->id != rec.components[i]) return bad("record component not listed");
+            if (comp->fallback != ProfileFallback::None) return bad("record of a fallback component");
+        }
         if (auto r = check_parts(rec.offset, sh.length_mm, L); !r) return r;
         if (rec.width.size() != sh.bands) return bad("width band count");
         for (const auto& w : rec.width) if (auto r = check_parts(w, sh.length_mm, L); !r) return r;
@@ -173,7 +177,9 @@ Result<std::vector<std::uint8_t>> encode_lane_surface_section(const LaneSurfaceS
     w.varint(section.entries.size());
     for (const auto& e : section.entries) {
         if (!e) { w.u8(0); continue; }
-        w.u8(1); w.svarint(e->component);
+        w.u8(1);
+        w.varint(e->components.size());
+        for (const auto c : e->components) w.svarint(c);
         write_parts(w, e->offset);
         for (const auto& band : e->width) write_parts(w, band);
         w.varint(e->open.size());
@@ -212,7 +218,11 @@ Result<LaneSurfaceSection> decode_lane_surface_section(std::span<const std::uint
     for (std::size_t e = 0; e < shapes.size(); ++e) {
         const auto kind = r.u8(); if (!r.ok() || kind > 1) return bad("record kind");
         if (kind == 0) { s.entries.emplace_back(); continue; }
-        LaneSurfaceRecord rec; rec.component = r.svarint();
+        LaneSurfaceRecord rec;
+        const auto nc = r.varint();
+        if (!r.ok() || nc == 0 || nc > static_cast<std::uint64_t>(L.max_record_components)) return bad("record component count");
+        for (std::uint64_t i = 0; i < nc; ++i) rec.components.push_back(r.svarint());
+        if (!r.ok()) return bad("record components");
         if (!read_parts(r, rec.offset, L)) return bad("offset parts");
         rec.width.resize(shapes[e].bands);
         for (auto& band : rec.width) if (!read_parts(r, band, L)) return bad("width parts");
@@ -281,7 +291,7 @@ Result<LaneSurfaceLimits> load_lane_surface_limits(std::span<const std::byte> by
     if (format != "g2m.lane_graph_rules/1") return make_error(ErrorCode::Unsupported, "lane surface limits: format '" + format + "'");
     const auto* p = rd.field(j, "root", "profile"); if (!p) return fail();
     const auto* b = rd.field(j, "root", "lane_surface"); if (!b) return fail();
-    if (!rd.keys(*b, "lane_surface", {"max_parts", "max_open", "max_open_nodes", "max_boundaries", "max_runs", "max_gore_points",
+    if (!rd.keys(*b, "lane_surface", {"max_parts", "max_open", "max_open_nodes", "max_boundaries", "max_runs", "max_gore_points", "max_record_components",
                                       "max_value_mm", "max_length_mm", "station_step_mm", "value_step_mm", "slope_step_nm_per_m"})) return fail();
     LaneSurfaceLimits r;
     constexpr std::int64_t kCountMax = 1000000, kMmMax = 1000000000;
@@ -292,6 +302,7 @@ Result<LaneSurfaceLimits> load_lane_surface_limits(std::span<const std::byte> by
         !limit_entry(rd, *b, "lane_surface", "max_boundaries", 0, 65535, r.max_boundaries) ||
         !limit_entry(rd, *b, "lane_surface", "max_runs", 1, kCountMax, r.max_runs) ||
         !limit_entry(rd, *b, "lane_surface", "max_gore_points", 3, kCountMax, r.max_gore_points) ||
+        !limit_entry(rd, *b, "lane_surface", "max_record_components", 1, 16, r.max_record_components) ||
         !limit_entry(rd, *b, "lane_surface", "max_value_mm", 1, kMmMax, r.max_value_mm) ||
         !limit_entry(rd, *b, "lane_surface", "max_length_mm", 1, kMmMax, r.max_length_mm) ||
         !limit_entry(rd, *b, "lane_surface", "station_step_mm", 1, 1000, r.station_step_mm) ||
