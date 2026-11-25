@@ -4,6 +4,7 @@
 #include "g2m/http/http_server.h"
 
 #include "g2m/http/http_wire.h"
+#include "g2m/layer/layer_id.h"
 
 #include <httplib.h>
 
@@ -30,6 +31,59 @@ struct HttpServer::Impl {
         std::vector<std::string_view> inm;
         for (auto [it, end] = req.headers.equal_range("If-None-Match"); it != end; ++it) inm.push_back(it->second);
         Message m;
+        if (req.target == cfg.base_path + std::string(kApiPath) + "/acquisition/status") {
+            requests.fetch_add(1, std::memory_order_relaxed);
+            if (req.method != "GET" && req.method != "HEAD") {
+                const Message e = error_response(405, "only GET and HEAD");
+                res.status = e.status;
+                for (const Header& h : e.headers) res.set_header(h.name, h.value);
+                res.body.assign(e.body.begin(), e.body.end());
+                rejected.fetch_add(1, std::memory_order_relaxed);
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            const AcquisitionStatus st = cfg.acquisition ? cfg.acquisition->acquisition_status() : AcquisitionStatus{};
+            const std::string body = acquisition_status_json(st);
+            res.status = 200;
+            res.set_header("Content-Type", "application/json");
+            res.set_header("Cache-Control", "no-store");
+            res.body = body;
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        const std::string credits_prefix = cfg.base_path + std::string(kApiPath) + "/credits";
+        if (req.target == credits_prefix || req.target.rfind(credits_prefix + "/", 0) == 0) {
+            requests.fetch_add(1, std::memory_order_relaxed);
+            const auto reject = [&](int status, const std::string& why) {
+                const Message e = error_response(status, why);
+                res.status = e.status;
+                for (const Header& h : e.headers) res.set_header(h.name, h.value);
+                res.body.assign(e.body.begin(), e.body.end());
+                rejected.fetch_add(1, std::memory_order_relaxed);
+                return httplib::Server::HandlerResponse::Handled;
+            };
+            if (req.method != "GET" && req.method != "HEAD") return reject(405, "only GET and HEAD");
+            if (!cfg.credits) return reject(404, "no credits source");
+            // "" | "/<layer>" | "/<layer>/<utm>/<level>/<x>/<y>", canonical only (no query, no escapes, no trailing slash).
+            CreditsQuery q;
+            const std::string rest = req.target.substr(credits_prefix.size());
+            if (!rest.empty()) {
+                const std::string_view tail = std::string_view(rest).substr(1);
+                const std::size_t slash = tail.find('/');
+                q.layer = std::string(tail.substr(0, slash));
+                if (!is_valid_layer_name(q.layer)) return reject(400, "not a layer name");
+                if (slash != std::string_view::npos) {
+                    const auto key = parse_tile_path(tail.substr(slash + 1));
+                    if (!key || to_string(*key) != std::string(tail.substr(slash + 1))) return reject(400, "not a canonical tile path");
+                    q.key = *key;
+                }
+            }
+            auto body = cfg.credits->credits_json(q);
+            if (!body) return reject(body.error().code == ErrorCode::InvalidArgument ? 400 : 500, body.error().message);
+            res.status = 200;
+            res.set_header("Content-Type", "application/json");
+            res.set_header("Cache-Control", "no-store");
+            res.body = *body;
+            return httplib::Server::HandlerResponse::Handled;
+        }
         auto parsed = parse_request(cfg.base_path, req.method, req.target, inm);
         if (!parsed) {
             const ErrorCode c = parsed.error().code;

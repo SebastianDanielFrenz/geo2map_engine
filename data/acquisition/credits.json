@@ -1,0 +1,44 @@
+{
+  "format": "g2m.credits/1",
+  "note": "Licence and credit texts of the sources the acquirers use, copied verbatim from the cited page (never reworded). Nothing here is a legal opinion; the open questions for the owner are in docs/pipeline/acquisition.md 'Credits and licences'.",
+  "entries": [
+    {
+      "source_id": "glo30",
+      "layers": ["g2m.src.elev.glo30"],
+      "name": "Copernicus DEM GLO-30 (WorldDEM-30)",
+      "licence": "Copernicus DEM licence: GLO-30 and GLO-90 are free for the general public; notice obligations below",
+      "licence_url": "https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM",
+      "notice": "© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved",
+      "notice_when_modified": "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved",
+      "citation": "https://doi.org/10.5270/ESA-c5d3d65",
+      "cited_from": "Copernicus Data Space Ecosystem, collection page COP-DEM, section 'Licensing and citation guidelines' > 'User Obligations' (the two notices, quoted exactly) and 'Licensing and citation guidelines' (the DOI).",
+      "also_stated_at": "https://registry.opendata.aws/copernicus-dem/ (the AWS copy used for range reads: 'free basis for the general public under the terms and conditions of the Licence found on' the page above)",
+      "retrieved": "2026-11-24"
+    },
+    {
+      "source_id": "mapterhorn",
+      "layers": ["g2m.src.elev.mapterhorn"],
+      "name": "Mapterhorn terrain tiles",
+      "licence": "Per-source licences of the sources Mapterhorn builds its tiles from (listed in its attribution.json)",
+      "licence_url": "https://mapterhorn.com/attribution",
+      "notice": "© Mapterhorn",
+      "cited_from": "The 'attribution' key of the PMTiles metadata of planet.pmtiles ('<a href=\"https://mapterhorn.com/attribution\">© Mapterhorn</a>'), read for acquisition_plan.md section 1.5; the page https://mapterhorn.com/attribution says 'Mapterhorn uses the following open-data sources to build its terrain tiles. For a full list in JSON format see attribution.json.'",
+      "retrieved": "2026-11-24",
+      "catalogue": {
+        "url": "https://download.mapterhorn.com/attribution.json",
+        "note": "Mapterhorn publishes no per-tile source list, so every source of the pinned attribution.json is credited for a served Mapterhorn tile (over-crediting, accepted by the owner 2026-11-24 until per-tile sources exist)."
+      }
+    },
+    {
+      "source_id": "osm",
+      "layers": ["g2m.src.osm"],
+      "name": "OpenStreetMap (Geofabrik extracts)",
+      "licence": "Open Data Commons Open Database License (ODbL) 1.0",
+      "licence_url": "https://www.openstreetmap.org/copyright",
+      "licence_statement": "OpenStreetMap is open data, licensed under the Open Data Commons Open Database License (ODbL) by the OpenStreetMap Foundation (OSMF).",
+      "notice": "© OpenStreetMap contributors",
+      "cited_from": "https://www.openstreetmap.org/copyright (the licence statement, quoted exactly; it asks to 'Provide credit to OpenStreetMap by displaying our attribution notice' and to 'Make clear that the data is available under the Open Database License'); https://osmfoundation.org/wiki/Licence/Attribution_Guidelines ('The historical forms of attribution “© OpenStreetMap contributors” or “© OpenStreetMap” are acceptable', and the credit text 'Map data from OpenStreetMap.').",
+      "retrieved": "2026-11-24"
+    }
+  ]
+}

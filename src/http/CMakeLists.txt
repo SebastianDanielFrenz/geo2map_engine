@@ -5,10 +5,12 @@
 add_library(g2m_http STATIC
   http_wire.cpp
   http_transport.cpp
+  http_fetcher.cpp
+  curl_fetch.cpp
   http_server.cpp
 )
 target_include_directories(g2m_http PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(g2m_http
   PUBLIC  g2m_server
-  PRIVATE g2m_dep_httplib g2m_warnings g2m_options
+  PRIVATE g2m_dep_httplib g2m_dep_curl g2m_warnings g2m_options
 )

@@ -10,6 +10,8 @@ add_library(g2m_import STATIC
   report.cpp
   dem.cpp
   osm.cpp
+  osm_index.cpp
+  osm_index_tiles.cpp
   landcover.cpp
   soil.cpp
   bake.cpp
@@ -17,7 +19,7 @@ add_library(g2m_import STATIC
 target_include_directories(g2m_import PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(g2m_import
   PUBLIC  g2m_server
-  PRIVATE g2m_decode g2m_warnings g2m_options
+  PRIVATE g2m_decode g2m_dep_json g2m_warnings g2m_options
 )
 
 # clang-cl ASan stack instrumentation corrupts an optimised function's catch

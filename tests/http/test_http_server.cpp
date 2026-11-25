@@ -357,3 +357,152 @@ TEST_CASE("http: pooled connections the server closed are replaced transparently
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
     CHECK(same_response(expect, (*c)->send(r)));
 }
+
+namespace {
+class FakeStatus final : public IAcquisitionStatus {
+public:
+    AcquisitionStatus acquisition_status() const override {
+        AcquisitionStatus s;
+        s.enabled = true;
+        AcquisitionSourceStatus a;
+        a.source_id = "mapterhorn";
+        a.layer = "g2m.src.elev.mapterhorn";
+        a.phase = "downloading";
+        a.detail = "6-33-21";
+        a.queued = 3;
+        a.imported = 5;
+        a.bytes_done = 1000;
+        a.bytes_total = 4000;
+        s.sources.push_back(a);
+        AcquisitionSourceStatus b;
+        b.source_id = "osm";
+        b.layer = "g2m.src.osm";
+        b.phase = "frozen";
+        b.frozen = true;
+        b.last_error = "remote changed \"x\"";
+        s.sources.push_back(b);
+        return s;
+    }
+};
+} // namespace
+
+TEST_CASE("http: GET /g2m/v1/acquisition/status serves the acquisition status as versioned JSON", "[http][status][acquisition]") {
+    FakeStatus fake;
+    HttpServerConfig hc;
+    hc.acquisition = &fake;
+    hc.base_path = "/api";
+    Stack st(hc);
+    httplib::Client c("127.0.0.1", st.server->port());
+    const auto r = c.Get("/api/g2m/v1/acquisition/status");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->get_header_value("Content-Type") == "application/json");
+    CHECK(r->get_header_value("Cache-Control") == "no-store");
+    const std::string expected =
+        "{\"format\":\"g2m.acquisition_status/1\",\"enabled\":true,\"sources\":["
+        "{\"source_id\":\"mapterhorn\",\"layer\":\"g2m.src.elev.mapterhorn\",\"phase\":\"downloading\",\"detail\":\"6-33-21\","
+        "\"queued\":3,\"imported\":5,\"no_data\":0,\"failed\":0,\"bytes_done\":1000,\"bytes_total\":4000,\"tiles_done\":0,"
+        "\"tiles_total\":0,\"frozen\":false,\"last_error\":\"\"},"
+        "{\"source_id\":\"osm\",\"layer\":\"g2m.src.osm\",\"phase\":\"frozen\",\"detail\":\"\",\"queued\":0,\"imported\":0,"
+        "\"no_data\":0,\"failed\":0,\"bytes_done\":0,\"bytes_total\":0,\"tiles_done\":0,\"tiles_total\":0,\"frozen\":true,"
+        "\"last_error\":\"remote changed \\\"x\\\"\"}]}";
+    CHECK(r->body == expected);
+    // read-only: other methods are refused, the path outside the base path is not served
+    const auto post = c.Post("/api/g2m/v1/acquisition/status", "", "text/plain");
+    REQUIRE(post);
+    CHECK(post->status == 405);
+    const auto outside = c.Get("/g2m/v1/acquisition/status");
+    REQUIRE(outside);
+    CHECK(outside->status == 404);
+    const auto head = c.Head("/api/g2m/v1/acquisition/status");
+    REQUIRE(head);
+    CHECK(head->status == 200);
+}
+
+TEST_CASE("http: without an acquisition source the status route answers enabled = false", "[http][status][acquisition]") {
+    Stack st;
+    httplib::Client c("127.0.0.1", st.server->port());
+    const auto r = c.Get("/g2m/v1/acquisition/status");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->body == "{\"format\":\"g2m.acquisition_status/1\",\"enabled\":false,\"sources\":[]}");
+}
+
+TEST_CASE("http: the status route of a real Server reports its acquisition source", "[http][status][acquisition]") {
+    FakeStatus fake;
+    World w;
+    ServerConfig sc;
+    sc.offline = true;
+    sc.acquisition = &fake;
+    Server server(sc);
+    CHECK(server.acquisition_status().sources.size() == 2);
+    InProcessTransport transport(server);
+    HttpServerConfig hc;
+    hc.acquisition = &server;
+    auto s = HttpServer::start(transport, hc);
+    REQUIRE(s);
+    httplib::Client c("127.0.0.1", (*s)->port());
+    const auto r = c.Get("/g2m/v1/acquisition/status");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->body.find("\"source_id\":\"mapterhorn\"") != std::string::npos);
+}
+
+namespace {
+class FakeCredits final : public ICreditsProvider {
+public:
+    Result<std::string> credits_json(const CreditsQuery& q) const override {
+        if (q.layer == "g2m.bad") return make_error(ErrorCode::InvalidArgument, "bad");
+        return "{\"layer\":\"" + q.layer + "\",\"key\":\"" + (q.key ? to_string(*q.key) : std::string("-")) + "\"}";
+    }
+};
+} // namespace
+
+TEST_CASE("http: GET /g2m/v1/credits[/layer[/tile]] serves the credits JSON", "[http][credits][acquisition]") {
+    FakeCredits fake;
+    HttpServerConfig hc;
+    hc.credits = &fake;
+    hc.base_path = "/api";
+    Stack st(hc);
+    httplib::Client c("127.0.0.1", st.server->port());
+    auto r = c.Get("/api/g2m/v1/credits");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->get_header_value("Content-Type") == "application/json");
+    CHECK(r->get_header_value("Cache-Control") == "no-store");
+    CHECK(r->body == "{\"layer\":\"\",\"key\":\"-\"}");
+    r = c.Get("/api/g2m/v1/credits/g2m.dem");
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->body == "{\"layer\":\"g2m.dem\",\"key\":\"-\"}");
+    const std::string tile = to_string(TileKey{geo::UtmZone{32, geo::Hemisphere::North}, 2, 5, 7});
+    r = c.Get("/api/g2m/v1/credits/g2m.dem/" + tile);
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(r->body == "{\"layer\":\"g2m.dem\",\"key\":\"" + tile + "\"}");
+    // refusals
+    r = c.Get("/api/g2m/v1/credits/g2m.dem/not/a/tile");
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    r = c.Get("/api/g2m/v1/credits/BAD LAYER");
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    r = c.Get("/api/g2m/v1/credits/g2m.bad");
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    const auto post = c.Post("/api/g2m/v1/credits", "", "text/plain");
+    REQUIRE(post);
+    CHECK(post->status == 405);
+    const auto outside = c.Get("/g2m/v1/credits");
+    REQUIRE(outside);
+    CHECK(outside->status == 404);
+}
+
+TEST_CASE("http: the credits route without a provider is 404", "[http][credits][acquisition]") {
+    HttpServerConfig hc;
+    Stack st(hc);
+    httplib::Client c("127.0.0.1", st.server->port());
+    const auto r = c.Get("/g2m/v1/credits");
+    REQUIRE(r);
+    CHECK(r->status == 404);
+}

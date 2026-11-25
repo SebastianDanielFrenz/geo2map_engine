@@ -41,6 +41,15 @@ struct Reader {
             return fail(path + "." + k + " out of range [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
         out = static_cast<std::int32_t>(v); return true;
     }
+    bool integer64(const json& o, const std::string& path, const char* k, std::int64_t lo, std::int64_t hi, std::int64_t& out) {
+        const auto it = o.find(k);
+        if (it == o.end()) return fail("missing key '" + std::string(k) + "' in " + path);
+        if (!it->is_number_integer()) return fail(path + "." + k + " must be an integer");
+        const auto v = it->get<std::int64_t>();
+        if (v < lo || v > hi)
+            return fail(path + "." + k + " out of range [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+        out = v; return true;
+    }
     bool text(const json& o, const std::string& path, const char* k, std::string& out) {
         const auto* v = field(o, path, k); if (!v) return false;
         if (!v->is_string()) return fail(path + "." + k + " must be a string");

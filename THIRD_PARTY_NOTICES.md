@@ -207,6 +207,17 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## libwebp - linked into `g2m_acquire`
+
+WebP decoding of Mapterhorn elevation tiles (lossless WebP carrying Terrarium-encoded heights),
+`src/acquire/webp_decode.cpp`. The encoder half is used only by tests, to build a small PMTiles archive.
+
+- Upstream: <https://github.com/webmproject/libwebp>
+- Version: **v1.6.0** (commit `4fa21912338357f89e4fd51cf2368325b59e9bd9`), fetched via CMake `FetchContent`
+  (`cmake/deps_webp.cmake`), static library only (no command line tools, mux, animation or extras).
+  Not vendored; no source committed to this repository.
+- Licence: BSD-3-Clause, at its upstream repository (`COPYING`).
+
 ## libdeflate - linked into `g2m_decode`
 
 DEFLATE (de)compression and CRC-32, used by `src/decode/zip/` (ZIP stored/
@@ -261,6 +272,20 @@ osm::PbfHandler` is g2m's own virtual-dispatch seam.
   needs), exposed as an `INTERFACE` target with `SYSTEM` include dirs. Not
   vendored; no source committed to this repository.
 - Licence: BSL-1.0, at its upstream repository (`LICENSE`).
+
+## libcurl and mbedTLS - the https path of `g2m_http` (acquisition)
+
+`src/http/curl_fetch.cpp` is the only file that includes libcurl. Both are fetched
+via CMake `FetchContent` (`cmake/deps_tls.cmake`, git clone of the exact commit), built
+static, never vendored; HTTP and HTTPS only. Windows uses Schannel (the system TLS
+stack) and fetches no mbedTLS.
+
+- libcurl: <https://github.com/curl/curl>, `curl-8_23_0`, commit
+  `4c24dd7ba7244e0206d91a72fe414823add8a034`, licence: curl licence (MIT-style),
+  upstream `COPYING`.
+- mbedTLS (non-Windows only): <https://github.com/Mbed-TLS/mbedtls>, `mbedtls-3.6.8`,
+  commit `82e69999f91126589a28b70dd75b69fbcabe2711`, licence: Apache-2.0 OR GPL-2.0-or-later
+  (used under Apache-2.0), upstream `LICENSE`.
 
 ## cpp-httplib - header-only, linked into `g2m_http` (G6)
 

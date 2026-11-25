@@ -33,11 +33,14 @@
 #include "g2m/layer/layer_registry.h"
 #include "g2m/layer/release.h"
 #include "g2m/server/fetcher.h"
+#include "g2m/server/acquisition_status.h"
 #include "g2m/server/protocol.h"
+#include "g2m/server/served_gate.h"
 #include "g2m/server/tile_store.h"
 #include "g2m/server/upstream.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -66,9 +69,21 @@ struct ServerConfig {
     std::vector<const IDeriver*> derivers;    // must outlive the server
     std::vector<LayerPolicy> policies;        // layers not listed: Cache, Derive, Upstream
     std::uint32_t retry_after_s = 5;          // for transient failures without a hint
+
+    // Served-tile ledger (docs/pipeline/acquisition.md, increment 8). With a gate AND `served_inputs`, a tile the
+    // server is about to hand out is first passed to ServedGate::serve: Pending (an input is neither acquired nor
+    // definitively absent) answers 503 + Retry-After, nothing is recorded; Refused (the key was served with other
+    // bytes) answers 500. `served_inputs` fills, for a layer it gates, the raw inputs the tile reads (halo included)
+    // and the acquisition source ids behind it, and returns true; false = this layer is not gated.
+    ServedGate* served_gate = nullptr;        // must outlive the server
+    std::function<bool(const std::string& layer, const TileKey& key, std::vector<RequiredInput>& inputs,
+                       std::vector<std::string>& sources)> served_inputs;
+    std::function<std::int64_t()> clock;      // unix seconds for the served ledger; empty = std::time
+    // Status of on-demand acquisition (an AcquiringUpstream is one); optional, must outlive the server.
+    const IAcquisitionStatus* acquisition = nullptr;
 };
 
-class Server {
+class Server : public IAcquisitionStatus {
 public:
     explicit Server(ServerConfig config);
     ~Server();
@@ -76,6 +91,10 @@ public:
     Server& operator=(const Server&) = delete;
 
     bool offline() const;
+
+    // What on-demand acquisition is doing now (the client's progress line). enabled = false when no acquisition status
+    // source is configured.
+    AcquisitionStatus acquisition_status() const override;
 
     // Makes a release live; source_scope names its raw tiles in the source
     // store (LocalSourceUpstream). The first release added is the default.

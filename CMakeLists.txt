@@ -241,6 +241,7 @@ add_subdirectory(src)
 # sidecar server binary apps/g2m_server.
 if(G2M_BUILD_HTTP)
   include(cmake/deps_http.cmake)
+  include(cmake/deps_tls.cmake)
   add_subdirectory(src/http)
   if(G2M_BUILD_APPS)
     add_subdirectory(apps/g2m_server)
@@ -250,6 +251,14 @@ endif()
 if(G2M_BUILD_IMPORT)
   include(cmake/deps_decoders.cmake)
   add_subdirectory(src/decode)
+
+  # On-demand acquisition (docs/pipeline/acquisition.md): PMTiles reader, range source. Needs libdeflate (gzip).
+  include(cmake/deps_webp.cmake)
+  add_subdirectory(src/acquire)
+  # Manual opt-in live smoke run of the Mapterhorn acquirer (never in CTest).
+  if(G2M_BUILD_APPS AND G2M_BUILD_HTTP)
+    add_subdirectory(tools/acquire_smoke)
+  endif()
 
   # G1c I2: the importer support library (region resolution, tile-write seam)
   # and its CLI, apps/g2m_tiler.
@@ -277,6 +286,9 @@ if(G2M_BUILD_TESTS)
   add_subdirectory(tests/route)
   if(G2M_BUILD_HTTP)
     add_subdirectory(tests/http)
+  endif()
+  if(G2M_BUILD_HTTP AND G2M_BUILD_IMPORT)
+    add_subdirectory(tests/acquire)
   endif()
   add_subdirectory(tests/golden)
   add_subdirectory(tests/fuzz)

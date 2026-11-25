@@ -83,6 +83,23 @@ A 503 without `Retry-After` and without `X-G2M-Degraded` gets
 `default_retry_after_s`, so a client never retries in a tight loop.
 `Retry-After` in HTTP-date form is ignored.
 
+## Acquisition status (not a protocol v1 request)
+
+`GET {base}/g2m/v1/acquisition/status` answers the on-demand acquisition status of the server behind the front end
+(docs/pipeline/acquisition.md, "Server integration"): 200, `application/json`, `Cache-Control: no-store`, the JSON of
+`acquisition_status_json`:
+
+```json
+{"format":"g2m.acquisition_status/1","enabled":true,"sources":[{"source_id":"mapterhorn","layer":"g2m.src.elev.mapterhorn",
+"phase":"downloading","detail":"6-33-21","queued":3,"imported":5,"no_data":0,"failed":0,"bytes_done":1000,"bytes_total":4000,
+"tiles_done":0,"tiles_total":0,"frozen":false,"last_error":""}]}
+```
+
+The fields are those of `AcquisitionSourceStatus` (phase: `idle`, `starting`, `downloading`, `indexing`, `ready`, `frozen`, `failed`);
+`sources` ascending by `source_id`. A front end with no acquisition source answers `{"enabled":false,"sources":[]}`.
+Read-only: GET and HEAD only (405 otherwise), no authentication change, outside the base path 404. It is not a protocol
+request (the client library's `ITransport` does not carry it); a client reads it with a plain GET while tiles answer 503.
+
 ## Connections and threads
 
 - `HttpTransport` is thread-safe: a small pool of keep-alive connections
@@ -148,3 +165,13 @@ consumer that `add_subdirectory`s it fetches nothing new.
   and background derivation instead.
 - **CDN.** The `Cache-Control` above is already CDN-safe; `tile_base_url` in
   the manifest can point at static packs, which needs an upload/bake path.
+
+## Credits (not a protocol v1 request)
+
+`GET {base}/g2m/v1/credits` answers the licence and credit texts behind the tiles the world has served; `/credits/<layer>`
+narrows to one layer and `/credits/<layer>/<utm>/<level>/<x>/<y>` to one tile (canonical tile path only; else 400). 200,
+`application/json`, `Cache-Control: no-store`, body `g2m.credits_result/1`: `world_id`, `layer`, `key` and `sources`, each
+with `source_id`, `name`, `licence`, `licence_url`, `notice` (and, where the source has them, `licence_statement`,
+`notice_when_modified`, `citation`, `catalogue`), or `{"source_id", "no_text": true}` for a source without catalogue text.
+Other methods than GET/HEAD: 405; no credits provider configured: 404. See docs/pipeline/acquisition.md, "Credits and licences".
+

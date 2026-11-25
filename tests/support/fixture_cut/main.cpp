@@ -1006,6 +1006,101 @@ int cmd_write_unsorted_nodes(const Args& args) {
     }
 }
 
+// write-merge-pair (OSM index plan 8.4, gate (e)): two tiny deterministic PBFs of nominally one planet that DIFFER where the
+// extract merge rule matters (merge_osm_data, import/osm.h): node 100 sits 1.4 km apart (the first extract's position wins),
+// node/way tags differ (first wins), relation 50 is longer in --out-b (the longer member list wins), relation 51 ties in length
+// (first wins), way 11 / node 103..105 exist only in b, way 12 / nodes 120, 121 only in a.
+struct SynTag { const char* k; const char* v; };
+struct SynNode { std::int64_t id; std::int32_t lat, lon; std::vector<SynTag> tags; };
+struct SynWay { std::int64_t id; std::vector<std::int64_t> refs; std::vector<SynTag> tags; };
+struct SynMember { osmium::item_type type; std::int64_t ref; const char* role; };
+struct SynRel { std::int64_t id; std::vector<SynMember> members; std::vector<SynTag> tags; };
+
+void write_synthetic(const std::string& path, const std::vector<SynNode>& nodes, const std::vector<SynWay>& ways, const std::vector<SynRel>& rels) {
+    osmium::io::Header header;
+    header.set("generator", "g2m_fixture_cut");
+    osmium::io::File out_file{path};
+    out_file.set("add_metadata", false);
+    out_file.set("pbf_dense_nodes", true);
+    out_file.set("pbf_compression", "zlib");
+    osmium::io::Writer writer{out_file, header, osmium::io::overwrite::allow};
+    osmium::memory::Buffer buffer{1024 * 1024, osmium::memory::Buffer::auto_grow::yes};
+    for (const auto& n : nodes) {
+        {
+            osmium::builder::NodeBuilder builder{buffer};
+            builder.set_id(n.id);
+            builder.set_location(osmium::Location{n.lon, n.lat});
+            if (!n.tags.empty()) {
+                osmium::builder::TagListBuilder tl{builder};
+                for (const auto& t : n.tags) tl.add_tag(t.k, t.v);
+            }
+        }
+        buffer.commit();
+    }
+    for (const auto& w : ways) {
+        {
+            osmium::builder::WayBuilder builder{buffer};
+            builder.set_id(w.id);
+            {
+                osmium::builder::TagListBuilder tl{builder};
+                for (const auto& t : w.tags) tl.add_tag(t.k, t.v);
+            }
+            {
+                osmium::builder::WayNodeListBuilder wnl{builder};
+                for (const auto ref : w.refs) wnl.add_node_ref(ref);
+            }
+        }
+        buffer.commit();
+    }
+    for (const auto& r : rels) {
+        {
+            osmium::builder::RelationBuilder builder{buffer};
+            builder.set_id(r.id);
+            {
+                osmium::builder::TagListBuilder tl{builder};
+                for (const auto& t : r.tags) tl.add_tag(t.k, t.v);
+            }
+            {
+                osmium::builder::RelationMemberListBuilder rml{builder};
+                for (const auto& m : r.members) rml.add_member(m.type, m.ref, m.role);
+            }
+        }
+        buffer.commit();
+    }
+    writer(std::move(buffer));
+    writer.close();
+}
+
+int cmd_write_merge_pair(const Args& args) {
+    const auto out_a = args.get("out-a");
+    const auto out_b = args.get("out-b");
+    if (!out_a || !out_b) {
+        std::cerr << "g2m_fixture_cut write-merge-pair: --out-a and --out-b are required\n";
+        return 1;
+    }
+    try {
+        using osmium::item_type;
+        write_synthetic(*out_a,
+                        {{100, 501000000, 86500000, {{"a", "1"}}}, {101, 501010000, 86500000, {{"name", "A101"}}}, {102, 501020000, 86500000, {}},
+                         {120, 501000000, 86800000, {}}, {121, 501010000, 86800000, {}}},
+                        {{10, {100, 101, 102}, {{"highway", "residential"}}}, {12, {120, 121}, {{"highway", "path"}}}},
+                        {{50, {{item_type::way, 10, "outer"}, {item_type::node, 101, "label"}}, {{"type", "route"}}},
+                         {51, {{item_type::way, 10, "x"}, {item_type::node, 102, "y"}}, {{"type", "a"}}}});
+        write_synthetic(*out_b,
+                        {{100, 501000000, 86700000, {{"b", "2"}}}, {101, 501010000, 86500000, {{"name", "B101"}}}, {102, 501020000, 86500000, {}},
+                         {103, 501030000, 86700000, {}}, {104, 501040000, 86700000, {}}, {105, 501050000, 86700000, {}}},
+                        {{10, {100, 101, 102}, {{"highway", "service"}}}, {11, {103, 104, 105}, {{"highway", "track"}}}},
+                        {{50, {{item_type::way, 10, "outer"}, {item_type::node, 101, "label"}, {item_type::node, 103, "extra"}, {item_type::way, 11, "w"}},
+                          {{"type", "route"}}},
+                         {51, {{item_type::way, 10, "x2"}, {item_type::node, 102, "y2"}}, {{"type", "b"}}}});
+        std::cerr << "g2m_fixture_cut write-merge-pair: wrote " << *out_a << " and " << *out_b << "\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "g2m_fixture_cut write-merge-pair: " << e.what() << "\n";
+        return 1;
+    }
+}
+
 // make-fuzz-seeds (PLAN.md G1c I6 item B): writes the three real-data-shaped
 // libFuzzer seeds tests/fuzz's fuzz_zip/fuzz_tiff targets need
 // (testdata/fuzz_seeds/{zip,tiff}/*) - deterministic synthetic content (no
@@ -1190,6 +1285,7 @@ int main(int argc, char** argv) {
     if (command == "repack-dgm1") return cmd_repack_dgm1(args);
     if (command == "cut-worldcover") return cmd_cut_worldcover(args);
     if (command == "write-unsorted-nodes") return cmd_write_unsorted_nodes(args);
+    if (command == "write-merge-pair") return cmd_write_merge_pair(args);
     if (command == "make-fuzz-seeds") return cmd_make_fuzz_seeds(args);
     std::cerr << "g2m_fixture_cut: unknown command '" << command << "'\n";
     return usage();
