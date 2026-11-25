@@ -594,9 +594,21 @@ std::vector<std::vector<std::int64_t>> dependency_cycles(std::vector<std::pair<s
 } // namespace
 
 SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRules& rr, const LaneGraphRules& lg,
-                               const SurfacePlanRules& rules) {
+                               const SurfacePlanRules& rules, std::span<const TileKey> absent_graph_tiles) {
     SurfacePlan plan;
     const RoadGraph& g = builder.graph();
+    // Coverage edge: the nodes whose own roads.graph tile is absent (decided from the node position alone).
+    std::vector<std::int64_t> outside;
+    if (!absent_graph_tiles.empty()) {
+        const std::int64_t size = absent_graph_tiles.front().size_m() * 1000;
+        for (const auto& n : g.nodes) {
+            TileKey k = absent_graph_tiles.front();
+            k.x = static_cast<std::int32_t>(floor_div(n.position.x, size)); k.y = static_cast<std::int32_t>(floor_div(n.position.y, size));
+            if (std::binary_search(absent_graph_tiles.begin(), absent_graph_tiles.end(), k)) outside.push_back(n.osm_id);
+        }
+        std::sort(outside.begin(), outside.end());
+    }
+    const auto is_outside = [&](std::int64_t id) { return std::binary_search(outside.begin(), outside.end(), id); };
     // Nodes shared by two or more ways.
     std::vector<std::pair<std::int64_t, std::int64_t>> nw;
     for (const auto& w : g.ways) for (const auto id : w.node_ids) nw.push_back({id, w.osm_id});
@@ -604,7 +616,7 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
     nw.erase(std::unique(nw.begin(), nw.end()), nw.end());
     std::vector<std::int64_t> shared;
     for (std::size_t i = 1; i < nw.size(); ++i)
-        if (nw[i].first == nw[i - 1].first && (shared.empty() || shared.back() != nw[i].first)) shared.push_back(nw[i].first);
+        if (nw[i].first == nw[i - 1].first && !is_outside(nw[i].first) && (shared.empty() || shared.back() != nw[i].first)) shared.push_back(nw[i].first);
     GraphCache cache;
     for (const auto id : shared) graph_at(cache, builder, id, rr, lg);
     plan.nodes_matched = shared.size();
@@ -865,6 +877,22 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
         for (const auto w : si.secondary_ways) if (const auto wi = way_index(w); wi < nways) { ends.push_back(2 * wi); ends.push_back(2 * wi + 1); }
         for (const auto x : ends) { d.unite(ends.front(), x); in_comp[x] = 1; }
     }
+    // coverage edge: a way end at an outside node is a component seed of its own and is truncated (never united with the other
+    // ways ending there: the node is no junction)
+    std::vector<char> outside_end(2 * nways, 0);
+    if (!outside.empty())
+        for (std::size_t i = 0; i < nways; ++i) {
+            const auto& ids = g.ways[i].node_ids;
+            if (ids.empty()) continue;
+            for (const std::size_t x : {2 * i, 2 * i + 1}) {
+                const std::int64_t node = x % 2 == 0 ? ids.front() : ids.back();
+                if (!is_outside(node)) continue;
+                outside_end[x] = in_comp[x] = 1;
+                plan.outside_coverage_nodes.push_back(node);
+            }
+        }
+    std::sort(plan.outside_coverage_nodes.begin(), plan.outside_coverage_nodes.end());
+    plan.outside_coverage_nodes.erase(std::unique(plan.outside_coverage_nodes.begin(), plan.outside_coverage_nodes.end()), plan.outside_coverage_nodes.end());
     for (std::size_t i = 0; i < nways; ++i) {
         if (!in_comp[2 * i] && !in_comp[2 * i + 1]) continue;
         if (!sw[i].anchored) { d.unite(2 * i, 2 * i + 1); in_comp[2 * i] = in_comp[2 * i + 1] = 1; }
@@ -877,7 +905,8 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
         auto& c = comps[r];
         const std::int64_t id = g.ways[wi].osm_id;
         c.ways.push_back(id);
-        c.truncated = c.truncated || sw[wi].truncated;
+        c.truncated = c.truncated || sw[wi].truncated || outside_end[x];
+        c.outside_coverage = c.outside_coverage || outside_end[x];
         const auto& cl = x % 2 == 0 ? sw[wi].start : sw[wi].end;
         add_claimed(geom[wi], x % 2 == 0, sw[wi].anchored ? cl.claim_m : -1.0, c, any[r]);
     }

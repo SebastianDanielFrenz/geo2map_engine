@@ -338,7 +338,15 @@ or Transition offset at a free end (ROADS ruling 2026-11-25 (3)) goes by the rec
 wholly outside them the solved parts set the centre and it is dropped (the served centre is the
 solver's, to the bit); wholly inside one it is kept as one whole-entry Step part, (0, start) -> (L,
 start) for Hold and (0, start) -> (L, end) for Transition, so the surface there is encoding 10's; an
-offset partly inside is counted as mixed and neither added nor dropped (`KeptJoinRamps`, test SV4).
+offset partly inside is clipped to them (ROADS ruling B1: the solver governs where solved, encoding 10's
+shift where open, no re-fit): one part per merged open piece [f, t] of the entry, tagged with the node,
+whose value inside the piece is the encoding-10 shift - a Step part (f, start) -> (t, start) for Hold,
+a Hermite part with knots at f, t and L/2 when inside (the transition's value and slope there; it is
+quadratic on each half, so the cubic reproduces it) for Transition. A part holds its end values beyond
+its knots, so at a clip point inside the entry the part returns to 0 over one station step on the
+solved side; that step in served centre is what the census reports. The solver's parts are not touched
+(`KeptJoinRamps::clipped_offsets`, test SV4 with the unclipped whole-entry part as the recorded
+sabotage).
 A band count differing from the record's is counted and not translated. Test E6: the merge solved and the diverge a fallback (extent bound 250 m), way 10's band
 edges at its free end equal encoding 10's exactly (0.0 m); without the kept parts (the recorded
 sabotage) they differ by 1.87 m. Test

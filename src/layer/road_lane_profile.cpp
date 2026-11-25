@@ -632,6 +632,10 @@ struct LaneProfileSolver::Impl {
     }
     const NodeLaneGraph& graph(std::int64_t node) const {
         auto it = graphs.find(node);
+        // coverage edge (ROADS ruling 2026-11-25, 2b): a node outside coverage is outside the graph, so every reader (lane fates,
+        // markings, offset reach) sees no end and no link there, whatever a covered neighbour's copy shows
+        if (it == graphs.end() && std::binary_search(plan.outside_coverage_nodes.begin(), plan.outside_coverage_nodes.end(), node))
+            { NodeLaneGraph empty; empty.node_id = node; it = graphs.emplace(node, std::move(empty)).first; }
         if (it == graphs.end()) it = graphs.emplace(node, match_node_lanes(b, node, rr, lg)).first;
         return it->second;
     }

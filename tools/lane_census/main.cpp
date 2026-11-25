@@ -1601,13 +1601,13 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
 // R5 plan item 6 (--gates DERIVED_DIR): every level-2 tile of the box through two TerrainServices on the --store source scope,
 // g2m.roads.geom with lane surfaces off (encoding 10) and on (encoding 11), derived stores DERIVED_DIR/off and DERIVED_DIR/on.
 // Reference: solve_lane_surfaces over the region graph of the box (the --profiles graph). Tiles within --gate-margin tiles of the
-// box edge (default 3) count only in the "all" columns: their components may reach beyond the box, which the region graph lacks.
+// box edge (default 4) count only in the "all" columns: their components may reach beyond the box, which the region graph lacks.
 // Lines:
 //   GT tile kind1 kind0 bytes_off bytes_on jdecl_off jdecl_on   (per tile, --gate-tiles only)
 //   GW way stretch_from stretch_to max_mm samples_over         (the 20 worst served-vs-solver entries)
 //   GR way what                                                (records that differ from the region rebuild, first 20)
 //   GSUM key value                                             (the gate numbers)
-int g_gate_margin = 3;
+int g_gate_margin = 4;   // ROADS ruling 2026-11-25 (2a): 3 let a box run gate a tile whose ring reached past the box
 bool g_gate_tiles = false;
 // The first field two reference lines differ in ("" when equal bit for bit): tile independence (ROADS ruling 2026-11-25).
 // Gate (2), the station half of section 9's reconstruction bound: the largest |dv/ds| of the segment of `part` that holds s
@@ -1652,33 +1652,6 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     using namespace g2m::world;
     using Clock = std::chrono::steady_clock;
     const auto t_start = Clock::now();
-    // the reference: the region graph and its lane-surface solve
-    std::vector<RoadGraph> graphs;
-    for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
-        for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) {
-            TileKey key = k0; key.x = tx; key.y = ty;
-            auto g = derive_graph(store, scope, key);
-            if (g) graphs.push_back(std::move(*g));
-        }
-    std::vector<const RoadGraph*> ptrs;
-    for (const auto& g : graphs) ptrs.push_back(&g);
-    const auto merged = merge_road_graphs(ptrs);
-    if (!merged) { std::cerr << "merge: " << merged.error().message << '\n'; return 1; }
-    graphs.clear();
-    const auto builder = RoadReferenceBuilder::make(*merged);
-    if (!builder) { std::cerr << "builder: " << builder.error().message << '\n'; return 1; }
-    const RoadRules& rr = builtin_road_rules_de();
-    const LaneSurfaceRules lane_rules{};
-    const auto served = solve_lane_surfaces(*builder, rr, lane_rules);
-    if (!served) { std::cerr << "solve_lane_surfaces: " << served.error().message << '\n'; return 1; }
-    const auto plan = plan_road_surfaces(*builder, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
-    const LaneProfileSolver solver(*builder, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), builtin_lane_profile_rules_de(), plan);
-    const LaneSurfaceLimits& L = lane_rules.surface_limits();
-    std::size_t fallback_components = 0, solved_components = 0;
-    for (const auto& c : served->components) (c.fallback == ProfileFallback::None ? solved_components : fallback_components)++;
-    std::fprintf(stderr, "region: %zu ways, %zu solved / %zu fallback components, %.1f s\n", merged->ways.size(), solved_components,
-                 fallback_components, std::chrono::duration<double>(Clock::now() - t_start).count());
-
     const auto open_service = [&](bool lanes) {
         TerrainServiceConfig cfg;
         cfg.stores.source_dir = store_dir;
@@ -1693,6 +1666,77 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     if (!off_svc) { std::cerr << "open off: " << off_svc.error().message << '\n'; return 1; }
     auto on_svc = open_service(true);
     if (!on_svc) { std::cerr << "open on: " << on_svc.error().message << '\n'; return 1; }
+    // the reference: the region graph and its lane-surface solve. A box tile outside the release's roads.graph coverage is absent
+    // there, as in served derivation (ROADS ruling 2026-11-25, 2b: coverage edge)
+    const auto* graph_layer = (*on_svc)->manifest().find_layer(std::string(kRoadGraphLayer));
+    std::vector<TileKey> absent_graph;
+    std::vector<RoadGraph> graphs;
+    for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
+        for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) {
+            TileKey key = k0; key.x = tx; key.y = ty;
+            if (graph_layer && !graph_layer->coverage.covers(key)) { absent_graph.push_back(key); continue; }
+            auto g = derive_graph(store, scope, key);
+            if (g) graphs.push_back(std::move(*g));
+        }
+    std::sort(absent_graph.begin(), absent_graph.end());
+    std::vector<const RoadGraph*> ptrs;
+    for (const auto& g : graphs) ptrs.push_back(&g);
+    const auto merged = merge_road_graphs(ptrs);
+    if (!merged) { std::cerr << "merge: " << merged.error().message << '\n'; return 1; }
+    graphs.clear();
+    const auto builder = RoadReferenceBuilder::make(*merged);
+    if (!builder) { std::cerr << "builder: " << builder.error().message << '\n'; return 1; }
+    const RoadRules& rr = builtin_road_rules_de();
+    const LaneSurfaceRules lane_rules{};
+    const auto served = solve_lane_surfaces(*builder, rr, lane_rules, absent_graph);
+    if (!served) { std::cerr << "solve_lane_surfaces: " << served.error().message << '\n'; return 1; }
+    const auto plan = plan_road_surfaces(*builder, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), absent_graph);
+    // ROADS ruling 2026-11-25 (2b, condition 4): the components falling back at the coverage edge, their ways by class, the nodes,
+    // and how far inside the coverage each such way reaches (tiles, Chebyshev, from its nearest tile to the nearest absent one)
+    {
+        std::size_t comps = 0, ways = 0;
+        std::map<std::string, std::size_t> by_class;
+        std::int64_t depth_max = 0, way_at = 0;
+        std::size_t deep = 0;
+        const std::int64_t size = k0.size_m() * 1000;
+        const auto node_tile = [&](std::int64_t id) -> std::optional<std::pair<std::int64_t, std::int64_t>> {
+            const auto it = std::lower_bound(merged->nodes.begin(), merged->nodes.end(), id, [](const auto& n, std::int64_t v) { return n.osm_id < v; });
+            if (it == merged->nodes.end() || it->osm_id != id) return std::nullopt;
+            return std::pair{floor_div(it->position.x, size), floor_div(it->position.y, size)};
+        };
+        for (const auto& c : plan.components) {
+            if (!c.outside_coverage) continue;
+            ++comps;
+            for (const auto id : c.ways) {
+                const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const auto& w, std::int64_t v) { return w.osm_id < v; });
+                if (it == merged->ways.end() || it->osm_id != id) continue;
+                ++ways; ++by_class[tag_of(*it, "highway")];
+                std::int64_t near = std::numeric_limits<std::int64_t>::max();   // the way's own distance: its nearest node tile
+                for (const auto n : it->node_ids) {
+                    const auto nt = node_tile(n);
+                    if (!nt) continue;
+                    std::int64_t d = std::numeric_limits<std::int64_t>::max();
+                    for (const auto& a : absent_graph) d = std::min(d, std::max(std::abs(nt->first - a.x), std::abs(nt->second - a.y)));
+                    near = std::min(near, d);
+                }
+                if (near == std::numeric_limits<std::int64_t>::max()) continue;
+                if (near > 2) ++deep;
+                if (near > depth_max) { depth_max = near; way_at = id; }
+            }
+        }
+        std::printf("GSUM coverage_edge_absent_graph_tiles %zu nodes %zu components %zu ways %zu\n", absent_graph.size(),
+                    plan.outside_coverage_nodes.size(), comps, ways);
+        for (const auto& [hw, n] : by_class) std::printf("GSUM coverage_edge_ways.%s %zu\n", hw.c_str(), n);
+        std::printf("GSUM coverage_edge_depth_max_tiles %lld (way %lld) ways_deeper_than_2 %zu%s\n", static_cast<long long>(depth_max),
+                    static_cast<long long>(way_at), deep, deep ? " STOP: more than a coverage-edge fringe" : "");
+    }
+    const LaneProfileSolver solver(*builder, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), builtin_lane_profile_rules_de(), plan);
+    const LaneSurfaceLimits& L = lane_rules.surface_limits();
+    std::size_t fallback_components = 0, solved_components = 0;
+    for (const auto& c : served->components) (c.fallback == ProfileFallback::None ? solved_components : fallback_components)++;
+    std::fprintf(stderr, "region: %zu ways, %zu solved / %zu fallback components, %.1f s\n", merged->ways.size(), solved_components,
+                 fallback_components, std::chrono::duration<double>(Clock::now() - t_start).count());
+
 
     struct Col {
         std::size_t tiles = 0, kind1 = 0, kind0 = 0, jbuilt_off = 0, jbuilt_on = 0, jdecl_off = 0, jdecl_on = 0;
@@ -1733,11 +1777,17 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     std::vector<std::string> rebuild_lines;
     KeptJoinRamps kept_total;
     // ROADS ruling 2026-11-25 (3): each free end's Hold / Transition offset, by where it lies: wholly outside the record's open
-    // intervals (covered by solved parts: dropped), wholly inside (kept), or both (mixed)
+    // intervals (covered by solved parts: dropped), wholly inside (kept), or both (clipped to the open pieces)
     std::map<std::string, std::array<std::size_t, 3>> free_class;
     std::vector<std::string> free_lines;
     std::size_t free_class_disagree = 0;
     double dropped_centre_diff = 0, kept_surface_diff = 0;
+    // ROADS ruling B1: a clipped free end - inside its open pieces the centre is encoding 10's (gate: one value step), on the solved
+    // stretch the solver's (gate: 0, outside the one station step beyond each clip point); the step in served centre at each clip
+    // point inside the entry is reported, and every way over 10 mm listed
+    double clipped_open_diff = 0, clipped_solved_diff = 0, clip_step_max = 0;
+    std::size_t clip_points = 0;
+    std::vector<std::string> clip_lines;
     std::size_t free_ends = 0;
     std::set<std::int64_t> tile_fallback_components;
     for (std::int32_t ty = k0.y; ty <= k1.y; ++ty) {
@@ -1887,8 +1937,43 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                                     solver_off = std::max(solver_off, std::abs(v) * 1000.0);
                                 }
                                 const int cls = covered == 0 ? 0 : covered >= len_mm ? 1 : 2;
-                                if ((cls == 0) != (k.dropped_offsets == 1) || (cls == 1) != (k.kept_offsets == 1) || (cls == 2) != (k.mixed_offsets == 1))
+                                if ((cls == 0) != (k.dropped_offsets == 1) || (cls == 1) != (k.kept_offsets == 1) || (cls == 2) != (k.clipped_offsets == 1))
                                     ++free_class_disagree;
+                                if (cls == 2) {
+                                    std::vector<std::pair<std::int64_t, std::int64_t>> pieces;
+                                    for (const auto& [f, to] : cover) {
+                                        if (!pieces.empty() && f <= pieces.back().second) pieces.back().second = std::max(pieces.back().second, to);
+                                        else pieces.push_back({f, to});
+                                    }
+                                    const double st = static_cast<double>(L.station_step_mm) / 1000.0;
+                                    const auto sum = [](const LaneSurfaceRecord& r, double s) { double v = 0; for (const auto& p : r.offset) v += lane_part_value(p, s); return v; };
+                                    const auto where = [&](double s) {   // 1 open, 0 solved, -1 within one station step beyond a clip point
+                                        for (const auto& [f, to] : pieces) {
+                                            const double a = static_cast<double>(f) / 1000.0, b = static_cast<double>(to) / 1000.0;
+                                            if (s >= a && s <= b) return 1;
+                                            if ((f > 0 && s > a - st && s < a) || (to < len_mm && s > b && s < b + st)) return -1;
+                                        }
+                                        return 0;
+                                    };
+                                    for (double s = 0; s <= len + 1e-9; s += 0.125) {
+                                        const int w = where(s);
+                                        if (w == 1) clipped_open_diff = std::max(clipped_open_diff, std::abs(sum(*rebuilt, s) - oxs.offset_m(s)) * 1000.0);
+                                        else if (w == 0) clipped_solved_diff = std::max(clipped_solved_diff, std::abs(sum(*rebuilt, s) - sum(solver_cut, s)) * 1000.0);
+                                    }
+                                    for (const auto& [f, to] : pieces)
+                                        for (const auto [c, out] : {std::pair{f, f - L.station_step_mm}, std::pair{to, to + L.station_step_mm}}) {
+                                            if (c <= 0 || c >= len_mm) continue;
+                                            ++clip_points;
+                                            const double step = std::abs(sum(*rebuilt, static_cast<double>(c) / 1000.0) - sum(*rebuilt, static_cast<double>(out) / 1000.0)) * 1000.0;
+                                            clip_step_max = std::max(clip_step_max, step);
+                                            char cb[192];
+                                            std::snprintf(cb, sizeof cb, "CLIP %lld %u-%u at %lld mm step %.1f mm solver %.1f mm encoding10 %.1f mm%s", static_cast<long long>(entry.way_id),
+                                                          entry.stretch.start_ref, entry.stretch.end_ref, static_cast<long long>(c), step,
+                                                          sum(solver_cut, static_cast<double>(c) / 1000.0) * 1000.0, oxs.offset_m(static_cast<double>(c) / 1000.0) * 1000.0,
+                                                          step > 10.0 ? " OVER_10MM" : "");
+                                            clip_lines.push_back(cb);
+                                        }
+                                }
                                 if (cls == 0) {   // dropped: the served centre must be the solver's, to the bit
                                     for (double s = 0; s <= len + 1e-9; s += 0.5) {
                                         double a = 0, b = 0;
@@ -1914,7 +1999,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                                 char buf[256];
                                 std::snprintf(buf, sizeof buf, "FE %lld %u-%u %s %s %s open %lld/%lld mm offset %d..%d mm solver_offset_max %.1f mm %s",
                                               static_cast<long long>(entry.way_id), entry.stretch.start_ref, entry.stretch.end_ref, hw.c_str(),
-                                              oxs.offset.mode == OffsetMode::Hold ? "hold" : "transition", cls == 0 ? "dropped" : cls == 1 ? "kept" : "MIXED",
+                                              oxs.offset.mode == OffsetMode::Hold ? "hold" : "transition", cls == 0 ? "dropped" : cls == 1 ? "kept" : "clipped",
                                               static_cast<long long>(covered), static_cast<long long>(len_mm), oxs.offset.start_mm, oxs.offset.end_mm,
                                               solver_off, in ? "inner" : "edge");
                                 free_lines.push_back(buf);
@@ -2047,7 +2132,11 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     for (const auto& l : free_lines) std::printf("%s\n", l.c_str());
     std::printf("GSUM free_hold_class_disagree %zu\nGSUM free_dropped_centre_max_diff_mm %.6f\nGSUM free_kept_surface_max_diff_mm %.6f\n",
                 free_class_disagree, dropped_centre_diff, kept_surface_diff);
-    for (const auto& [hw, n] : free_class) std::printf("GSUM free_hold.%s dropped %zu kept %zu mixed %zu\n", hw.c_str(), n[0], n[1], n[2]);
+    for (const auto& l : clip_lines) std::printf("%s\n", l.c_str());
+    std::printf("GSUM free_clipped_open_max_diff_mm %.6f (gate <= value step)\nGSUM free_clipped_solved_max_diff_mm %.6f (gate 0)\n"
+                "GSUM free_clip_points %zu step_max_mm %.1f (reported; ways over 10 mm marked OVER_10MM)\n",
+                clipped_open_diff, clipped_solved_diff, clip_points, clip_step_max);
+    for (const auto& [hw, n] : free_class) std::printf("GSUM free_hold.%s dropped %zu kept %zu clipped %zu\n", hw.c_str(), n[0], n[1], n[2]);
     std::printf("GSUM cross_tile_checks %zu\nGSUM cross_tile_multi_ways %zu\nGSUM cross_tile_diff %zu\nGSUM cross_tile_diff_ways %zu\nGSUM record_without_region_solve %zu\n",
                 cross_checks, cross_multi_ways.size(), cross_diff, cross_diff_ways.size(), solved_mismatch);
     std::printf("GSUM rebuild_checks %zu\nGSUM rebuild_mismatch %zu\nGSUM rebuild_inner_mismatch %zu\nGSUM rebuild_no_encoding10_entry %zu\n",
@@ -2055,12 +2144,11 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     std::printf("GSUM free_end_entries %zu\nGSUM kept_offset_ramps %zu\nGSUM kept_width_ramps %zu\nGSUM kept_untranslated_offsets %zu\nGSUM kept_band_mismatches %zu\n",
                 free_ends, kept_total.offset_ramps, kept_total.width_ramps, kept_total.untranslated_offsets, kept_total.band_mismatches);
     std::printf("GSUM seconds %.1f\n", std::chrono::duration<double>(Clock::now() - t_start).count());
-    // hard gates (ROADS 2026-11-25): tile independence of the reference line, the free ends' dropped / kept rule, no mixed end
-    const bool gates_ok = cross_diff == 0 && ref_inner_diff == 0 && inner_n_over == 0 && free_class_disagree == 0 && dropped_centre_diff == 0 && kept_surface_diff <= static_cast<double>(L.value_step_mm);
-    std::size_t mixed = 0;
-    for (const auto& [hw, n] : free_class) mixed += n[2];
-    std::printf("GSUM hard_gates %s (mixed free ends %zu)\n", gates_ok && mixed == 0 ? "pass" : "FAIL", mixed);
-    return gates_ok && mixed == 0 ? 0 : 2;
+    // hard gates (ROADS 2026-11-25): tile independence of the reference line, the free ends' dropped / kept / clipped rule
+    const bool gates_ok = cross_diff == 0 && ref_inner_diff == 0 && inner_n_over == 0 && free_class_disagree == 0 && dropped_centre_diff == 0 && kept_surface_diff <= static_cast<double>(L.value_step_mm) &&
+                          clipped_open_diff <= static_cast<double>(L.value_step_mm) && clipped_solved_diff == 0;
+    std::printf("GSUM hard_gates %s\n", gates_ok ? "pass" : "FAIL");
+    return gates_ok ? 0 : 2;
 }
 
 // ROADS ruling 2026-11-25 (closure cap, item 2): how far the home data is from the caps of a served roads.geom tile with lane

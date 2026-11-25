@@ -19,6 +19,7 @@
 #include "g2m/layer/road_rules.h"
 #include "g2m/layer/road_surface_plan.h"
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace g2m {
@@ -49,7 +50,8 @@ struct ServedLaneWay {
     std::vector<std::int64_t> closed;         // the junction nodes `open` was taken with (both components' with two), ascending
     double edge_band_m = 0;                   // LaneProfileSolver::edge_band_m: the facing bands' ramp outside an open interval
     // The way's first / last node is not a linked node of its solved components (a fallback component's node, or no link): no solved
-    // rule governs that end, so encoding 10's join ramp there is kept (keep_join_ramps, ROADS ruling 1).
+    // rule governs that end, so encoding 10's join ramp there is kept (keep_join_ramps, ROADS ruling 1). An end at a node outside
+    // coverage (SurfacePlan::outside_coverage_nodes) is never free: its encoding-10 ramp depends on the tile, so it keeps none.
     bool start_free = false, end_free = false;
     std::int64_t start_node = 0, end_node = 0;
     std::vector<BoundaryMarkings> boundaries; // ascending boundary; runs tile [0, round(profile.length_m)] in mm
@@ -89,8 +91,9 @@ struct ServedLaneSurfaces {
 };
 // plan_road_surfaces, LaneProfileSolver, solve_components (merge rounds) and the marking table over `builder`'s graph. A component
 // with a node outside that graph is truncated and takes the plan fallback, so the caller's graph must hold whole components (the
-// deriver's ring walk).
-Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneSurfaceRules& rules = {});
+// deriver's ring walk). `absent_graph_tiles`: plan_road_surfaces' coverage edge (the absent roads.graph tiles the caller knows).
+Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneSurfaceRules& rules = {},
+                                               std::span<const TileKey> absent_graph_tiles = {});
 
 // The section-9 record of one entry of `way`: its parts restricted to [cut_m, cut_m + length_m] (bracketing knots kept, a part
 // constant on the entry reduced to one knot at 0, a part zero on the entry dropped), the open intervals clipped, the runs clipped to
@@ -110,8 +113,9 @@ struct KeptJoinRamps {
     std::size_t untranslated_offsets = 0;   // Hold / Transition at a free end (= dropped + kept + mixed)
     // where such an offset lies (ROADS ruling 2026-11-25 (3)): wholly outside the record's open intervals, where the solved parts
     // set the centre - dropped; wholly inside one, where no solved part reaches - kept as one whole-entry part, so the served
-    // centre there is encoding 10's; both - mixed, neither added nor dropped silently: counted for the caller to report
-    std::size_t dropped_offsets = 0, kept_offsets = 0, mixed_offsets = 0;
+    // centre there is encoding 10's; both - clipped (ROADS ruling B1): one part per open piece of the entry, encoding 10's shift
+    // inside it, back to 0 one station step beyond each clip point inside the entry
+    std::size_t dropped_offsets = 0, kept_offsets = 0, clipped_offsets = 0;
     std::size_t band_mismatches = 0;
 };
 KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection& ramped, bool at_start, bool at_end, std::int64_t start_node,

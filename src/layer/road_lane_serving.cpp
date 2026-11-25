@@ -53,11 +53,12 @@ const LaneComponentRecord* ServedLaneSurfaces::component(std::int64_t id) const 
     return it != components.end() && it->id == id ? &*it : nullptr;
 }
 
-Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneSurfaceRules& rules) {
+Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneSurfaceRules& rules,
+                                               std::span<const TileKey> absent_graph_tiles) {
     const auto& lg = rules.lane_graph_rules();
     const auto& sr = rules.surface_rules();
     const auto& pr = rules.profile_rules();
-    const auto plan = plan_road_surfaces(builder, road_rules, lg, sr);
+    const auto plan = plan_road_surfaces(builder, road_rules, lg, sr, absent_graph_tiles);
     LaneProfileSolver solver(builder, road_rules, lg, sr, pr, plan);
     const MergedProfiles mp = solve_components(solver, plan, sr, pr);
     ServedLaneSurfaces out;
@@ -96,7 +97,12 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
             return false;
         };
         sw.start_node = gw->node_ids.front(); sw.end_node = gw->node_ids.back();
-        sw.start_free = !linked(sw.start_node); sw.end_free = !linked(sw.end_node);
+        // coverage edge: an end at a node outside coverage keeps no join ramp either (encoding 10's ramp there reads whatever a
+        // covered neighbour's copy shows at the node, so it is not the same from every tile)
+        const auto outside = [&](std::int64_t node) {
+            return std::binary_search(plan.outside_coverage_nodes.begin(), plan.outside_coverage_nodes.end(), node);
+        };
+        sw.start_free = !linked(sw.start_node) && !outside(sw.start_node); sw.end_free = !linked(sw.end_node) && !outside(sw.end_node);
         return true;
     };
     for (std::size_t lo = 0; lo < pieces.size();) {
@@ -229,15 +235,56 @@ KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection&
             if (t > f) cover.push_back({f, t});
         }
         std::sort(cover.begin(), cover.end());
-        std::int64_t covered = 0, reach = 0;
-        for (const auto& [f, t] : cover) { const std::int64_t a = std::max(f, reach); if (t > a) { covered += t - a; reach = t; } }
-        if (covered == 0) ++k.dropped_offsets;
-        else if (covered < len_mm || len_mm <= 0) ++k.mixed_offsets;
-        else {
+        std::vector<std::pair<std::int64_t, std::int64_t>> pieces;   // the open intervals inside the entry, merged and disjoint
+        for (const auto& [f, t] : cover) {
+            if (!pieces.empty() && f <= pieces.back().second) pieces.back().second = std::max(pieces.back().second, t);
+            else pieces.push_back({f, t});
+        }
+        std::int64_t covered = 0;
+        for (const auto& [f, t] : pieces) covered += t - f;
+        const std::int64_t node = at_start ? start_node : end_node;
+        if (covered == 0 || len_mm <= 0) ++k.dropped_offsets;
+        else if (covered >= len_mm) {
             // Hold: start_mm over the whole entry; Transition: start_mm + (end_mm - start_mm) S(s / L) - one step part over the entry
             const std::int64_t v1 = off.mode == OffsetMode::Hold ? off.start_mm : off.end_mm;
-            record.offset.push_back(part(at_start ? start_node : end_node, 0, off.start_mm, len_mm, v1));
+            record.offset.push_back(part(node, 0, off.start_mm, len_mm, v1));
             ++k.kept_offsets;
+        } else {
+            // ROADS ruling 2026-11-25 (B1): the kept part is clipped to the open intervals - the solver governs where solved, encoding
+            // 10's shift where open, no re-fit. One part per open piece [f, t], its value at every point the encoding-10 shift. A part
+            // holds its end values beyond its knots, so a piece ending inside the entry returns to 0 over one station step beyond the
+            // clip point, on the solved side (the step in served centre the census reports); the solver's parts are not touched.
+            const std::int64_t st = L.station_step_mm;
+            const double dv = static_cast<double>(off.end_mm - off.start_mm), lm = static_cast<double>(len_mm);
+            const auto qv = [&](double mm) { return std::llround(mm / static_cast<double>(L.value_step_mm)) * L.value_step_mm; };
+            for (const auto& [f, t] : pieces) {
+                LanePartRecord p; p.rule = ProfileRule::Relax; p.node_id = node;
+                if (off.mode == OffsetMode::Hold) {
+                    p.kind = KnotKind::Step;
+                    if (f > 0) p.knots.push_back({f - st, 0, 0});
+                    p.knots.push_back({f, off.start_mm, 0});
+                    p.knots.push_back({t, off.start_mm, 0});
+                    if (t < len_mm) p.knots.push_back({t + st, 0, 0});
+                } else {
+                    // the transition start + dv S(s / L) is quadratic on [0, L/2] and [L/2, L]: Hermite knots at the clip points and
+                    // at L/2 reproduce it (value and slope of the transition at each knot)
+                    p.kind = KnotKind::Hermite;
+                    const auto knot = [&](std::int64_t s) {
+                        const double u = static_cast<double>(s) / lm;
+                        const double slope = dv * (u <= 0.5 ? 4.0 * u : 4.0 * (1.0 - u)) / lm;   // mm per mm
+                        const std::int64_t d = std::llround(slope * 1e9 / static_cast<double>(L.slope_step_nm_per_m)) * L.slope_step_nm_per_m;
+                        return LaneKnotMm{s, qv(static_cast<double>(off.start_mm) + dv * road_smooth_step(u)), d};
+                    };
+                    if (f > 0) p.knots.push_back({f - st, 0, 0});
+                    p.knots.push_back(knot(f));
+                    const std::int64_t mid = (len_mm / 2 / st) * st;
+                    if (mid > f && mid < t) p.knots.push_back(knot(mid));
+                    p.knots.push_back(knot(t));
+                    if (t < len_mm) p.knots.push_back({t + st, 0, 0});
+                }
+                record.offset.push_back(std::move(p));
+            }
+            ++k.clipped_offsets;
         }
     }
     if (ramped.bands.size() != record.width.size()) { ++k.band_mismatches; return k; }

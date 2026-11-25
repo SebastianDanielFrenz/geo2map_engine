@@ -250,12 +250,13 @@ Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const
     if (request.inputs.size() != expected->size()) return make_error(ErrorCode::InvalidArgument, "roads.geom: incomplete dependency set");
     std::set<InputTileRef> seen; std::vector<HeightTile> heights; std::vector<RoadGraphTile> context_tiles, crossing_tiles;
     std::optional<VerticalDatum> datum, known_datum; std::size_t bytes = 0;
+    std::vector<TileKey> absent_graph;   // the lane plan's coverage edge (ROADS ruling 2026-11-25, 2b)
     for (const auto& input : request.inputs) {
         if (!std::binary_search(expected->begin(), expected->end(), input.ref) || !seen.insert(input.ref).second)
             return make_error(ErrorCode::Malformed, "roads.geom: unexpected or duplicate dependency");
         if (input.body.size() > kMaxBodyRawSize - bytes) return make_error(ErrorCode::LimitExceeded, "roads.geom: input byte budget"); bytes += input.body.size();
         // A context graph tile outside the release's coverage is explicitly absent: no way is known there.
-        if (input.ref.layer == kRoadGraphLayer && input.ref.key != request.target && !input.header) continue;
+        if (input.ref.layer == kRoadGraphLayer && input.ref.key != request.target && !input.header) { absent_graph.push_back(input.ref.key); continue; }
         // Stage 12-1: an elev.base tile the release's coverage excludes is explicitly absent. The sampler reports it as missing,
         // and only the stretches (and completion walks) that need it decline; the rest of the tile builds. Inside coverage
         // an absent DEM tile stays a hard error (never a silently clipped profile from a store or timing gap).
@@ -302,7 +303,8 @@ Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const
     std::vector<const HeightTile*> views; for (const auto& height : heights) views.push_back(&height);
     const auto dem = RoadDemSampler::make(views); if (!dem) return dem.error();
     RoadProfileLimits limits; limits.reference.allow_curvature_exceptions = true;
-    RoadLaneSurfaceOptions lanes; lanes.enabled = options_.lane_surfaces;
+    std::sort(absent_graph.begin(), absent_graph.end());
+    RoadLaneSurfaceOptions lanes; lanes.enabled = options_.lane_surfaces; lanes.absent_graph_tiles = absent_graph;
     const auto geometry = build_road_geom_tile(*graph, *dem, limits, &*context, builtin_road_rules_de(), served_road_completion_options(),
         nullptr, underpass, lanes);
     if (!geometry) return geometry.error();

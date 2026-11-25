@@ -5,6 +5,7 @@
 #include "g2m/layer/road_geom_records.h"
 #include "g2m/layer/road_lane_surface.h"
 #include <optional>
+#include <span>
 namespace g2m {
 inline constexpr std::string_view kRoadGeomLayer = "g2m.roads.geom";
 // Encoding 10 (merge lanes and exits, decision G2M-028): the byte layout of encoding 9. The value domains grew: JoinKind 5
@@ -212,6 +213,8 @@ struct LaneSurfaceRules;   // road_lane_serving.h
 struct RoadLaneSurfaceOptions {
     bool enabled = false;
     const LaneSurfaceRules* rules = nullptr;   // null: the built-in German set
+    // the context's roads.graph tiles that are absent (outside coverage), sorted: the lane plan's coverage edge
+    std::span<const TileKey> absent_graph_tiles;
 };
 // Every graph stretch has exactly one accepted profile or explicit decline.
 // Consumers must inspect declines; this is never an implicitly complete mesh.

@@ -336,7 +336,7 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
     std::optional<ServedLaneSurfaces> served;
     RoadProfileLimits lane_limits = profile_limits;
     if (lanes.enabled) {
-        auto s = solve_lane_surfaces(*builder, rules, lane_rules); if (!s) return s.error();
+        auto s = solve_lane_surfaces(*builder, rules, lane_rules, lanes.absent_graph_tiles); if (!s) return s.error();
         served = std::move(*s);
         lane_limits.reference = lane_profile_fit_limits(rules, lane_rules.profile_rules());
         result.encoding = kRoadGeomEncodingLaneSurfaces;

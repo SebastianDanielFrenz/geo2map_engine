@@ -141,6 +141,7 @@ struct SurfaceComponent {
     double extent_m = 0;               // bbox diagonal of the claimed geometry (whole ways for unanchored ones)
     double min_x = 0, min_y = 0, max_x = 0, max_y = 0;
     bool truncated = false;
+    bool outside_coverage = false;     // holds a way end at a node whose own roads.graph tile is absent (truncated, coverage edge)
     SurfaceFallback fallback = SurfaceFallback::None;   // OverWays / OverExtent / Truncated: the whole component falls back
 };
 struct SurfacePlan {
@@ -151,6 +152,7 @@ struct SurfacePlan {
     std::vector<SurfaceFallbackNode> fallback_nodes;   // NoRejoin / BadProjection / Cycle, ascending (node, way)
     std::size_t nodes_matched = 0;
     std::size_t fork_merge_nodes = 0;  // grade-separated nodes with at least one secondary end
+    std::vector<std::int64_t> outside_coverage_nodes;   // way-end nodes in an absent roads.graph tile (coverage edge), ascending
 };
 
 // The shared interval of `secondary` at node `graph` (match_node_lanes' result there).
@@ -158,6 +160,11 @@ SharedInterval measure_shared_interval(const RoadReferenceBuilder& builder, cons
                                        const RoadRules& road_rules, const LaneGraphRules& lg_rules, const SurfacePlanRules& rules);
 
 // The whole plan over every node of the builder's graph shared by two or more ways.
+// Coverage edge (ROADS ruling 2026-11-25, 2b): `absent_graph_tiles` (sorted, level-2 roads.graph keys of one zone) are the tiles the
+// caller knows to be absent (outside the release's coverage). A node whose OWN tile is listed is outside the graph for the plan: it is
+// never matched as a junction, whatever ways a covered neighbour tile shows there, and every way end at it seeds a component of its own
+// (never united with another way's end there) that is truncated, so the component holding it takes the Truncated fallback in every
+// tile. A component that merely shares a way with it is unaffected (the two-component rule).
 SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneGraphRules& lg_rules,
-                               const SurfacePlanRules& rules);
+                               const SurfacePlanRules& rules, std::span<const TileKey> absent_graph_tiles = {});
 } // namespace g2m

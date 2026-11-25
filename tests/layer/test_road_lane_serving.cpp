@@ -63,13 +63,17 @@ InputTile input_tile(std::string layer, TileKey key, const TileBody& body, Verti
 }
 // The server protocol (inputs_for, then additional_inputs_for until nothing new, then derive) over `world` with a flat DEM;
 // `graph_tiles` receives the roads.graph tiles the deriver asked for.
-// `drop` (sabotage): that tile's roads.graph is served without its ways.
+// `drop` (sabotage): that tile's roads.graph is served without its ways. `absent`: those roads.graph tiles are outside the
+// release's coverage (no header, the server's outside_coverage flag set).
 RoadGeomTile derive_tile(const RoadGraph& world, const TileKey& target, bool lanes, std::vector<TileKey>* graph_tiles = nullptr,
-                         const TileKey* drop = nullptr) {
+                         const TileKey* drop = nullptr, const std::vector<TileKey>* absent = nullptr) {
     RoadGeomDeriver deriver(RoadGeomDeriverOptions{lanes});
     std::vector<InputTile> inputs;
     const auto resolve = [&](const InputTileRef& ref) {
         if (ref.layer == kRoadGraphLayer) {
+            if (absent && std::find(absent->begin(), absent->end(), ref.key) != absent->end()) {
+                InputTile out; out.ref = ref; out.outside_coverage = true; return out;
+            }
             auto g = select_road_graph_tile(world, ref.key); REQUIRE(g);
             if (drop && ref.key == *drop) { g->graph.nodes.clear(); g->graph.ways.clear(); g->graph.edges.clear(); g->owned_edges.clear(); g->restrictions.clear(); }
             return input_tile(ref.layer, ref.key, *encode_road_graph(*g));
@@ -128,6 +132,18 @@ RoadGraph chain_graph(bool slow_diverge = false) {
                {6, slow_diverge ? at(2500, 500) : at(2300, 500)}, {7, slow_diverge ? at(2500, 488) : at(2300, 488)}};
     return with_edges(std::move(g), {way(11, {1, 2}, oneway(2)), way(31, {4, 2}, oneway(1, "trunk_link")), way(10, {2, 3}, oneway(3)),
         way(15, {3, 6}, oneway(2)), way(32, {3, 7}, oneway(1, "trunk_link"))});
+}
+// Coverage edge (ROADS ruling 2026-11-25, 2b). Tiles 1024 m, y at 1500 m, traffic westward. A 2-lane trunk (11) and a 1-lane link
+// (31) come from tile 4 and merge at node 2 (x = 3950 m, tile 3) into the 3-lane trunk way 10, which runs through tiles 2 and 1 to
+// node 6 (x = 1324 m, tile 1), where it diverges into a 2-lane trunk (15) and a 1-lane link (32). Tile 3 is outside coverage, so
+// ways 11 and 31 are known only from tile 4's copy. Way 40, an unrelated road from tile 2 to tile 4, makes tile 2's stage-1 context
+// pull tile 4; tile 1's never does. Way 10 is anchored between the merge (at the absent node 2) and the diverge (covered).
+RoadGraph coverage_edge_graph() {
+    RoadGraph g;
+    g.nodes = {{1, at(4150, 1500)}, {4, at(4150, 1488)}, {2, at(3950, 1500)}, {5, at(2100, 1500)}, {6, at(1324, 1500)},
+               {7, at(1124, 1500)}, {8, at(1124, 1488)}, {20, at(2900, 1800)}, {21, at(4400, 1800)}};
+    return with_edges(std::move(g), {way(11, {1, 2}, oneway(2)), way(31, {4, 2}, oneway(1, "trunk_link")), way(10, {2, 5, 6}, oneway(3)),
+        way(15, {6, 7}, oneway(2)), way(32, {6, 8}, oneway(1, "trunk_link")), way(40, {20, 21}, oneway(1, "secondary"))});
 }
 // A way's entries with their section-9 records, in tile order.
 std::vector<std::pair<RoadGeomEntry, std::optional<LaneSurfaceRecord>>> records_of(const RoadGeomTile& tile, std::int64_t way_id) {
@@ -616,7 +632,7 @@ TEST_CASE("SV3 an entry no open interval reaches stores no edge band, so its rec
     check(100, 140, true);    // [100, 240]: the interval starts 10 m beyond the entry, inside the 20 m edge band
 }
 
-TEST_CASE("SV4 a free end's Hold / Transition offset: dropped outside the open intervals, kept as one whole-entry part inside, mixed counted", "[layer][roads][lane_surface]") {
+TEST_CASE("SV4 a free end's Hold / Transition offset: dropped outside the open intervals, kept as one whole-entry part inside, clipped to them when both", "[layer][roads][lane_surface]") {
     const auto& L = builtin_lane_surface_limits_de();
     const double len = 20.0;
     const std::int64_t len_mm = 20000;
@@ -642,7 +658,7 @@ TEST_CASE("SV4 a free end's Hold / Transition offset: dropped outside the open i
             const auto kd = keep_join_ramps(dropped, xs, true, false, 11, 12, len, L);
             CHECK(kd.untranslated_offsets == 1);
             CHECK(kd.dropped_offsets == 1);
-            CHECK(kd.kept_offsets + kd.mixed_offsets == 0);
+            CHECK(kd.kept_offsets + kd.clipped_offsets == 0);
             CHECK(dropped == before);
             // kept: the entry lies in an open interval, the served surface is encoding 10's to one value step
             auto kept = record_with({{-5000, len_mm + 5000}});
@@ -663,11 +679,62 @@ TEST_CASE("SV4 a free end's Hold / Transition offset: dropped outside the open i
                 for (std::size_t i = 0; i < on.size(); ++i) worst = std::max(worst, std::abs(on[i] - off[i]) * 1000.0);
             }
             CHECK(worst <= static_cast<double>(L.value_step_mm));
-            // mixed: an interval covers part of the entry - neither added nor dropped silently
-            auto mixed = record_with({{5000, 10000}});
-            const auto km = keep_join_ramps(mixed, xs, true, false, 11, 12, len, L);
-            CHECK(km.mixed_offsets == 1);
-            CHECK(mixed.offset.empty());
+            // clipped (ROADS ruling B1): intervals cover part of the entry - the kept part is clipped to them. A solved part lives on
+            // the stretch between them; it is untouched, the served centre there is the solver's to the bit, and inside the intervals it
+            // is encoding 10's to one value step. The piece [5, 10] m ends inside the entry, the piece [15, 25] m reaches past its end.
+            auto mixed = record_with({{5000, 10000}, {15000, 25000}});
+            LanePartRecord solved; solved.kind = KnotKind::Step; solved.rule = ProfileRule::Relax; solved.node_id = 7;
+            solved.knots = {{10500, 0, 0}, {12000, 800, 0}, {14500, 0, 0}};
+            mixed.offset.push_back(solved);
+            const auto solver_only = mixed;
+            const auto km = keep_join_ramps(mixed, xs, false, true, 11, 12, len, L);
+            CHECK(km.clipped_offsets == 1);
+            CHECK(km.kept_offsets + km.dropped_offsets == 0);
+            REQUIRE(mixed.offset.size() == 3);
+            CHECK(mixed.offset[0] == solved);
+            for (std::size_t i = 1; i < mixed.offset.size(); ++i) {
+                CHECK(mixed.offset[i].node_id == 12);
+                CHECK(mixed.offset[i].kind == (mode == OffsetMode::Hold ? KnotKind::Step : KnotKind::Hermite));
+            }
+            {   // the clipped parts are a valid record
+                LaneSurfaceSection sec;
+                sec.entries.push_back(mixed);
+                sec.entries.back()->edge_band_mm = 5000;
+                sec.entries.back()->components = {1};
+                sec.components.push_back(LaneComponentRecord{});
+                sec.components.back().id = 1;
+                const LaneSurfaceEntryShape shape{1, len_mm};
+                const auto v = validate_lane_surface_section(sec, std::span(&shape, 1), L);
+                if (!v) UNSCOPED_INFO(v.error().message);
+                CHECK(bool(v));
+            }
+            const auto sum = [](const LaneSurfaceRecord& r, double s) { double v = 0; for (const auto& p : r.offset) v += lane_part_value(p, s); return v; };
+            const auto in_open = [](double s) { return (s >= 5.0 && s <= 10.0) || s >= 15.0; };
+            const auto near_clip = [&](double s) {   // the station step beyond a clip point inside the entry, where the part returns to 0
+                const double st = static_cast<double>(L.station_step_mm) / 1000.0;
+                return (s > 10.0 && s < 10.0 + st) || (s > 15.0 - st && s < 15.0) || (s > 5.0 - st && s < 5.0);
+            };
+            const auto gate = [&](const LaneSurfaceRecord& r, double& open_worst, double& solved_worst) {
+                open_worst = 0; solved_worst = 0;
+                for (double s = 0; s <= len + 1e-9; s += 0.125) {
+                    if (near_clip(s)) continue;
+                    if (in_open(s)) open_worst = std::max(open_worst, std::abs(sum(r, s) - xs.offset_m(s)) * 1000.0);
+                    else solved_worst = std::max(solved_worst, std::abs(sum(r, s) - sum(solver_only, s)) * 1000.0);
+                }
+            };
+            double open_worst = 0, solved_worst = 0;
+            gate(mixed, open_worst, solved_worst);
+            CHECK(open_worst <= static_cast<double>(L.value_step_mm));
+            CHECK(solved_worst == 0.0);
+            // the clip boundaries: the step in served centre is the encoding-10 shift there
+            CHECK(std::abs(sum(mixed, 10.0) - sum(mixed, 10.0 + static_cast<double>(L.station_step_mm) / 1000.0) - xs.offset_m(10.0)) < 0.002);
+            // sabotage: the unclipped whole-entry part over the solved stretch moves its centre by the full shift
+            auto unclipped = solver_only;
+            unclipped.offset.push_back(mixed.offset[1]);
+            unclipped.offset.back().knots = {{0, xs.offset.start_mm, 0}, {len_mm, mode == OffsetMode::Hold ? xs.offset.start_mm : xs.offset.end_mm, 0}};
+            unclipped.offset.back().kind = KnotKind::Step;
+            gate(unclipped, open_worst, solved_worst);
+            CHECK(solved_worst > 200.0);
         }
     }
 }
@@ -711,5 +778,68 @@ TEST_CASE("E7d a way's reference line is the same bytes from every tile that ser
         CAPTURE(record_differ, good_differ);
         CHECK(good_differ == 0);
         CHECK(record_differ > 0);
+    }
+}
+
+TEST_CASE("E7e coverage edge: a node in an absent graph tile is no junction, whatever a covered neighbour's copy shows there", "[layer][roads][lane_surface]") {
+    const auto world = coverage_edge_graph();
+    const TileKey t1{zone, 2, 1, 1}, t2{zone, 2, 2, 1}, t3{zone, 2, 3, 1}, t4{zone, 2, 4, 1};
+    const std::vector<TileKey> absent{t3};
+    std::vector<TileKey> read1, read2;
+    const auto a = derive_tile(world, t1, true, &read1, nullptr, &absent), b = derive_tile(world, t2, true, &read2, nullptr, &absent);
+    // the premise: only tile 2 pulls the neighbour holding the copy of ways 11 and 31
+    CHECK(std::find(read2.begin(), read2.end(), t4) != read2.end());
+    CHECK(std::find(read1.begin(), read1.end(), t4) == read1.end());
+    // identical records and lengths of way 10 from both tiles; its record lists the diverge's component only (node 6), the merge
+    // end at the absent node falls back (two-component rule: the other end stays solved)
+    const auto check_same = [&](const RoadGeomTile& x, const RoadGeomTile& y, std::size_t& differ, std::size_t& solved) {
+        const auto rx = records_of(x, 10), ry = records_of(y, 10);
+        REQUIRE_FALSE(rx.empty());
+        if (rx.size() != ry.size()) { ++differ; return; }
+        for (std::size_t i = 0; i < rx.size(); ++i) {
+            if (!same_entry(rx[i].first, ry[i].first) || !(rx[i].second == ry[i].second)) ++differ;
+            if (!rx[i].second) continue;
+            ++solved;
+            for (const auto c : rx[i].second->components) {
+                const auto* cx = component_in(x, c); const auto* cy = component_in(y, c);
+                if (!cx || !cy || !(*cx == *cy)) ++differ;
+            }
+        }
+    };
+    std::size_t differ = 0, solved = 0;
+    check_same(a, b, differ, solved);
+    CHECK(differ == 0);
+    CHECK(solved >= 1);
+    // the free end at the absent node keeps no encoding-10 join ramp: encoding 10 itself reads the neighbour's copy there (lanes
+    // off, tile 2 ramps the merge's 1750 mm shift, tile 1 sees a dead end), so its ramp is not the same from every tile
+    for (const auto* x : {&a, &b})
+        for (const auto& r : records_of(*x, 10))
+            if (r.second) for (const auto& part : r.second->offset) CHECK(part.node_id != 2);
+    for (const auto& r : records_of(b, 10)) if (r.second) CHECK(r.second->components == std::vector<std::int64_t>{6});
+    // the plan over tile 2's context: the absent node is listed, its components are truncated, the diverge's is not
+    {
+        std::vector<const RoadGraph*> graphs;
+        std::vector<RoadGraphTile> tiles;
+        for (const auto& k : read2) if (k != t3) { auto g = select_road_graph_tile(world, k); REQUIRE(g); tiles.push_back(std::move(*g)); }
+        for (const auto& tile : tiles) graphs.push_back(&tile.graph);
+        const auto context = merge_road_graphs(graphs); REQUIRE(context);
+        const auto builder = RoadReferenceBuilder::make(*context); REQUIRE(builder);
+        const auto plan = plan_road_surfaces(*builder, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), absent);
+        CHECK(plan.outside_coverage_nodes == std::vector<std::int64_t>{2});
+        std::size_t outside = 0;
+        for (const auto& c : plan.components) {
+            CHECK(std::find(c.nodes.begin(), c.nodes.end(), 2) == c.nodes.end());
+            if (c.outside_coverage) { ++outside; CHECK(c.fallback == SurfaceFallback::Truncated); }
+            if (std::find(c.nodes.begin(), c.nodes.end(), 6) != c.nodes.end()) CHECK(c.fallback == SurfaceFallback::None);
+        }
+        CHECK(outside == 3);   // the ends of ways 10, 11 and 31 at node 2, one component each
+    }
+    {   // sabotage: tile 3 served present but empty, so the plan honours the neighbour's copy and tile 2 solves the merge at node 2
+        std::vector<TileKey> r1, r2;
+        const auto sa = derive_tile(world, t1, true, &r1, &t3), sb = derive_tile(world, t2, true, &r2, &t3);
+        std::size_t bad = 0, bad_solved = 0;
+        check_same(sa, sb, bad, bad_solved);
+        CAPTURE(bad);
+        CHECK(bad > 0);
     }
 }
