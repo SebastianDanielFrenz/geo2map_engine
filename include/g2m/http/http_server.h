@@ -42,6 +42,10 @@ struct HttpServerConfig {
     // GET {base_path}/g2m/v1/credits[/<layer>[/<utm>/<level>/<x>/<y>]] (docs/protocol/README.md): the g2m.credits_result/1
     // JSON of the world's served tiles (all, one layer, one tile). Null: 404. Read-only; must outlive the HttpServer.
     const ICreditsProvider* credits = nullptr;
+    // GET {base_path}/g2m/v1/releases/{rid}/batch?t=<layer>/<tile>[@<etag>]&t=... (docs/protocol/README.md "Batched tile
+    // fetch"): up to this many tiles in one request, answered per item in request order. 0 = the route is off (404). The
+    // application sets it from limits.json global.tile_batch_max_keys.
+    std::size_t tile_batch_max_keys = 0;
 };
 
 struct HttpServerStats {

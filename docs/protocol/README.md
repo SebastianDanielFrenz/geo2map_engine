@@ -166,6 +166,32 @@ consumer that `add_subdirectory`s it fetches nothing new.
 - **CDN.** The `Cache-Control` above is already CDN-safe; `tile_base_url` in
   the manifest can point at static packs, which needs an upload/bake path.
 
+## Batched tile fetch (not a protocol v1 request)
+
+`GET {base}/g2m/v1/releases/{rid}/batch?t=<layer>/<utm>/<level>/<x>/<y>[@<64 hex etag>]&t=...` fetches several tiles of one
+release in one request (owner decision 2026-11-25). The single tile request stays. Repeated `t` parameters, canonical forms
+only (no percent escapes, no other parameter, no trailing `&`); `@<etag>` is the item's own If-None-Match. At most
+`limits.json global.tile_batch_max_keys` items (64 [assumed]; `HttpServerConfig::tile_batch_max_keys`, 0 = route off, 404);
+the target may be up to 8000 bytes. No key, more keys than the cap or any non-canonical item: ONE plain 400 naming the cap, and
+nothing is fetched. Other methods than GET/HEAD: 405.
+
+200 `application/vnd.g2m.tile-batch`, `Cache-Control: no-store`. Body: `u32le header_length`, a JSON header
+`g2m.tile_batch_result/1`, then the tile bodies back to back. The header's `items` are in request order, one per request
+item (duplicates are answered each), each `{"i", "layer", "key", "state", ...}`:
+
+| state | meaning (the single call's status) | extra keys |
+|---|---|---|
+| `data` | 200 | `etag` (the body hash, as the single call's ETag), `offset`, `size` into the bodies area: the g2m.tile/1 container, byte-identical to the single call's body |
+| `not_modified` | 304 (the item's `@etag` equals the body hash) | `etag` |
+| `tombstone` | 404: definitively no data for this release (no store, deriver or upstream has it, outside coverage, unknown layer) | - |
+| `pending` | 503: not available now - queued for acquisition, a ring (halo) not final yet, a transient failure | `retry_after_s`, or `degraded: true` (offline, retrying will not help) |
+| `error` | 400 / 410 / 500 | `http_status`, `message`, 410: `newest_rid` |
+
+Any state may carry `message`. A pending or failed item never fails the others; the batch itself is 200 whenever it parsed.
+Every item goes through the same resolver as the single call (the served ledger and its Pending/Refused rules included), so a
+batch is exactly N single calls: same bodies, ETags and ledger rows. It never waits for an acquisition. See
+docs/pipeline/acquisition.md, "Batched fetch".
+
 ## Credits (not a protocol v1 request)
 
 `GET {base}/g2m/v1/credits` answers the licence and credit texts behind the tiles the world has served; `/credits/<layer>`

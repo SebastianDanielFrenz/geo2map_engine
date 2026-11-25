@@ -25,6 +25,7 @@
 #include "g2m/client/in_process_transport.h"
 #include "g2m/http/http_server.h"
 #include "g2m/http/http_wire.h"
+#include "g2m/server/acquisition_config.h"
 #include "g2m/server/builtin_release.h"
 #include "g2m/server/server.h"
 #include "g2m/server/tile_store.h"
@@ -38,6 +39,8 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -62,7 +65,7 @@ int usage(const std::string& why) {
     std::cerr << "g2m_server: " << why << "\n"
               << "usage: g2m_server --source DIR --scope SCOPE [--source-name NAME] [--derived DIR] [--derived-name NAME]\n"
                  "                  [--layers terrain|roads|geometry|carved] [--fields] [--soil] [--world-seed N] [--bind ADDR] [--port N]\n"
-                 "                  [--base-path /P] [--threads N] [--server-id ID] [--exit-on-stdin-eof]\n";
+                 "                  [--base-path /P] [--threads N] [--server-id ID] [--limits FILE] [--exit-on-stdin-eof]\n";
     return 2;
 }
 
@@ -73,7 +76,7 @@ int main(int argc, char** argv) {
     const auto args = g2m_tiler::parse_args(argc, argv, 1, bool_flags);
     if (args.flag("help")) return usage("help");
     static const char* const kKnown[] = {"source", "scope", "source-name", "derived", "derived-name", "layers", "world-seed",
-                                         "bind",   "port",  "base-path",   "threads", "server-id",    "exit-on-stdin-eof", "fields", "soil"};
+                                         "bind",   "port",  "base-path",   "threads", "server-id", "limits",    "exit-on-stdin-eof", "fields", "soil"};
     for (const auto& [k, v] : args.flags) {
         if (std::find(std::begin(kKnown), std::end(kKnown), k) == std::end(kKnown)) return usage("unknown option --" + k);
     }
@@ -107,6 +110,18 @@ int main(int argc, char** argv) {
     const auto threads = parse_int<std::size_t>(args.get("threads").value_or("8"));
     if (!threads || *threads == 0 || *threads > 256) return usage("--threads must be 1..256");
     hc.threads = *threads;
+    // --limits FILE (data/acquisition/limits.json): the batched tile fetch is on, capped at global.tile_batch_max_keys.
+    if (const auto lf = args.get("limits")) {
+        std::ifstream in(*lf, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (!in && !in.eof()) return usage("--limits: cannot read " + *lf);
+        auto lim = g2m::load_acquisition_limits({reinterpret_cast<const std::byte*>(text.data()), text.size()});
+        if (!lim) {
+            std::cerr << "g2m_server: --limits " << *lf << ": " << lim.error().message << "\n";
+            return 1;
+        }
+        hc.tile_batch_max_keys = static_cast<std::size_t>(lim->tile_batch_max_keys);
+    }
 
     // Stores: the source read-only (never written), the derived cache read-write.
     g2m::TileStoreConfig sc;

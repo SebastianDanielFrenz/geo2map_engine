@@ -6,6 +6,7 @@
 add_executable(g2m_http_tests
   test_http_wire.cpp
   test_http_server.cpp
+  test_http_batch.cpp
   test_http_fetcher.cpp
   test_http_tls.cpp
 )
