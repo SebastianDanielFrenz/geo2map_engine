@@ -345,8 +345,8 @@ TEST_CASE("Frame join headings: a small join break below the class radius is kep
             for (const auto* f : {&*f20, &*f21}) {
                 CHECK(f->curvature_exception);
                 CHECK(f->fitted_min_radius_m < f->requested_min_radius_m);
-                for (const auto& s : f->segments) {
-                    const auto& c = s.curve;
+                for (const auto& sg : f->segments) {
+                    const auto& c = sg.curve;
                     CHECK(std::max(std::abs(c.curvature0), std::abs(c.curvature0 + c.curvature_rate * c.length)) <= 1 / f->fitted_min_radius_m + 1e-7);
                 }
             }

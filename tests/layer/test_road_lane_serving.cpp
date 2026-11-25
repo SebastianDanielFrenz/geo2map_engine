@@ -418,7 +418,9 @@ TEST_CASE("E6 a mixed tile: a solved way's free end keeps encoding 10's join ram
     auto bare = rec;
     std::int64_t end_node = 0;
     {
-        const auto* sw = solve_lane_surfaces(*RoadReferenceBuilder::make(world), builtin_road_rules_de(), rules)->find(10);
+        const auto builder = RoadReferenceBuilder::make(world); REQUIRE(builder);
+        const auto served = solve_lane_surfaces(*builder, builtin_road_rules_de(), rules); REQUIRE(served);   // held: find() points into it
+        const auto* sw = served->find(10);
         REQUIRE(sw); CHECK_FALSE(sw->start_free); CHECK(sw->end_free); end_node = sw->end_node;
     }
     std::size_t kept = 0;

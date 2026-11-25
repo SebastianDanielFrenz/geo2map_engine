@@ -77,9 +77,10 @@ const SharedInterval* interval_of(const SurfacePlan& p, std::int64_t node, std::
 }
 // plan.ways lists only the ways of a component; a missing way fails the test case (never a null dereference).
 const SurfaceWay* way_of(const SurfacePlan& p, std::int64_t id) {
-    for (const auto& w : p.ways) if (w.way_id == id) return &w;
-    FAIL("way " << id << " is in no surface component");
-    return nullptr;
+    const SurfaceWay* found = nullptr;
+    for (const auto& w : p.ways) if (w.way_id == id) { found = &w; break; }
+    if (!found) FAIL("way " << id << " is in no surface component");
+    return found;
 }
 const SurfaceComponent* comp_with(const std::vector<SurfaceComponent>& cs, std::int64_t way) {
     for (const auto& c : cs) if (std::binary_search(c.ways.begin(), c.ways.end(), way)) return &c;

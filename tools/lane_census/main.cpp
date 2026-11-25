@@ -113,6 +113,7 @@
 #include <atomic>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <string_view>
@@ -433,7 +434,13 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
     glim.chord_half_width_factor = static_cast<double>(rr.reference.chord_half_width_percent) / 100.0;
     glim.chord_margin_m = static_cast<double>(rr.reference.chord_margin_mm) / 1000.0;
     std::FILE* gf = nullptr;
-    if (!g_geom_out.empty()) fopen_s(&gf, g_geom_out.c_str(), "w");
+    if (!g_geom_out.empty()) {
+#ifdef _MSC_VER
+        fopen_s(&gf, g_geom_out.c_str(), "w");
+#else
+        gf = std::fopen(g_geom_out.c_str(), "w");
+#endif
+    }
     const auto node_xy = [&](std::int64_t id, double& x, double& y) {
         const auto it = std::lower_bound(merged->nodes.begin(), merged->nodes.end(), id, [](const RoadGraphNode& a, std::int64_t v) { return a.osm_id < v; });
         if (it == merged->nodes.end() || it->osm_id != id) return false;
@@ -448,8 +455,9 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         std::string line;
         while (std::getline(in, line)) {
             if (line.rfind("RF ", 0) != 0) continue;
-            char reason[128]; long long nd = 0, S = 0, T = 0, R = 0; int landed = 0; double e = 0, n = 0;
-            if (sscanf_s(line.c_str(), "RF %lld %lf %lf %d %127s %lld %lld %lld", &nd, &e, &n, &landed, reason, static_cast<unsigned>(sizeof reason), &S, &T, &R) == 8 && landed == 1)
+            std::istringstream ls(line);
+            std::string tag, reason; long long nd = 0, S = 0, T = 0, R = 0; int landed = 0; double e = 0, n = 0;
+            if ((ls >> tag >> nd >> e >> n >> landed >> reason >> S >> T >> R) && landed == 1)
                 s16[nd] = S16{S, T, R};
         }
         std::fprintf(stderr, "s16: %zu landed nodes\n", s16.size());
@@ -638,8 +646,8 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         }
         if (g_frame) {   // R5 ruling 2 (scratch census): option (b) re-maps the solver's knots per served stretch by its start station
             for (const auto& ld : cp.landings)   // FR2JS: the trace samples either side of a way change
-                for (std::size_t i = 1; i < ld.trace.size(); ++i) {
-                    const auto& a = ld.trace[i - 1]; const auto& b = ld.trace[i];
+                for (std::size_t i2 = 1; i2 < ld.trace.size(); ++i2) {
+                    const auto& a = ld.trace[i2 - 1]; const auto& b = ld.trace[i2];
                     if (!a.valid || !b.valid || a.way_id == 0 || b.way_id == 0 || a.way_id == b.way_id) continue;
                     auto& v = fr.join_g[{std::min(a.way_id, b.way_id), std::max(a.way_id, b.way_id)}];
                     const double worst = std::max(std::abs(a.g_solved), std::abs(b.g_solved));
@@ -747,7 +755,7 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     struct Sg { double x0, y0, x1, y1; std::size_t b, i; };
                     std::vector<Sg> sg;
                     for (std::size_t b = 0; b < E.size(); ++b)
-                        for (std::size_t i = 0; i + 1 < E[b].size(); ++i) sg.push_back({E[b][i][0], E[b][i][1], E[b][i + 1][0], E[b][i + 1][1], b, i});
+                        for (std::size_t i2 = 0; i2 + 1 < E[b].size(); ++i2) sg.push_back({E[b][i2][0], E[b][i2][1], E[b][i2 + 1][0], E[b][i2 + 1][1], b, i2});
                     std::sort(sg.begin(), sg.end(), [](const Sg& a, const Sg& c) { return std::tie(std::min(a.x0, a.x1), a.b, a.i) < std::tie(std::min(c.x0, c.x1), c.b, c.i); });
                     const auto orient = [](double ax, double ay, double bx, double by, double cx, double cy) { return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax); };
                     std::size_t n = 0;
@@ -763,8 +771,8 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                 }
                 for (const auto& a : whole->anchors) {   // c
                     double x, y; if (!node_xy(a.node_id, x, y)) { ++fr.errors; continue; }
-                    const auto c = static_cast<std::size_t>(a.station_m / 0.25);
-                    const double d = fr_closest(*whole, ws, 0.25, x, y, c > 200 ? c - 200 : 0, c + 200);
+                    const auto c2 = static_cast<std::size_t>(a.station_m / 0.25);
+                    const double d = fr_closest(*whole, ws, 0.25, x, y, c2 > 200 ? c2 - 200 : 0, c2 + 200);
                     fr.miss.push_back(d); fr_top(fr.top_miss, d, p.way_id);
                 }
                 if (sts->size() > 1) ++fr.ways_multi;
@@ -813,8 +821,8 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     for (double t = 0;; t += 1.0) {   // a
                         const double tt = std::min(t, served->length_m);
                         const auto q = served->at(tt); if (!q) { ++fr.errors; break; }
-                        const auto c = static_cast<std::size_t>((s0 + tt) / 0.25);
-                        const double d = fr_closest(*whole, ws, 0.25, q->x, q->y, c > 200 ? c - 200 : 0, c + 200);
+                        const auto c2 = static_cast<std::size_t>((s0 + tt) / 0.25);
+                        const double d = fr_closest(*whole, ws, 0.25, q->x, q->y, c2 > 200 ? c2 - 200 : 0, c2 + 200);
                         fr.xt.push_back(d); fr_top(fr.top_xt, d, p.way_id);
                         if (tt >= served->length_m) break;
                     }
@@ -854,11 +862,11 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                 if (first) { bw.nb = nb; bw.len = p.length_m; bw.fc = fc; bw.lc = lc; bw.b.assign(n * nb, 0.0f); bw.ok.assign(n, 1); }
                 if (bw.nb != nb || bw.ok.size() != n) continue;
                 std::vector<double> tn(nb), tf(nb);
-                for (std::size_t i = 0; i < n; ++i) {
-                    const double st = i + 1 < n ? std::min(static_cast<double>(i), p.length_m) : p.length_m;
+                for (std::size_t i2 = 0; i2 < n; ++i2) {
+                    const double st = i2 + 1 < n ? std::min(static_cast<double>(i2), p.length_m) : p.length_m;
                     if (!solver.served_boundaries(p.way_id, &p, closed_bo, st, std::span<double>(tn)) ||
-                        !solver.served_boundaries(p.way_id, nullptr, closed_bo, st, std::span<double>(tf))) { bw.ok[i] = 0; continue; }
-                    for (std::size_t k = 0; k < nb; ++k) bw.b[i * nb + k] += static_cast<float>((first ? tf[k] : 0.0) + tn[k] - tf[k]);
+                        !solver.served_boundaries(p.way_id, nullptr, closed_bo, st, std::span<double>(tf))) { bw.ok[i2] = 0; continue; }
+                    for (std::size_t k = 0; k < nb; ++k) bw.b[i2 * nb + k] += static_cast<float>((first ? tf[k] : 0.0) + tn[k] - tf[k]);
                 }
             }
         }
@@ -886,9 +894,9 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                 if (wy) {
                     std::vector<std::array<double, 2>> q;
                     for (const auto n : wy->node_ids) { double x, y; if (node_xy(n, x, y) && (q.empty() || x != q.back()[0] || y != q.back()[1])) q.push_back({x, y}); }
-                    for (std::size_t i = 0; i + 1 < q.size(); ++i) seg = std::min(seg, std::hypot(q[i + 1][0] - q[i][0], q[i + 1][1] - q[i][1]));
-                    for (std::size_t i = 1; i + 1 < q.size(); ++i) {
-                        const double ax = q[i][0] - q[i - 1][0], ay = q[i][1] - q[i - 1][1], bx = q[i + 1][0] - q[i][0], by = q[i + 1][1] - q[i][1];
+                    for (std::size_t i2 = 0; i2 + 1 < q.size(); ++i2) seg = std::min(seg, std::hypot(q[i2 + 1][0] - q[i2][0], q[i2 + 1][1] - q[i2][1]));
+                    for (std::size_t i2 = 1; i2 + 1 < q.size(); ++i2) {
+                        const double ax = q[i2][0] - q[i2 - 1][0], ay = q[i2][1] - q[i2 - 1][1], bx = q[i2 + 1][0] - q[i2][0], by = q[i2 + 1][1] - q[i2][1];
                         turn = std::max(turn, std::abs(std::atan2(ax * by - ay * bx, ax * bx + ay * by)) * 180.0 / 3.14159265358979323846);
                     }
                 }
@@ -1264,20 +1272,20 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     const auto d = deg.find(node);
                     if (ends.size() != 2 || d == deg.end() || d->second.first != 2 || d->second.second != 0 || ends[0].way == ends[1].way) continue;
                     const std::string hw = ends[0].hw == ends[1].hw ? ends[0].hw : std::min(ends[0].hw, ends[1].hw) + "|" + std::max(ends[0].hw, ends[1].hw);
-                    double r[2];
-                    for (int k = 0; k < 2; ++k) r[k] = std::abs(std::remainder(ends[0].heading[k] - ends[1].heading[k], 3.14159265358979323846));   // direction-free
-                    const bool fresh = r[0] <= deg1 && r[1] > 3 * deg1, chord = ends[0].rounded[1] || ends[1].rounded[1];
+                    double r2[2];
+                    for (int k = 0; k < 2; ++k) r2[k] = std::abs(std::remainder(ends[0].heading[k] - ends[1].heading[k], 3.14159265358979323846));   // direction-free
+                    const bool fresh = r2[0] <= deg1 && r2[1] > 3 * deg1, chord = ends[0].rounded[1] || ends[1].rounded[1];
                     for (int k = 0; k < 2; ++k)
                         for (auto* row : {&rows[k][hw], &rows[k]["all"]}) {
-                            ++row->n; row->mx = std::max(row->mx, r[k]);
-                            if (r[k] > deg1) ++row->o1;
-                            if (r[k] > 3 * deg1) ++row->o3;
-                            if (r[k] > 5 * deg1) ++row->o5;
-                            if (k == 1 && fresh) { ++row->n3; if (chord) ++row->n3c; row->nmx = std::max(row->nmx, r[1]); }
+                            ++row->n; row->mx = std::max(row->mx, r2[k]);
+                            if (r2[k] > deg1) ++row->o1;
+                            if (r2[k] > 3 * deg1) ++row->o3;
+                            if (r2[k] > 5 * deg1) ++row->o5;
+                            if (k == 1 && fresh) { ++row->n3; if (chord) ++row->n3c; row->nmx = std::max(row->nmx, r2[1]); }
                         }
                     if (fresh)
                         std::printf("FRJ %lld %lld %lld %.4f %.4f %d %s\n", static_cast<long long>(node), static_cast<long long>(ends[0].way),
-                                    static_cast<long long>(ends[1].way), r[0] / deg1, r[1] / deg1, chord ? 1 : 0, hw.c_str());
+                                    static_cast<long long>(ends[1].way), r2[0] / deg1, r2[1] / deg1, chord ? 1 : 0, hw.c_str());
                 }
                 for (int k = 0; k < 2; ++k)
                     for (const auto& [hw, row] : rows[k])
@@ -1314,11 +1322,11 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                         }
                         std::printf("\n");
                     }
-                    for (auto& [hw, v] : by) {
-                        std::sort(v.begin(), v.end());
-                        std::size_t o1 = 0, o2 = 0; for (const double x : v) { if (x > tol + 1e-9) ++o1; if (x > 2 * tol + 1e-9) ++o2; }
-                        std::printf("FR2JS %s joins_traced %zu over_tol %zu over_2tol %zu p99 %.4f max %.4f tol %.4f\n", hw.c_str(), v.size(), o1, o2,
-                                    v[std::min(v.size() - 1, static_cast<std::size_t>(0.99 * static_cast<double>(v.size())))], v.back(), tol);
+                    for (auto& [hw, v2] : by) {
+                        std::sort(v2.begin(), v2.end());
+                        std::size_t o1 = 0, o2 = 0; for (const double x : v2) { if (x > tol + 1e-9) ++o1; if (x > 2 * tol + 1e-9) ++o2; }
+                        std::printf("FR2JS %s joins_traced %zu over_tol %zu over_2tol %zu p99 %.4f max %.4f tol %.4f\n", hw.c_str(), v2.size(), o1, o2,
+                                    v2[std::min(v2.size() - 1, static_cast<std::size_t>(0.99 * static_cast<double>(v2.size())))], v2.back(), tol);
                     }
                 }
             }
@@ -2073,10 +2081,10 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                                 }
                                 if (cls == 1 && k.pieces.size() == 1 && k.pieces[0].kept) {   // kept whole entry: lanes-on vs the encoding-10 surface
                                     const auto& exs = *off->entries[oi->second].cross_section;
-                                    std::vector<double> bon(exs.bands.size() + 1), boff(exs.bands.size() + 1);
+                                    std::vector<double> bon2(exs.bands.size() + 1), boff2(exs.bands.size() + 1);
                                     for (double s = 0; s <= len + 1e-9; s += 0.5) {
-                                        if (!lane_surface_boundaries(exs, *rec, s, bon) || !exs.boundaries_at(s, boff)) continue;
-                                        for (std::size_t i = 0; i < bon.size(); ++i) kept_surface_diff = std::max(kept_surface_diff, std::abs(bon[i] - boff[i]) * 1000.0);
+                                        if (!lane_surface_boundaries(exs, *rec, s, bon2) || !exs.boundaries_at(s, boff2)) continue;
+                                        for (std::size_t i2 = 0; i2 < bon2.size(); ++i2) kept_surface_diff = std::max(kept_surface_diff, std::abs(bon2[i2] - boff2[i2]) * 1000.0);
                                     }
                                 }
                                 const auto* gw = [&]() -> const RoadGraphWay* {
@@ -2124,8 +2132,8 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                     const double po = parts(bare.offset), pa = parts(bare.width[a]);
                     nk[a] = po + ca * pa;
                     nk[a + 1] = po + (1.0 - ca) * pa;
-                    for (std::size_t i = a; i-- > 0;) nk[i] = nk[i + 1] + parts(bare.width[i]);
-                    for (std::size_t i = a + 1; i < nb; ++i) nk[i + 1] = nk[i] + parts(bare.width[i]);
+                    for (std::size_t i2 = a; i2-- > 0;) nk[i2] = nk[i2 + 1] + parts(bare.width[i2]);
+                    for (std::size_t i2 = a + 1; i2 < nb; ++i2) nk[i2 + 1] = nk[i2] + parts(bare.width[i2]);
                     for (const auto v : nk) max_n = std::max(max_n, v);
                 }
                 double emax = 0, eratio = 0;
@@ -2142,8 +2150,8 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                         const double so = slope(bare.offset), sa = slope(bare.width[a]);
                         sk[a] = so + ca * sa;
                         sk[a + 1] = so + (1.0 - ca) * sa;
-                        for (std::size_t i = a; i-- > 0;) sk[i] = sk[i + 1] + slope(bare.width[i]);
-                        for (std::size_t i = a + 1; i < nb; ++i) sk[i + 1] = sk[i] + slope(bare.width[i]);
+                        for (std::size_t i2 = a; i2-- > 0;) sk[i2] = sk[i2 + 1] + slope(bare.width[i2]);
+                        for (std::size_t i2 = a + 1; i2 < nb; ++i2) sk[i2 + 1] = sk[i2] + slope(bare.width[i2]);
                     }
                     if (!solver.served_boundaries(entry.way_id, &sw->profile, sw->closed, std::min(s + cut, sw->profile.length_m), want, cut, L.station_step_mm)) continue;
                     ++samples;
@@ -2230,7 +2238,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                     census_vs_region);
         for (const auto& [why, n] : by_reason) std::printf("GSUM fallback_gate_a.%s tile %zu region %zu\n", why.c_str(), n.first, n.second);
         struct Inner { std::size_t n = 0; std::map<std::string, std::size_t> cls; std::vector<std::pair<double, std::int64_t>> big; };
-        std::map<std::string, Inner> inner;
+        std::map<std::string, Inner> inner_by;
         std::size_t unnamed = 0;
         for (std::size_t i = 0; i < mp.components.size(); ++i) {
             const auto& c = mp.components[i];
@@ -2249,7 +2257,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                 else if (mp.unresolved > 0) key += ".merge_cap";
                 else { key += ".UNNAMED"; ++unnamed; }
             }
-            auto& e = inner[key];
+            auto& e = inner_by[key];
             ++e.n;
             for (const auto id : c.ways) {
                 const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const auto& w, std::int64_t v) { return w.osm_id < v; });
@@ -2259,7 +2267,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
         }
         fallback_gate_ok = tile_reason_conflict == 0 && tile_vs_region == 0 && tile_missing == 0 && census_vs_region == 0 && unnamed == 0;
         std::printf("GSUM fallback_gate_b inner_unnamed %zu (gate 0) merge_unresolved %zu merge_rounds %d\n", unnamed, mp.unresolved, mp.rounds);
-        for (auto& [why, e] : inner) {
+        for (auto& [why, e] : inner_by) {
             std::sort(e.big.begin(), e.big.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
             std::string cls, top;
             for (const auto& [k, n] : e.cls) cls += (cls.empty() ? "" : ",") + k + ":" + std::to_string(n);
@@ -2285,16 +2293,16 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
         for (const auto& [k, a] : agg)
             std::printf("GSUM landing.%s count %zu over_class_rate %zu over_2x %zu clamped %zu class_return_fits_way %zu\n", k.c_str(), a.n, a.over,
                         a.over2, a.clamped, a.fits);
-        std::vector<const LandingRow*> worst;
-        for (const auto& r : landing_rows) if (r.fork && r.class_rate > 0) worst.push_back(&r);
-        std::sort(worst.begin(), worst.end(), [](const LandingRow* a, const LandingRow* b) {
+        std::vector<const LandingRow*> worst_fork;
+        for (const auto& r : landing_rows) if (r.fork && r.class_rate > 0) worst_fork.push_back(&r);
+        std::sort(worst_fork.begin(), worst_fork.end(), [](const LandingRow* a, const LandingRow* b) {
             const double x = a->rate / a->class_rate, y = b->rate / b->class_rate;
             return x != y ? x > y : a->way < b->way;
         });
-        for (std::size_t i = 0; i < worst.size() && i < 5; ++i)
+        for (std::size_t i = 0; i < worst_fork.size() && i < 5; ++i)
             std::printf("GSUM landing_worst_fork %lld %s node %lld shift %.3f return %.2f rate %.4f x_class %.2f need_rate %.4f clamped %d class_return %.1f way_length %.1f\n",
-                        static_cast<long long>(worst[i]->way), worst[i]->cls.c_str(), static_cast<long long>(worst[i]->node), worst[i]->shift, worst[i]->ret,
-                        worst[i]->rate, worst[i]->rate / worst[i]->class_rate, worst[i]->need, worst[i]->clamped ? 1 : 0, worst[i]->need_len, worst[i]->way_len);
+                        static_cast<long long>(worst_fork[i]->way), worst_fork[i]->cls.c_str(), static_cast<long long>(worst_fork[i]->node), worst_fork[i]->shift, worst_fork[i]->ret,
+                        worst_fork[i]->rate, worst_fork[i]->rate / worst_fork[i]->class_rate, worst_fork[i]->need, worst_fork[i]->clamped ? 1 : 0, worst_fork[i]->need_len, worst_fork[i]->way_len);
         for (const auto& r : landing_rows)
             if (r.way == 105260802)
                 std::printf("GSUM landing_case %lld node %lld shift %.3f class_return %.1f way_length %.1f\n", static_cast<long long>(r.way),

@@ -204,7 +204,7 @@ TEST_CASE("LS3b an open interval up to one edge band beyond the entry round trip
     for (const auto& band : rec.width) for (const auto& p : band) parts.push_back(&p);
     for (const auto* p : parts) {
         const auto f = lane_part_function(*p);
-        for (double s = -6.0; s <= static_cast<double>(len) / 1000.0 + 6.0; s += 0.0625) { ++n; if (lane_part_value(*p, s) != f.at(s)) ++differ; }
+        for (double st = -6.0; st <= static_cast<double>(len) / 1000.0 + 6.0; st += 0.0625) { ++n; if (lane_part_value(*p, st) != f.at(st)) ++differ; }
     }
     CHECK(n > 1000);
     CHECK(differ == 0);

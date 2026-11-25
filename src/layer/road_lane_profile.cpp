@@ -452,18 +452,18 @@ bool apply_length_budget(WayProfile& p) {
         // secant) reproduce it exactly
         for (int e = 0; e < 2; ++e)
             for (const auto i : facing[e]) {
-                auto& f = p.offset[i].f;
-                if (f.kind == KnotKind::Hermite) continue;
+                auto& fq = p.offset[i].f;
+                if (fq.kind == KnotKind::Hermite) continue;
                 std::vector<ProfileKnot> kn;
-                for (std::size_t k = 0; k < f.knots.size(); ++k) {
-                    kn.push_back({f.knots[k].s_m, f.knots[k].v_m, 0.0});
-                    if (k + 1 < f.knots.size() && f.knots[k + 1].s_m > f.knots[k].s_m) {
-                        const auto& a = f.knots[k]; const auto& b = f.knots[k + 1];
+                for (std::size_t k = 0; k < fq.knots.size(); ++k) {
+                    kn.push_back({fq.knots[k].s_m, fq.knots[k].v_m, 0.0});
+                    if (k + 1 < fq.knots.size() && fq.knots[k + 1].s_m > fq.knots[k].s_m) {
+                        const auto& a = fq.knots[k]; const auto& b = fq.knots[k + 1];
                         kn.push_back({0.5 * (a.s_m + b.s_m), 0.5 * (a.v_m + b.v_m), 2.0 * (b.v_m - a.v_m) / (b.s_m - a.s_m)});
                     }
                 }
-                f.knots = std::move(kn);
-                f.kind = KnotKind::Hermite;
+                fq.knots = std::move(kn);
+                fq.kind = KnotKind::Hermite;
             }
         const double s0 = data[0], s1 = L - data[1];   // avail > 0: the data stretches do not meet
         double v[2] = {0, 0}, dsum[2] = {0, 0};
@@ -1268,14 +1268,14 @@ struct LaneProfileSolver::Impl {
         const double win = std::ceil(shift / step) * step;
         const double ng = static_cast<double>(sr.nose_gap_m), hf = rules.shared_knot_min_step_m;
         const double total = si.secondary_legs.empty() ? 0.0 : si.secondary_legs.back().to_m;
-        const double a = std::max(0.0, open - win), b = std::min(total, open + win);
+        const double a = std::max(0.0, open - win), bq = std::min(total, open + win);
         std::vector<double> xs{a};
         for (auto i = static_cast<std::int64_t>(std::floor(a / hf)) + 1;; ++i) {
             const double x = static_cast<double>(i) * hf;
-            if (x >= b - 1e-9) break;
+            if (x >= bq - 1e-9) break;
             xs.push_back(x);
         }
-        if (b > a + 1e-9) xs.push_back(b);
+        if (bq > a + 1e-9) xs.push_back(bq);
         nf.status = 2;
         bool have = false;
         double x0 = 0, g0 = 0;
@@ -1584,8 +1584,8 @@ struct LaneProfileSolver::Impl {
             out.head0_deg = head(0.0);
             for (std::int64_t i = 0; i + 8 <= n; ++i) {
                 const double a = static_cast<double>(i) * kStep;
-                const double b = std::abs(head(a + 2.0) - head(a));
-                if (b > out.brk_deg) { out.brk_deg = b; out.brk_at_m = a; }
+                const double bq = std::abs(head(a + 2.0) - head(a));
+                if (bq > out.brk_deg) { out.brk_deg = bq; out.brk_at_m = a; }
             }
         }
         if (d_last >= 0) { out.d_lo = std::max(0.0, d_first - step); out.d_hi = d_last_loc; }
@@ -2071,10 +2071,10 @@ struct LaneProfileSolver::Impl {
                 const auto it = pr.find(leg.way_id);
                 if (it == pr.end()) continue;
                 auto& wp = it->second;
-                for (std::size_t b = 0; b < wp.width.size(); ++b)
-                    for (std::size_t i = 0; i < wp.width[b].size(); ++i) {
-                        wp.width[b][i].read = true;
-                        read_snap.push_back({leg.way_id, static_cast<std::int64_t>(b), i, wp.width[b][i].f});
+                for (std::size_t bq = 0; bq < wp.width.size(); ++bq)
+                    for (std::size_t i = 0; i < wp.width[bq].size(); ++i) {
+                        wp.width[bq][i].read = true;
+                        read_snap.push_back({leg.way_id, static_cast<std::int64_t>(bq), i, wp.width[bq][i].f});
                     }
                 for (std::size_t i = 0; i < wp.offset.size(); ++i) read_snap.push_back({leg.way_id, -1, i, wp.offset[i].f});
             }
@@ -2096,7 +2096,7 @@ struct LaneProfileSolver::Impl {
                 for (const auto& [w, wp] : pr) {
                     auto& cnt = before[w];
                     cnt.push_back(wp.offset.size());
-                    for (const auto& b : wp.width) cnt.push_back(b.size());
+                    for (const auto& bq : wp.width) cnt.push_back(bq.size());
                 }
             }
             Rule3Out o = rule3(*si, c.ways, pr);
@@ -2106,9 +2106,9 @@ struct LaneProfileSolver::Impl {
                     const std::vector<std::size_t> none;
                     const auto& cnt = it == before.end() ? none : it->second;
                     for (std::size_t i = cnt.empty() ? 0 : cnt[0]; i < wp.offset.size(); ++i) sweep->out.push_back({pos, w, -1, wp.offset[i]});
-                    for (std::size_t b = 0; b < wp.width.size(); ++b)
-                        for (std::size_t i = b + 1 < cnt.size() ? cnt[b + 1] : 0; i < wp.width[b].size(); ++i)
-                            sweep->out.push_back({pos, w, static_cast<std::int64_t>(b), wp.width[b][i]});
+                    for (std::size_t bq = 0; bq < wp.width.size(); ++bq)
+                        for (std::size_t i = bq + 1 < cnt.size() ? cnt[bq + 1] : 0; i < wp.width[bq].size(); ++i)
+                            sweep->out.push_back({pos, w, static_cast<std::int64_t>(bq), wp.width[bq][i]});
                 }
                 for (auto it = injected.rbegin(); it != injected.rend(); ++it) {
                     auto& wp = pr[std::get<0>(*it)];
@@ -2358,9 +2358,9 @@ struct LaneProfileSolver::Impl {
             for (auto& [lo, hi] : st)
                 for (const auto& o : swy->open) {
                     if (o.left != key.second || !open_counts(o)) continue;
-                    const double a = poly_to_ref(d, o.from_m), b = poly_to_ref(d, o.to_m);
-                    if (a <= hi && hi < b && b - hi < kGoreSampleStepM) hi = b;
-                    if (a < lo && lo <= b && lo - a < kGoreSampleStepM) lo = a;
+                    const double a = poly_to_ref(d, o.from_m), bq = poly_to_ref(d, o.to_m);
+                    if (a <= hi && hi < bq && bq - hi < kGoreSampleStepM) hi = bq;
+                    if (a < lo && lo <= bq && lo - a < kGoreSampleStepM) lo = a;
                 }
         }
         for (const auto& p : cp.ways) {
@@ -2423,8 +2423,8 @@ struct LaneProfileSolver::Impl {
                 if (!counted_boundary(xs, k)) continue;
                 BoundaryMarkings bm;
                 bm.way_id = p.way_id; bm.boundary = static_cast<std::uint16_t>(k);
-                const std::ptrdiff_t a = static_cast<std::ptrdiff_t>(k) - 1, b = static_cast<std::ptrdiff_t>(k);
-                const bool la = is_lane(a), lb = is_lane(b);
+                const std::ptrdiff_t a = static_cast<std::ptrdiff_t>(k) - 1, bq = static_cast<std::ptrdiff_t>(k);
+                const bool la = is_lane(a), lb = is_lane(bq);
                 bool forbid_end = false;
                 for (std::size_t i = 0; i + 1 < ev.size(); ++i) {
                     const double s0 = ev[i], s1 = ev[i + 1];
@@ -2433,18 +2433,18 @@ struct LaneProfileSolver::Impl {
                     const double s = 0.5 * (s0 + s1);
                     MarkingSide L, R;
                     bool end_a = false, end_b = false;
-                    if (la && lb && dir(static_cast<std::size_t>(a)) != dir(static_cast<std::size_t>(b))) {
+                    if (la && lb && dir(static_cast<std::size_t>(a)) != dir(static_cast<std::size_t>(bq))) {
                         L.kind = R.kind = MarkingSideKind::LaneOpposite;
                     } else {
                         // a non-lane side lies beyond the carriageway's outermost lane: left of it when the lane is right of the boundary
-                        L.kind = la ? lane_kind(static_cast<std::size_t>(a), lb ? b : -1, s, end_a) : edge_kind(true, s);
-                        R.kind = lb ? lane_kind(static_cast<std::size_t>(b), la ? a : -1, s, end_b) : edge_kind(false, s);
+                        L.kind = la ? lane_kind(static_cast<std::size_t>(a), lb ? bq : -1, s, end_a) : edge_kind(true, s);
+                        R.kind = lb ? lane_kind(static_cast<std::size_t>(bq), la ? a : -1, s, end_b) : edge_kind(false, s);
                     }
                     if (la && lb) {
                         L.forbid = forbids(static_cast<std::size_t>(a), true);
-                        R.forbid = forbids(static_cast<std::size_t>(b), false);
+                        R.forbid = forbids(static_cast<std::size_t>(bq), false);
                         // ROADS ruling 2 (R4): an ending lane whose tag forbids its only lane change (this boundary)
-                        if ((end_a && L.forbid && !is_lane(a - 1)) || (end_b && R.forbid && !is_lane(b + 1))) forbid_end = true;
+                        if ((end_a && L.forbid && !is_lane(a - 1)) || (end_b && R.forbid && !is_lane(bq + 1))) forbid_end = true;
                     }
                     int row = -1;
                     const MarkingKind kind = t.classify(L, R, marked, &row);
@@ -2492,12 +2492,12 @@ struct LaneProfileSolver::Impl {
             if (!closed.empty() && !o.nodes.empty() &&
                 std::all_of(o.nodes.begin(), o.nodes.end(), [&](std::int64_t n) { return std::binary_search(closed.begin(), closed.end(), n); }))
                 continue;
-            double a = poly_to_ref(d, o.from_m), b = poly_to_ref(d, o.to_m);
+            double a = poly_to_ref(d, o.from_m), bq = poly_to_ref(d, o.to_m);
             if (std::isfinite(cut)) {   // the record's ends (ROADS ruling 3)
                 a = cut + static_cast<double>(lane_station_round_mm(a - cut, step_mm)) / 1000.0;
-                b = cut + static_cast<double>(lane_station_round_mm(b - cut, step_mm)) / 1000.0;
+                bq = cut + static_cast<double>(lane_station_round_mm(bq - cut, step_mm)) / 1000.0;
             }
-            const double dist = s < a ? a - s : (s > b ? s - b : 0.0);
+            const double dist = s < a ? a - s : (s > bq ? s - bq : 0.0);
             double m = 1.0;
             if (dist <= 0.0) m = 0.0;
             else if (edge > 0.0 && dist < edge) { const double x = dist / edge; m = x * x * (3.0 - 2.0 * x); }

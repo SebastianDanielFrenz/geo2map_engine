@@ -504,18 +504,18 @@ TEST_CASE("A3 lane profile: the abreast I1 check of a pair sharing a node starts
 
 // ROADS rulings J1 / J1b (2026-11-23): L_ov is one number per pair of rule-3 CHAINS at the node - the largest crossing located on
 // either chain's walk from it (a partner way ending is no crossing, only a chain ending ends the walk); every way on either chain
-// skips its part of [0, L_ov] along its chain. The A3 fork with (a) the primary continuation cut to a 3.34 m stub at the node and
-// (b) the link cut to a 5.9 m stub: the overlap carries on past the stub into the next way, which shares no node with the partner.
+// skips its part of [0, L_ov] along its chain. The A3 fork with (a) the primary continuation cut to a 3 m stub at the node and
+// (b) the link cut to a 5 m stub (integer metre nodes; the cases once named 3.34 m / 5.9 m, truncated by graph_of): the overlap carries on past the stub into the next way, which shares no node with the partner.
 // Recorded sabotage (the walk stops at the way end: X's first leg, Y's first way): (a) I1 -5.337 at way 12 s 5 vs way 15 s 1;
 // (b) I1 -3.717 at way 10 s 10 vs way 16 s 3. A3 (the long pair, no stub) passes either way.
 TEST_CASE("J1 lane profile: a short stub at a junction-classed fork skips along the pair of chains (ROADS rulings J1, J1b)", "[layer][lane_profile][roads]") {
     struct Case { const char* name; RoadGraph g; };
     const std::vector<Case> cases{
-        {"primary stub 3.34 m", graph_of({{1, {-400, 0}}, {2, {0, 0}}, {5, {3.34, 0}}, {3, {900, 0}}, {20, {20, -14}}, {4, {45, -20}},
+        {"primary stub 3 m", graph_of({{1, {-400, 0}}, {2, {0, 0}}, {5, {3, 0}}, {3, {900, 0}}, {20, {20, -14}}, {4, {45, -20}},
                                           {21, {70, -14}}, {7, {90, 0}}, {6, {45, -150}}},
             {way(11, {1, 2}, oneway(2)), way(10, {2, 5}, oneway(2)), way(15, {5, 7, 3}, oneway(2)), way(12, {2, 20, 4}, oneway(4, "trunk_link")),
              way(13, {4, 21, 7}, oneway(4, "trunk_link")), way(14, {4, 6}, {{"highway", "residential"}})})},
-        {"secondary stub 5.9 m", graph_of({{1, {-400, 0}}, {2, {0, 0}}, {5, {90, 0}}, {3, {900, 0}}, {22, {4.833, -3.383}}, {20, {20, -14}},
+        {"secondary stub 5 m", graph_of({{1, {-400, 0}}, {2, {0, 0}}, {5, {90, 0}}, {3, {900, 0}}, {22, {4, -3}}, {20, {20, -14}},
                                             {4, {45, -20}}, {21, {70, -14}}, {6, {45, -150}}},
             {way(11, {1, 2}, oneway(2)), way(10, {2, 5}, oneway(2)), way(15, {5, 3}, oneway(2)), way(12, {2, 22}, oneway(4, "trunk_link")),
              way(16, {22, 20, 4}, oneway(4, "trunk_link")), way(13, {4, 21, 5}, oneway(4, "trunk_link")), way(14, {4, 6}, {{"highway", "residential"}})})},
@@ -829,10 +829,10 @@ TEST_CASE("K3 lane profile: the merge step merges components whose live part int
         }
     };
     std::size_t resolves = 0;
-    const auto resolve = [&](const SurfaceComponent& m) {
+    const auto resolve = [&](const SurfaceComponent& mc) {
         ++resolves;
         ComponentProfile cp;
-        for (const auto w : m.ways) { WayProfile wp; wp.way_id = w; wp.length_m = 100; cp.ways.push_back(wp); }
+        for (const auto w : mc.ways) { WayProfile wp; wp.way_id = w; wp.length_m = 100; cp.ways.push_back(wp); }
         return cp;
     };
     const auto sr = builtin_surface_plan_rules_de();
@@ -1610,9 +1610,9 @@ TEST_CASE("Y3b lane profile: I1 sees the 1 m stations between the nose_step_m sa
     double m1 = 1e9, m5 = 1e9, at1 = -1;
     for (const auto& t : ld->trace) {
         if (!t.valid || t.dd >= ld->open_m - 1e-9 || std::fmod(t.dd, 1.0) != 0.0) continue;
-        const double m = otol + t.g_solved;
-        if (m < m1) { m1 = m; at1 = t.dd; }
-        if (std::fmod(t.dd, step) == 0.0) m5 = std::min(m5, m);
+        const double mg = otol + t.g_solved;
+        if (mg < m1) { m1 = mg; at1 = t.dd; }
+        if (std::fmod(t.dd, step) == 0.0) m5 = std::min(m5, mg);
     }
     CAPTURE(r.margin[0], r.worst_tag[0], r.worst_way[0], r.worst_s[0], m1, at1, m5);
     REQUIRE(r.measured[0]);
