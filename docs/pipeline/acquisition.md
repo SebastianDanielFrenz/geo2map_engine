@@ -33,7 +33,7 @@ embedded copy and no number in code. Every number is an integer.
 
 | Block | Keys |
 |---|---|
-| `global` | `origin_store_cap_bytes`, `origin_inline_max_bytes` (blobs up to this size are stored inside the SQLite file, larger ones as files; default 65536), `acquisition_queue_max`, `on_remote_changed` (only `"freeze"`), `user_agent`, `user_agent_contact`, `tls_ca_bundle_path` (PEM CA bundle for https; empty = the Windows system store, or `/etc/ssl/certs/ca-certificates.crt` elsewhere) |
+| `global` | `origin_store_cap_bytes`, `origin_inline_max_bytes` (blobs up to this size are stored inside the SQLite file, larger ones as files; default 65536), `acquisition_queue_max`, `tile_batch_max_keys` (most keys one batched tile request may carry; 64 [assumed]), `on_remote_changed` (only `"freeze"`), `user_agent`, `user_agent_contact`, `tls_ca_bundle_path` (PEM CA bundle for https; empty = the Windows system store, or `/etc/ssl/certs/ca-certificates.crt` elsewhere) |
 | `defaults` | `max_concurrent_requests_per_host`, `max_requests_per_second_per_host`, `max_bytes_per_hour_per_source`, `max_bytes_per_day_per_source`, `range_merge_gap_bytes`, `max_range_bytes`, `max_file_bytes`, `request_timeout_s`, `retry_max_attempts`, `retry_base_s`, `retry_max_s`, `circuit_open_after_failures`, `circuit_open_s`, `directory_cache_bytes`, `prefetch_radius_m` |
 | `sources.<id>` | any subset of the `defaults` keys; the source's block is the defaults with these overrides (OSM: one connection, 1 request per second, 4 GiB per hour, 1800 s timeout, 20 km prefetch) |
 | `pmtiles` | the PMTiles v3 reader's safety limits (`max_archive_bytes` 1 TiB for the 355.6 GB planet archive, `max_root_bytes`, `max_directory_bytes`, `max_directory_entries`, `max_leaf_directory_bytes`, `max_tile_bytes`, `max_leaf_depth`); the Python reference's total-leaf caps are replaced by `directory_cache_bytes` |
@@ -471,6 +471,29 @@ smoke tool prints a WARNING, nothing is refused). Peak memory is roughly 35x the
   `[fallback]` in `tests/server/test_acquiring_upstream.cpp`. Recorded sabotages: fallback condition removed, datum left
   Unspecified, pinned ETag not passed (each fails its case); the upstream gate disabled fails `[fallback]` (7 assertions).
 
+## Batched fetch (item 10)
+
+Owner decision 2026-11-25 (Q4): the client may fetch several tiles in one request. Wire: docs/protocol/README.md "Batched tile
+fetch" (`GET .../releases/{rid}/batch?t=<layer>/<tile>[@<etag>]&t=...`, answer `application/vnd.g2m.tile-batch`).
+
+- **Implementation.** `run_tile_batch(transport, request, max_keys)` (`g2m/server/tile_batch.h`) sends each item, in order, as the
+  ordinary `TileRequest` through the same `ITransport` the single call uses, and maps the status to a state
+  (200 data, 304 not_modified, 404 tombstone, 503 pending, else error). It is not a second resolver: bodies, ETags, the
+  ServedGate (a halo that is not final is a 503 = `pending`, nothing recorded; a key served with other bytes is a 500 =
+  `error`) and the served ledger are the single call's by construction. The HTTP codec is `g2m/http/batch_wire.h`
+  (`parse_batch_target`, `encode_batch_response`, `decode_batch_response`); the route is in `HttpServer`
+  (`HttpServerConfig::tile_batch_max_keys`; the sidecar sets it with `--limits data/acquisition/limits.json`).
+- **Cap.** `limits.json global.tile_batch_max_keys` = 64 [assumed] (1..4096). Over the cap, or no key: one clear error, nothing fetched.
+- **Pending.** A key not acquired yet queues exactly like a single request (nearest an interest point first, single flight); the
+  batch answers `pending` with the single call's `retry_after_s` and never waits for it, so a pending key cannot fail or delay
+  the others beyond the work of resolving them. The OSM background job (`osm.background_build`) is untouched: a batch is a
+  request like any other and takes priority over it by the same step rule.
+- **Tests.** `[batch]` in `tests/http/test_http_batch.cpp` (codec round trip and every refusal; a mixed batch over a real socket
+  equals N single calls byte for byte: data, derived data, tombstones, degraded and retry pending, 500, 304, a duplicate, a retired
+  release's 410s; the cap, 405, the route off) and in `tests/server/test_acquiring_upstream.cpp` (a gated batch equals N single
+  calls incl. the served ledger rows and a pending ring; 8 concurrent batches leave the single-worker ledger). Recorded sabotage:
+  `run_tile_batch` stopping at the first non-data item fails both mixed-batch cases.
+
 ## Credits and licences (increment 9)
 
 What a world shows the player about the data behind it.
@@ -493,18 +516,23 @@ What a world shows the player about the data behind it.
   `tests/http/test_http_server.cpp`. Recorded sabotages: layer filter ignored, https check removed (each fails its case).
   The Mapterhorn `latest_fetch` sabotage was not run.
 
-### Open questions for the owner (no legal judgement made)
+### Owner decisions (2026-11-25, item 9)
 
-1. **ODbL share-alike.** Tiles derived from OSM are a Produced Work or a Derived Database: does the game need to offer the
-   derived database (the baked tiles) on request, and under which licence do the world's OSM-derived layers go out? Open
-   as Q7b of the plan.
-2. **Mapterhorn over-credit.** A loading screen listing all 151 sources of attribution.json for a single tile: show the whole
-   list on the credits screen only and "(c) Mapterhorn" elsewhere?
-3. **Geofabrik.** The OSM entry credits OSM contributors only; also name Geofabrik as the extract provider?
-4. **Query granularity.** One call per layer or tile is available; should the client instead get a "keys list" call for a
-   screen of tiles?
-5. **DSM vs DTM.** GLO-30 is a surface model (canopy, buildings); the credit text says nothing on that. Shown to players?
-6. **OSM peak memory.** Hessen needs 11.7 GB peak RSS (item 5); the strategy for large extracts is open.
+1. **ODbL.** The baked tiles are a Produced Work, not a Derived Database: OSM contributor attribution stays; no
+   derived-database offer is owed.
+2. **Mapterhorn over-credit.** The per-tile credit is "(c) Mapterhorn" only (short form: `source_id`, `name`, `notice`,
+   `licence_url`); the whole `attribution.json` list is returned only by the credits-screen call (a query without a key).
+3. **Geofabrik** is not named in player-facing text (the OSM entry's name is "OpenStreetMap"); it stays in the ledger and
+   origin metadata (the download URL, pins, events).
+4. **Query granularity:** the client may fetch several tiles or layers in one request: "Batched fetch" above.
+5. **DSM vs DTM.** The credits screen shows one GLO-30 line saying it is a surface model (canopy and buildings in its
+   heights): `credits_screen_note` of the glo30 entry in `data/acquisition/credits.json`, a data text, not a literal.
+6. **OSM peak memory.** Settled: the per-extract on-demand on-disk index (item 8) is the strategy; its size (about 450 GB
+   estimated for a whole-world bake, linear extrapolation of Hessen, not measured) is accepted.
+
+Tests: `[credits]` "a tile credit is the short form" (per-tile = exactly the four fields, no attribution list, no Geofabrik;
+credits-screen call lists every source of the pinned catalogue and carries the GLO-30 note). Recorded sabotage: the per-tile
+query returning the full entry fails it.
 
 ### OSM index (item 8)
 Big extracts are no longer imported whole (11.7 GB peak RSS for Hessen): stage 1 streams the PBF once into a derived on-disk

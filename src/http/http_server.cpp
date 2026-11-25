@@ -3,6 +3,7 @@
 
 #include "g2m/http/http_server.h"
 
+#include "g2m/http/batch_wire.h"
 #include "g2m/http/http_wire.h"
 #include "g2m/layer/layer_id.h"
 
@@ -82,6 +83,27 @@ struct HttpServer::Impl {
             res.set_header("Content-Type", "application/json");
             res.set_header("Cache-Control", "no-store");
             res.body = *body;
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        if (is_batch_target(cfg.base_path, req.target)) {
+            requests.fetch_add(1, std::memory_order_relaxed);
+            const auto reject = [&](int status, const std::string& why) {
+                const Message e = error_response(status, why);
+                res.status = e.status;
+                for (const Header& h : e.headers) res.set_header(h.name, h.value);
+                res.body.assign(e.body.begin(), e.body.end());
+                rejected.fetch_add(1, std::memory_order_relaxed);
+                return httplib::Server::HandlerResponse::Handled;
+            };
+            if (cfg.tile_batch_max_keys == 0) return reject(404, "batched tile fetch is not enabled");
+            auto breq = parse_batch_target(cfg.base_path, req.method, req.target, cfg.tile_batch_max_keys);
+            if (!breq) return reject(breq.error().code == ErrorCode::Unsupported ? 405 : 400, breq.error().message);
+            auto results = run_tile_batch(*backend, *breq, cfg.tile_batch_max_keys);
+            if (!results) return reject(400, results.error().message);
+            const Message ok = encode_batch_response(*results);
+            res.status = ok.status;
+            for (const Header& h : ok.headers) res.set_header(h.name, h.value);
+            res.body.assign(ok.body.begin(), ok.body.end());
             return httplib::Server::HandlerResponse::Handled;
         }
         auto parsed = parse_request(cfg.base_path, req.method, req.target, inm);

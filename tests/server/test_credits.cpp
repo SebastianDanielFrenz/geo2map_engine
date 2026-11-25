@@ -4,6 +4,7 @@
 // Recorded sabotages (verified by hand, each fails the named case):
 //   - CreditsService ignoring the layer filter (always list_served)             -> "credits: a layer and a tile narrow the answer"
 //   - the mapterhorn catalogue read without latest_fetch (always empty list)     -> "credits: Mapterhorn lists the per-source attributions"
+//   - the per-tile query returning the full entry (catalogue list leaks)         -> "credits: a tile credit is the short form"
 //   - load_credits skipping the https licence_url check                          -> "credits: the loader rejects"
 
 #include "g2m/server/credits.h"
@@ -99,6 +100,11 @@ TEST_CASE("credits: the shipped catalogue loads and its texts are pinned", "[cre
           "© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved");
     CHECK(c.find("glo30")->notice_when_modified.rfind("produced using Copernicus WorldDEM-30", 0) == 0);
     CHECK(c.find("nope") == nullptr);
+    // owner 2026-11-25: Geofabrik is not named in player-facing text; GLO-30 carries the surface-model line (data, not code)
+    for (const auto& e : c.entries)
+        for (const std::string* tx : {&e.name, &e.notice, &e.licence, &e.licence_statement, &e.credits_screen_note}) CHECK(tx->find("Geofabrik") == std::string::npos);
+    CHECK(c.find("osm")->name == "OpenStreetMap");
+    CHECK(c.find("glo30")->credits_screen_note.find("surface model") != std::string::npos);
 }
 
 TEST_CASE("credits: the loader rejects", "[credits][acquisition]") {
@@ -207,4 +213,49 @@ TEST_CASE("credits: an unsealed world is refused", "[credits][acquisition]") {
     REQUIRE(w.ok());
     CreditsService svc(*f.store, w->id, shipped());
     CHECK_FALSE(svc.credits_json({}).ok());
+}
+
+TEST_CASE("credits: a tile credit is the short form", "[credits][acquisition]") {
+    Fixture f;
+    f.served("g2m.dem", key_at(1, 1), "a", {"glo30", "mapterhorn"});
+    f.served("g2m.osm", key_at(1, 1), "c", {"osm"});
+    const std::string att = R"([{"source":"aa","name":"A","producer":"Q","license":"CC-BY 4.0","website":"https://a"},{"source":"bb","name":"B","producer":"Q","license":"CC0","website":"https://b"}])";
+    auto h = f.store->put_origin(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(att.data()), att.size()), 3);
+    REQUIRE(h.ok());
+    REQUIRE(f.store->record_fetch("mapterhorn", "https://download.mapterhorn.com/attribution.json", *h, "", 200, 3).ok());
+    REQUIRE(f.store->pin_origin(*h).ok());
+    CreditsService svc(*f.store, f.world, shipped());
+    const auto cat = shipped();
+
+    // per tile: exactly source_id, name, notice, licence_url - no attribution list, no ODbL statement, no screen note
+    auto tile = svc.credits_json({"g2m.dem", key_at(1, 1)});
+    REQUIRE(tile.ok());
+    const json td = json::parse(*tile);
+    REQUIRE(td["sources"].size() == 2);
+    for (const auto& o : td["sources"]) {
+        CHECK(o.size() == 4);
+        const CreditEntry* e = cat.find(o["source_id"].get<std::string>());
+        REQUIRE(e != nullptr);
+        CHECK(o["name"] == e->name);
+        CHECK(o["notice"] == e->notice);
+        CHECK(o["licence_url"] == e->licence_url);
+    }
+    CHECK(td["sources"][1]["notice"] == "© Mapterhorn");
+    CHECK(tile->find("attribution.json") == std::string::npos);
+    CHECK(tile->find("aa") == std::string::npos);
+    auto osm = svc.credits_json({"g2m.osm", key_at(1, 1)});
+    REQUIRE(osm.ok());
+    CHECK(osm->find("Geofabrik") == std::string::npos);
+
+    // the credits screen (no key): the full list of the pinned catalogue and the GLO-30 note
+    auto screen = svc.credits_json({});
+    REQUIRE(screen.ok());
+    const json sd = json::parse(*screen);
+    for (const auto& o : sd["sources"]) {
+        if (o["source_id"] == "mapterhorn") CHECK(o["catalogue"]["count"] == 2);
+        if (o["source_id"] == "glo30") CHECK(o["credits_screen_note"] == cat.find("glo30")->credits_screen_note);
+    }
+    auto layer = svc.credits_json({"g2m.dem", std::nullopt});
+    REQUIRE(layer.ok());
+    CHECK(layer->find("credits_screen_note") != std::string::npos);
 }

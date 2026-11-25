@@ -11,7 +11,9 @@
 //   - the failure back-off (failed_until) never consulted                  -> "a failed acquisition: ..." (retried at once)
 
 #include "g2m/server/acquiring_upstream.h"
+#include "g2m/client/in_process_transport.h"
 #include "g2m/server/server.h"
+#include "g2m/server/tile_batch.h"
 
 #include "server_test_util.h"
 
@@ -21,6 +23,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -652,4 +655,129 @@ TEST_CASE("fallback source: queued only where the primary has a tombstone (or is
     // ...but still not where the primary has data.
     CHECK(up.fetch(ctx, kFallbackLayer, served).kind == UpstreamReply::Kind::NotFound);
     CHECK(acquired == 2);
+}
+
+// ---- batched tile fetch (docs/pipeline/acquisition.md "Batched fetch") ----
+// Sabotages (recorded): run_tile_batch stopping at the first non-Data item fails "mixed batch"; the ServedGate skipped inside
+// the batch is impossible by construction (it only calls the single path), see the batch tests in tests/http.
+
+namespace {
+
+struct BatchRig {
+    Rig r;
+    std::unique_ptr<AcquiringUpstream> up;
+    std::unique_ptr<ServedGate> gate;
+    std::unique_ptr<Server> server;
+    TileKey served_key = home_tile(1, 0);       // its halo is final: served
+    TileKey ring_key = home_tile(3, 0);         // found, but its halo is not final: pending
+    TileKey tomb_key = home_tile(-1, 0);        // a tombstone: no data
+    TileKey outside_key = home_tile(40, 40);    // outside the release's coverage
+
+    BatchRig() {
+        r.script.no_data.insert(tomb_key.packed());
+        up = std::make_unique<AcquiringUpstream>(r.upstream_config(true));
+        gate = std::make_unique<ServedGate>(*r.store, r.world);
+        ServerConfig sc = r.server_config(*up, false);
+        enable_gate(sc, *gate, 777);
+        server = std::make_unique<Server>(sc);
+        REQUIRE(server->add_release(r.release, "snap"));
+        for (const TileKey& k : {served_key, ring_key, tomb_key}) get(*server, r.release.rid, k);   // queue them
+        REQUIRE(up->wait_idle(std::chrono::seconds(10)));
+        for (const auto& h : halo_keys(served_key, 1)) {
+            if (h == served_key) continue;
+            LedgerRequest req;
+            req.source_id = "osm";
+            req.raw_key = h.packed();
+            req.pin_id = r.script.pin_id;
+            req.kind = AcquisitionKind::Tombstone;
+            req.reason = "ocean";
+            req.created_at = 5;
+            REQUIRE(r.store->append_ledger(req, {}).ok());
+        }
+    }
+    std::vector<BatchItem> items() const {
+        return {BatchItem{kOsmLayer, served_key, std::nullopt}, BatchItem{kOsmLayer, ring_key, std::nullopt},
+                BatchItem{kOsmLayer, tomb_key, std::nullopt},   BatchItem{kOsmLayer, outside_key, std::nullopt},
+                BatchItem{kOsmLayer, served_key, std::nullopt}};
+    }
+    // The ledger without the world id: what two rigs must agree on.
+    std::vector<std::string> ledger() {
+        auto all = r.store->list_served(r.world);
+        REQUIRE(all.ok());
+        std::vector<std::string> out;
+        for (const auto& rec : *all) {
+            std::string line = rec.layer + "/" + std::to_string(rec.key) + "/" + to_hex(std::span<const std::uint8_t>(rec.etag.data(), rec.etag.size())) + "/" +
+                               std::to_string(rec.first_served_at);
+            for (const auto& src : rec.sources) line += "/" + src;
+            out.push_back(line);
+        }
+        return out;
+    }
+};
+
+} // namespace
+
+TEST_CASE("batch: a gated batch equals N single calls: bodies, ETags, ledger rows; a pending ring does not fail the others", "[acquisition][batch][served]") {
+    BatchRig singles, batched;
+    const auto items = singles.items();
+    std::vector<TileResponse> one;
+    for (const auto& it : items) one.push_back(singles.server->tile(TileRequest{singles.r.release.rid, it.layer, it.key, it.if_none_match}));
+
+    InProcessTransport transport(*batched.server);
+    const auto res = run_tile_batch(transport, BatchRequest{batched.r.release.rid, batched.items()}, 64);
+    REQUIRE(res.ok());
+    REQUIRE(res->size() == items.size());
+    std::map<BatchState, int> states;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        INFO("item " << i);
+        const BatchResult& b = (*res)[i];
+        states[b.state]++;
+        CHECK(b.state == batch_state_of(one[i].meta.status));
+        CHECK(b.meta.etag == one[i].meta.etag);
+        CHECK(b.meta.retry_after_s == one[i].meta.retry_after_s);
+        CHECK(b.container == one[i].container);
+    }
+    CHECK((*res)[0].state == BatchState::Data);         // served
+    CHECK((*res)[1].state == BatchState::Pending);      // the ring is not final: 503, nothing recorded
+    CHECK((*res)[1].meta.retry_after_s == 5);
+    CHECK((*res)[2].state == BatchState::Tombstone);
+    CHECK((*res)[3].state == BatchState::Tombstone);
+    CHECK((*res)[4].container == (*res)[0].container);  // the duplicate
+    CHECK(states[BatchState::Data] == 2);
+    // the served ledger is the singles' ledger: exactly the one served tile, once
+    CHECK(batched.ledger() == singles.ledger());
+    CHECK(batched.ledger().size() == 1);
+    CHECK(batched.r.script.acquired == singles.r.script.acquired);
+}
+
+TEST_CASE("batch: concurrent batches (1 vs N workers) leave the same ledger and answers", "[acquisition][batch][served][determinism]") {
+    BatchRig one_worker, many;
+    InProcessTransport t1(*one_worker.server), tn(*many.server);
+    const BatchRequest req1{one_worker.r.release.rid, one_worker.items()};
+    const auto ref = run_tile_batch(t1, req1, 64);
+    REQUIRE(ref.ok());
+
+    const BatchRequest reqn{many.r.release.rid, many.items()};
+    std::vector<std::thread> pool;
+    std::vector<std::vector<BatchResult>> got(8);
+    std::atomic<int> bad{0};
+    for (std::size_t w = 0; w < got.size(); ++w)
+        pool.emplace_back([&, w] {
+            for (int round = 0; round < 5; ++round) {
+                auto r = run_tile_batch(tn, reqn, 64);
+                if (!r.ok()) { ++bad; return; }
+                got[w] = std::move(*r);
+            }
+        });
+    for (auto& t : pool) t.join();
+    CHECK(bad == 0);
+    for (const auto& g : got) {
+        REQUIRE(g.size() == ref->size());
+        for (std::size_t i = 0; i < g.size(); ++i) {
+            CHECK(g[i].state == (*ref)[i].state);
+            CHECK(g[i].container == (*ref)[i].container);
+            CHECK(g[i].meta.etag == (*ref)[i].meta.etag);
+        }
+    }
+    CHECK(many.ledger() == one_worker.ledger());
 }

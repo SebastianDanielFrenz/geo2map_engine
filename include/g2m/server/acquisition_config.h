@@ -65,6 +65,7 @@ struct AcquisitionLimits {
     std::int64_t origin_store_cap_bytes = 0;
     std::int32_t origin_inline_max_bytes = 0;   // origin blobs up to this size live inside the SQLite file, larger ones as files
     std::int32_t acquisition_queue_max = 0;
+    std::int32_t tile_batch_max_keys = 0;       // most keys one batched tile request may carry (HttpServerConfig::tile_batch_max_keys)
     OnRemoteChanged on_remote_changed = OnRemoteChanged::Freeze;
     std::string user_agent;            // product part, e.g. "geo2map/0.1"
     std::string user_agent_contact;    // operator's contact, empty = none
