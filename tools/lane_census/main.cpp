@@ -441,7 +441,7 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
     struct S16New { std::int64_t comp = 0; ProfileFallback fb = ProfileFallback::None; bool fm = false; bool note = false; std::int64_t sec = 0; bool junction = false; double open_m = -1, overlap_m = 0, full_m = -1; };
     std::map<std::int64_t, S16New> s16_new;
     LaneProfileSolver solver(*builder, rr, lg, sr, pr, plan);
-    if (!g_dump_components.empty()) solver.set_trace(true);
+    if (!g_dump_components.empty() || g_frame) solver.set_trace(true);   // --frame: the FR2JS row reads the landing traces
     // ROADS V1: a way in two or more components - its solved boundaries every 5 m per component, compared after the loop
     struct DupEntry { std::int64_t comp; ProfileFallback fb; double len; std::size_t nbd; std::vector<double> b; std::string parts; };
     std::map<std::int64_t, std::vector<DupEntry>> dup;
@@ -467,14 +467,18 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         std::set<std::int64_t> geometry_fallback;   // ROADS AD (b): components whose solved profile does not build
         // ROADS X3ts addition 3: per highway class, solved ways / ways with a curvature exception / ways with pieces below the
         // class min radius / such pieces / the largest fitted curvature (1/m)
-        struct ClassCurv { std::size_t ways = 0, k_ways = 0, below_ways = 0, below_pieces = 0; double kmax = 0; };
+        struct ClassCurv { std::size_t ways = 0, k_ways = 0, below_ways = 0, below_pieces = 0; double kmax = 0; std::size_t floor_arcs = 0, small_kept = 0, join_breaks = 0; };
         std::map<std::string, ClassCurv> curv;
         // ROADS S1 ruling, item 2: degree-2 way-end joins of solved ways (one road continuing, no junction). Per node the end
         // heading of each solved way's frame, for the X3ts frame (k = 1) and the base fit without the hard corridor (k = 0), and
         // whether that end segment is rounded-fallback shaped (a straight or a rounded-corner piece; a fitted clothoid end with
         // exactly zero curvature counts too, it is the straight chord either way).
-        struct JoinEnd { std::int64_t way = 0; double heading[2] = {0, 0}; bool rounded[2] = {false, false}; std::string hw; };
+        struct JoinEnd { std::int64_t way = 0; double heading[2] = {0, 0}; bool rounded[2] = {false, false}; std::string hw; RoadReferenceLine::JoinEnd x3ts; };
         std::map<std::int64_t, std::vector<JoinEnd>> join_ends;
+        // ROADS join-heading ruling addition: landing traces crossing from one way to the next, (min way, max way) -> the larger
+        // |g_solved| of the two samples either side of the crossing (worst over every trace crossing there)
+        struct JoinG { double worst = -1; std::int64_t way_before = 0, way_after = 0; double g_before = 0, g_after = 0; };
+        std::map<std::pair<std::int64_t, std::int64_t>, JoinG> join_g;
     } fr;
     const auto fr_way = [&](std::int64_t id) -> const RoadGraphWay* {
         const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const RoadGraphWay& a, std::int64_t v) { return a.osm_id < v; });
@@ -617,6 +621,14 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             }
         }
         if (g_frame) {   // R5 ruling 2 (scratch census): option (b) re-maps the solver's knots per served stretch by its start station
+            for (const auto& ld : cp.landings)   // FR2JS: the trace samples either side of a way change
+                for (std::size_t i = 1; i < ld.trace.size(); ++i) {
+                    const auto& a = ld.trace[i - 1]; const auto& b = ld.trace[i];
+                    if (!a.valid || !b.valid || a.way_id == 0 || b.way_id == 0 || a.way_id == b.way_id) continue;
+                    auto& v = fr.join_g[{std::min(a.way_id, b.way_id), std::max(a.way_id, b.way_id)}];
+                    const double worst = std::max(std::abs(a.g_solved), std::abs(b.g_solved));
+                    if (worst > v.worst) v = {worst, a.way_id, b.way_id, a.g_solved, b.g_solved};
+                }
             const std::vector<std::int64_t> closed_fr = solver.junction_nodes(cp);
             for (const auto& p : cp.ways) {
                 const auto sts = builder->stretches(p.way_id);
@@ -680,6 +692,9 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     auto& cc = fr.curv[tag_of(*w, "highway")];
                     ++cc.ways; if (whole->curvature_exception) ++cc.k_ways; if (below) ++cc.below_ways;
                     cc.below_pieces += below; cc.kmax = std::max(cc.kmax, kmax);
+                    for (const auto& je : whole->join_end)   // ROADS ruling 2026-11-25: join transitions below the class radius
+                        if (je.transition_length_m > 0 && je.transition_radius_m > 0 && je.transition_radius_m < whole->requested_min_radius_m - 1e-9) ++cc.floor_arcs;
+                    cc.small_kept += whole->join_small_breaks_kept; cc.join_breaks += whole->join_heading_breaks;
                     fr_top(fr.top_dev, h, p.way_id);
                 }
                 {   // ROADS S1 ruling, item 2: end headings at way-end nodes for the join heading-break row
@@ -687,7 +702,7 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     const auto base = builder->fit(p.way_id, base_lim);
                     const RoadReferenceLine* fits[2] = {base ? &*base : nullptr, &*whole};
                     for (const bool at_end : {false, true}) {
-                        FrameCensus::JoinEnd je; je.way = p.way_id; je.hw = tag_of(*w, "highway");
+                        FrameCensus::JoinEnd je; je.way = p.way_id; je.hw = tag_of(*w, "highway"); je.x3ts = whole->join_end[at_end ? 1 : 0];
                         bool ok = true;
                         for (int k = 0; k < 2; ++k) {
                             const auto* L = fits[k];
@@ -1213,8 +1228,8 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             std::printf("FR2 geometry_fallback components %zu\n", fr.geometry_fallback.size());
             std::printf("FR2 boundary_crossings components %zu ways %zu total %zu\n", fr.bx_comps.size(), fr.bx_ways, fr.bx_total);
             for (const auto& [hw, cc] : fr.curv)   // ROADS X3ts addition 3, no gate yet
-                std::printf("FR2C %s ways %zu k_ways %zu below_ways %zu below_pieces %zu min_radius_m %.1f\n", hw.c_str(), cc.ways, cc.k_ways,
-                            cc.below_ways, cc.below_pieces, cc.kmax > 0 ? 1.0 / cc.kmax : 0.0);
+                std::printf("FR2C %s ways %zu k_ways %zu below_ways %zu below_pieces %zu min_radius_m %.1f floor_arcs %zu small_breaks_kept %zu join_breaks %zu\n", hw.c_str(), cc.ways,
+                            cc.k_ways, cc.below_ways, cc.below_pieces, cc.kmax > 0 ? 1.0 / cc.kmax : 0.0, cc.floor_arcs, cc.small_kept, cc.join_breaks);
             {   // ROADS S1 ruling, item 2: heading break at degree-2 way-end joins of solved ways, base and X3ts frame, by cause
                 std::map<std::int64_t, std::pair<std::size_t, std::size_t>> deg;   // node -> (way ends, interior uses), whole graph
                 for (const auto& gw : merged->ways)
@@ -1252,6 +1267,44 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     for (const auto& [hw, row] : rows[k])
                         std::printf("FR2J %s %s joins %zu over_1deg %zu over_3deg %zu over_5deg %zu max_deg %.2f new_over_3deg %zu new_chord %zu new_other %zu new_max_deg %.2f\n",
                                     k ? "x3ts" : "base", hw.c_str(), row.n, row.o1, row.o3, row.o5, row.mx / deg1, row.n3, row.n3c, row.n3 - row.n3c, row.nmx / deg1);
+                {   // ROADS join-heading ruling addition: the one-sided row. FR2J joins a landing trace crosses; per join the larger
+                    // |g_solved| either side; over: above shared_fit_tol, over2: above 2 x shared_fit_tol
+                    const double tol = pr.shared_fit_tol_mm / 1000.0;
+                    std::map<std::string, std::vector<double>> by;
+                    for (const auto& [wp, jg] : fr.join_g) {
+                        const double gmax = jg.worst;
+                        const auto* wa = fr_way(wp.first); const auto* wb = fr_way(wp.second);
+                        if (!wa || !wb || wa->node_ids.empty() || wb->node_ids.empty()) continue;
+                        std::int64_t node = 0;
+                        for (const std::int64_t x : {wa->node_ids.front(), wa->node_ids.back()})
+                            if (x == wb->node_ids.front() || x == wb->node_ids.back()) node = x;
+                        const auto je = fr.join_ends.find(node);
+                        const auto d = deg.find(node);
+                        if (node == 0 || je == fr.join_ends.end() || je->second.size() != 2 || d == deg.end() || d->second.first != 2 || d->second.second != 0) continue;
+                        const auto& ends = je->second;
+                        const std::string hw = ends[0].hw == ends[1].hw ? ends[0].hw : std::min(ends[0].hw, ends[1].hw) + "|" + std::max(ends[0].hw, ends[1].hw);
+                        by[hw].push_back(gmax); by["all"].push_back(gmax);
+                        // ROADS ruling 2026-11-25: per traced join, each side's frame end (rounded fallback, pre-transition break,
+                        // transition length and radius) and g_solved either side
+                        std::printf("FR2JT %lld %s", static_cast<long long>(node), hw.c_str());
+                        for (const std::int64_t wy : {jg.way_before, jg.way_after}) {
+                            const FrameCensus::JoinEnd* e = ends[0].way == wy ? &ends[0] : ends[1].way == wy ? &ends[1] : nullptr;
+                            const double g = wy == jg.way_before ? jg.g_before : jg.g_after;
+                            if (!e) { std::printf(" | %lld ? g %.4f", static_cast<long long>(wy), g); continue; }
+                            std::printf(" | %lld fb %d join_deg %.3f break_deg %.3f trans %d len %.3f r %.1f g %.4f", static_cast<long long>(wy), e->x3ts.join ? 1 : 0,
+                                        e->x3ts.join_break_rad * 180.0 / 3.14159265358979323846,
+                                        e->x3ts.break_rad * 180.0 / 3.14159265358979323846, e->x3ts.transition_length_m > 0 ? 1 : 0,
+                                        e->x3ts.transition_length_m, e->x3ts.transition_radius_m, g);
+                        }
+                        std::printf("\n");
+                    }
+                    for (auto& [hw, v] : by) {
+                        std::sort(v.begin(), v.end());
+                        std::size_t o1 = 0, o2 = 0; for (const double x : v) { if (x > tol + 1e-9) ++o1; if (x > 2 * tol + 1e-9) ++o2; }
+                        std::printf("FR2JS %s joins_traced %zu over_tol %zu over_2tol %zu p99 %.4f max %.4f tol %.4f\n", hw.c_str(), v.size(), o1, o2,
+                                    v[std::min(v.size() - 1, static_cast<std::size_t>(0.99 * static_cast<double>(v.size())))], v.back(), tol);
+                    }
+                }
             }
         }
         stats("b_dev_served_m", fr.dev_served, 0.5, 3.0);

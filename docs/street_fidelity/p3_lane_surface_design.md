@@ -793,13 +793,43 @@ Evolution of the entry, not a new product:
       - Cause A: a non-junction vertex turning more than 96.4 deg cannot be rounded inside 0.5 m at the 1 m minimum radius
         (r(sec(theta/2) - 1) > 0.5 m), so its way does not fit and the component takes the geometry fallback (76 components).
       - Cause B: 4 components whose corner tangents are longer than the segment ("overlapping rounded corners").
-      - End-node variant of A/B: a way whose join-headed clothoid leaves the corridor takes the rounded fallback, which
-        ignores join headings, so the frame kinks at a plain way-end join (S1k in test_road_lane_profile.cpp). Census row
-        FR2J counts these joins (`new_over_3deg`: the base fit runs through, X3ts breaks by more than 3 deg). Home region,
-        13614 degree-2 way-end joins: over 3 deg base 2971 (real OSM corners, up to 90 deg), X3ts 5066; new 1973, every one
-        a rounded-fallback chord break (max 89.9 deg). On the main classes: motorway 3 (max 3.6 deg), trunk 6 (7.2), primary
-        12 (9.6), secondary 64, tertiary 40, track 959, service 357, residential 172. Above ROADS' threshold (> 50, or any on
-        motorway/trunk/primary): the fallback that honours join headings comes before the R5 deriver.
+      - End-node variant of A/B, fixed by the join rule (ROADS rulings 2026-11-25): where a way's join-headed clothoid
+        leaves the corridor, the rounded fallback used to ignore the join heading and kink the frame at a plain way-end
+        join (S1k in test_road_lane_profile.cpp, now a real assert). The fallback now meets the join heading with one
+        clothoid transition onto the end segment, inside the corridor of the raw OSM line:
+        1. It takes the largest radius that fits. If that radius reaches the class radius, it is used.
+        2. Otherwise the join's TOTAL break decides: the angle between the two raw end segments, the same for both sides
+           whatever the way order. A total break up to `join_floor_break_deg` (3.0 deg, de_lane_graph.json, [assumed])
+           is kept as a break on both sides (`join_small_breaks_kept`). A larger one takes the largest fitting radius
+           down to the 1 m floor (a floor arc). If nothing fits at 1 m, the break is kept and counted
+           (`join_heading_breaks`).
+        The census rows: FR2J (`new_over_3deg`: the base fit runs through, X3ts breaks by more than 3 deg), FR2C (per
+        class: floor arcs, small breaks kept, join breaks), FR2JS/FR2JT (heading continuity at traced joins). Home region,
+        13612 degree-2 way-end joins:
+
+        | run | x3ts over 3 deg | new over 3 deg | motorway / trunk / primary new | R3 fm | failing | geometry-fallback comps | abs H p50 |
+        |---|---|---|---|---|---|---|---|
+        | X3ts 7944290 (no join rule) | 5066 | 1973 | 3 / 6 / 12 | 695 | 32 | 78 | 0.123 |
+        | join rule, per-side break (rejected) | 1025 | 31 | 2 / 1 / 0 | 694 | 33 | 78 | 0.210 |
+        | **join rule, total break (this commit)** | 998 | 33 | 0 / 0 / 0 | 694 | 33 | 78 | 0.211 |
+
+        The 33 new breaks are service 17, track 10, residential 4, tertiary 1, service|track 1: OSM corners of 3.6-62.4 deg
+        where nothing fits at 1 m; the kept break equals the OSM turn. Per-class curvature (FR2C, 7944290 -> this commit):
+
+        | class | ways below class min | pieces below | min radius m | floor arcs | small breaks kept | join breaks |
+        |---|---|---|---|---|---|---|
+        | motorway | 37 -> 82 | 334 -> 406 | 62.5 -> 2.9 | 68 | 73 | 2 |
+        | trunk | 28 -> 61 | 149 -> 201 | 31.2 -> 6.9 | 51 | 11 | 5 |
+        | primary | 80 -> 153 | 823 -> 972 | 6.2 -> 1.2 | 87 | 22 | 9 |
+
+        ROADS gate: ways and pieces below class min may rise by at most the number of floor arcs on that class (two pieces
+        per arc). A floor arc at a join whose break was already above 3 deg replaces an existing kink. The per-side rule
+        was rejected because two sides below 3 deg each added up to more than 3 deg at the join (motorway 3.43 and 3.05 deg,
+        trunk 3.27 deg). R3 class changes against 7944290: component 558998 none -> I5, 1028001783 I1 -> I4.
+      - Heading continuity at traced joins (FR2JS, a known R3 limitation): 11 traced joins, 10 over the 0.02 m tolerance,
+        max 0.1835 m, all on link classes. The exceedance does not depend on the frame: nearly all sit on sides with no
+        transition (FR2JT), so the join rule neither causes nor fixes them.
+      - Cause A (above) stays parked: 76 components, nothing implemented.
       - `boundary_crossings` (solved boundaries that cross) is counted, not gated.
       - No design speed in the data: a lateral-acceleration check on the fitted curvature (FR2C) has no input. Not invented.
 

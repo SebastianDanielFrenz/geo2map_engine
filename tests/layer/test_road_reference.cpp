@@ -271,3 +271,76 @@ TEST_CASE("X3ts frame: the corridor is checked against the raw OSM line, not the
     CHECK(h <= corridor + 1e-9);
     CHECK_FALSE(line->chord_bound_relaxed);
 }
+// ROADS order 2026-11-25 (join headings in the rounded fallback): at a degree-2 way-end join where OSM itself draws a kink, no
+// transition onto the end segment fits inside the 0.5 m corridor even at the 1 m floor radius, so each frame keeps its break there
+// and counts it. Way 20 runs east into node 2, way 21 leaves it at 135 deg: join heading 67.5 deg, 67.5 deg off each end segment
+// (an arc of 1 m turning that far already sits r (1 - cos 67.5) = 0.62 m off the segment line).
+TEST_CASE("Frame join headings: an OSM kink at the join keeps the break and counts it", "[layer][road_reference][lane_profile]") {
+    const double corridor = builtin_lane_profile_rules_de().frame_corridor_m;
+    RoadGraph g;
+    g.nodes = {{1, {-100000, 0}}, {2, {0, 0}}, {3, {-70711, 70711}}};
+    g.ways = {{20, 0, {1, 2}, {{"highway", "track"}}}, {21, 0, {2, 3}, {{"highway", "track"}}}};
+    g.edges = {{20, 0, 1, 2}, {21, 0, 2, 3}};
+    const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+    const auto f20 = b->fit(20, frame_limits()), f21 = b->fit(21, frame_limits()); REQUIRE(f20); REQUIRE(f21);
+    CHECK(f20->join_heading_breaks == 1);
+    CHECK(f21->join_heading_breaks == 1);
+    CHECK(hausdorff_to_polyline(*f20, {{-100000, 0}, {0, 0}}) <= corridor + 1e-9);
+    CHECK(hausdorff_to_polyline(*f21, {{0, 0}, {-70711, 70711}}) <= corridor + 1e-9);
+    const auto e = f20->at(f20->length_m), s = f21->at(0.0); REQUIRE(e); REQUIRE(s);
+    CHECK(std::hypot(e->x - s->x, e->y - s->y) <= 1e-6);
+    CHECK(std::abs(std::remainder(e->heading - s->heading, 2 * 3.14159265358979323846)) > 2.0);   // the OSM kink, 135 deg
+}
+
+// ROADS ruling 2026-11-25 (join transitions): two straight tracks meeting at node 2 with an OSM turn of 2 x half_deg; the frame
+// radius is raised to 20 km through ReferenceFitLimits::min_radius_m, so no transition reaches the class radius inside the
+// corridor. Each side's break against the shared join heading (the bisector) is half_deg. At or below join_floor_break_deg
+// (3 deg) the break stays, no arc, counted in join_small_breaks_kept (not join_heading_breaks), and the frame's heading break
+// at node 2 is the OSM turn. Above it the largest-radius transition that fits is used down to the 1 m floor: no break, a
+// radius below the class radius, inside the corridor.
+TEST_CASE("Frame join headings: a small join break below the class radius is kept, a larger one takes floor arcs on both sides", "[layer][road_reference][lane_profile]") {
+    const double corridor = builtin_lane_profile_rules_de().frame_corridor_m;
+    const double floor_deg = builtin_lane_profile_rules_de().join_floor_break_deg;
+    REQUIRE(floor_deg == 3.0);
+    const double pi = 3.14159265358979323846;
+    for (const double half_deg : {1.0, 1.7, 6.0}) {   // 1.7: each side below the floor, the join (3.4) above it
+        const double a = 2 * half_deg * pi / 180.0;
+        const std::int64_t x3 = static_cast<std::int64_t>(std::llround(100000 * std::cos(a))), y3 = static_cast<std::int64_t>(std::llround(100000 * std::sin(a)));
+        RoadGraph g;
+        g.nodes = {{1, {-100000, 0}}, {2, {0, 0}}, {3, {x3, y3}}};
+        g.ways = {{20, 0, {1, 2}, {{"highway", "track"}}}, {21, 0, {2, 3}, {{"highway", "track"}}}};
+        g.edges = {{20, 0, 1, 2}, {21, 0, 2, 3}};
+        const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+        auto limits = frame_limits(); limits.min_radius_m = 20000;
+        const auto f20 = b->fit(20, limits), f21 = b->fit(21, limits); REQUIRE(f20); REQUIRE(f21);
+        const auto e = f20->at(f20->length_m), s = f21->at(0.0); REQUIRE(e); REQUIRE(s);
+        const double brk = std::abs(std::remainder(e->heading - s->heading, 2 * pi));
+        INFO("half_deg " << half_deg << ": break " << brk << " rad, kept " << f20->join_small_breaks_kept << "/" << f21->join_small_breaks_kept
+             << ", transition r " << f20->join_end[1].transition_radius_m << " / " << f21->join_end[0].transition_radius_m);
+        CHECK(std::hypot(e->x - s->x, e->y - s->y) <= 1e-6);
+        CHECK(hausdorff_to_polyline(*f20, {{-100000, 0}, {0, 0}}) <= corridor + 1e-9);
+        CHECK(hausdorff_to_polyline(*f21, {{0, 0}, {x3, y3}}) <= corridor + 1e-9);
+        CHECK(f20->join_heading_breaks == 0);
+        CHECK(f21->join_heading_breaks == 0);
+        INFO("break_rad " << f20->join_end[1].break_rad << " " << f21->join_end[0].break_rad);
+        CHECK(std::abs(f20->join_end[1].break_rad - half_deg * pi / 180.0) <= 1e-5);   // node 3 rounded to the mm
+        CHECK(std::abs(f20->join_end[1].join_break_rad - a) <= 1e-5);   // the join's total break, the same on both sides
+        CHECK(f20->join_end[1].join_break_rad == f21->join_end[0].join_break_rad);
+        if (2 * half_deg <= floor_deg) {
+            CHECK(f20->join_small_breaks_kept == 1);
+            CHECK(f21->join_small_breaks_kept == 1);
+            CHECK_FALSE(has_arc(*f20));
+            CHECK_FALSE(has_arc(*f21));
+            CHECK(std::abs(brk - a) <= 1e-5);   // the OSM turn
+        } else {
+            CHECK(f20->join_small_breaks_kept == 0);
+            CHECK(f21->join_small_breaks_kept == 0);
+            CHECK(brk <= 1e-6);
+            CHECK(f20->join_end[1].transition_length_m > 0);
+            CHECK(f20->join_end[1].transition_radius_m >= 1.0 - 1e-9);
+            CHECK(f20->join_end[1].transition_radius_m < limits.min_radius_m);
+            CHECK(f21->join_end[0].transition_length_m > 0);
+            CHECK(f21->join_end[0].transition_radius_m >= 1.0 - 1e-9);
+        }
+    }
+}

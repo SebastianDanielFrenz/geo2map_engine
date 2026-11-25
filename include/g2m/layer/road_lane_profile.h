@@ -56,6 +56,7 @@ struct LaneProfileRules {
     double order_converge_m = 0;
     std::int32_t order_max_sweeps = 0;
     double frame_corridor_m = 0;         // ROADS ruling X3t: the hard corridor of the lane-profile frame (ReferenceFitLimits::hard_corridor_m)
+    double join_floor_break_deg = 0;     // ROADS ruling 2026-11-25: ReferenceFitLimits::join_floor_break_deg
     ContentHash content_sha256{};
     friend bool operator==(const LaneProfileRules&, const LaneProfileRules&) = default;
 };
@@ -231,6 +232,7 @@ struct ProfileLanding {
         bool valid = false;
         int parts = 0;
         double v[2] = {0, 0}, dv[2] = {0, 0};
+        std::int64_t way_id = 0;   // the secondary chain's way at dd (0: none)
     };
     std::vector<TraceSample> trace;
     double trace_d_last_m = -1, trace_d_lo_m = -1;

@@ -10,7 +10,9 @@ namespace g2m {
 namespace {
 struct Knot { geom::PointMm p; std::uint32_t index; bool junction = false; };
 // End headings fixed by a degree-two way join (shared bisector), nullopt = extrapolate.
-struct JoinHeadings { std::optional<double> start, end; };
+// start_turn/end_turn: the join's total break, |angle| between the two raw end segments that meet there (both sides
+// compute it from the same two directions, so they reach the same small/large decision).
+struct JoinHeadings { std::optional<double> start, end; double start_turn = 0, end_turn = 0; };
 struct Direction { double x = 0, y = 0, length = 0; };
 Direction direction(geom::PointMm a, geom::PointMm b) {
     const auto dx = (b.x - a.x) / 1000.0, dy = (b.y - a.y) / 1000.0;
@@ -25,6 +27,9 @@ std::optional<double> bisector_heading(const Direction& in, const Direction& out
     const auto angle = det::atan2(in.x * out.y - in.y * out.x, in.x * out.x + in.y * out.y);
     return det::atan2(in.y, in.x) + angle * in.length / (in.length + out.length);
 }
+double turn_angle(const Direction& in, const Direction& out) {
+    return std::fabs(det::atan2(in.x * out.y - in.y * out.x, in.x * out.x + in.y * out.y));
+}
 // How fit_geometry treats the chord bound. Default: the chord of each knot pair, a violation takes the rounded fallback.
 struct CorridorCheck {
     // The hard corridor (ReferenceFitLimits::hard_corridor_m) with moved knots: the bound is checked against the OSM polyline
@@ -33,6 +38,12 @@ struct CorridorCheck {
     // An interior-junction attempt: a chord violation fails ("road reference: corridor") instead of rounding, so the
     // caller can drop the smoothed junction heading and refit.
     bool fail_on_violation = false;
+    // The hard corridor (ROADS order and ruling 2026-11-25): the rounded fallback meets a join heading at a line end with one
+    // clothoid transition onto the end segment, inside chord_bound of the raw OSM line, at the largest radius that fits. Below
+    // the class radius a break of at most ReferenceFitLimits::join_floor_break_deg stays (join_small_breaks_kept); a larger one
+    // takes the transition down to the 1 m floor; none fits -> the break is kept and counted (join_heading_breaks). Off for
+    // the served fits (encoding 10 unchanged).
+    bool honour_joins = false;
 };
 // Distance from (px, py) to the segment (ax, ay)-(bx, by), metres.
 double point_segment_distance(double px, double py, double ax, double ay, double bx, double by) {
@@ -111,6 +122,77 @@ Result<RoadReferenceLine> fit_geometry(const std::vector<Knot>& knots, bool clos
             c.exit_x += outgoing.first * c.trim; c.exit_y += outgoing.second * c.trim;
         }
         RoadReferenceLine result; result.way_id = id; result.coincident_pairs = out.coincident_pairs;
+        // End transitions onto the join headings (hard corridor only).
+        struct Transition { double length = 0; std::optional<geom::Clothoid> curve; };
+        Transition ends[2];
+        const auto segment_length = [&](std::size_t i) {
+            const auto dx = (knots[i + 1].p.x - knots[i].p.x) / 1000.0, dy = (knots[i + 1].p.y - knots[i].p.y) / 1000.0;
+            return det::sqrt(dx * dx + dy * dy);
+        };
+        // ROADS ruling 2026-11-25: the largest radius that fits (every length up to `available`, the 1 m floor); taken when it
+        // reaches the class radius, or when the break it removes is above join_floor_break_deg. Otherwise the small break stays.
+        enum class JoinOutcome { Transition, SmallBreak, Break };
+        const auto transition = [&](bool at_end, double join_heading, double join_turn, double available, RoadReferenceLine::JoinEnd& info,
+                                    Transition& out_t) -> JoinOutcome {
+            const std::size_t i0 = at_end ? knots.size() - 2 : 0;
+            const auto seg = unit(i0, i0 + 1);
+            const double seg_heading = det::atan2(seg.second, seg.first);
+            info.join = true;
+            info.join_break_rad = join_turn;
+            info.break_rad = std::fabs(std::remainder(join_heading - seg_heading, 2 * det::kPi));
+            if (info.break_rad < 1e-12) return JoinOutcome::Transition;
+            const auto& node = knots[at_end ? knots.size() - 1 : 0].p;
+            const double nx = node.x / 1000.0, ny = node.y / 1000.0;
+            const auto& raw = check.raw ? *check.raw : knots;
+            const std::size_t j0 = at_end ? (raw.size() >= 3 ? raw.size() - 3 : 0) : 0;
+            const std::size_t j1 = at_end ? raw.size() - 2 : std::min<std::size_t>(1, raw.size() - 2);
+            std::optional<Transition> best; double best_k = 0;
+            for (double length = 0.05; length <= available + 1e-12; length *= 1.25) {
+                const double px = at_end ? nx - seg.first * length : nx + seg.first * length;
+                const double py = at_end ? ny - seg.second * length : ny + seg.second * length;
+                const auto curve = at_end ? geom::fit_clothoid(px, py, seg_heading, nx, ny, join_heading)
+                                          : geom::fit_clothoid(nx, ny, join_heading, px, py, seg_heading);
+                if (!curve) continue;
+                const auto curvature = std::max(std::fabs(curve->curvature0),
+                    std::fabs(curve->curvature0 + curve->curvature_rate * curve->length));
+                if (curvature > 1.0 + 1e-12 || curve->length > 4 * length) continue;   // the 1 m floor
+                if (best && curvature >= best_k) continue;
+                const auto step = std::min(0.5, curvature > 1e-14 ? det::sqrt(8 * 0.01 / curvature) : 0.5);
+                const auto count = static_cast<std::size_t>(std::max(1.0, std::ceil(curve->length / step)));
+                const auto interval = curve->length / static_cast<double>(count);
+                const auto allowance = curvature * interval * interval / 8;
+                bool inside = true;
+                for (std::size_t sample = 0; sample <= count && inside; ++sample) {
+                    const auto pose = curve->at(curve->length * static_cast<double>(sample) / static_cast<double>(count));
+                    if (!pose) { inside = false; break; }
+                    double d = std::numeric_limits<double>::infinity();
+                    for (std::size_t j = j0; j <= j1 && j + 1 < raw.size(); ++j)
+                        d = std::min(d, point_segment_distance(pose->x, pose->y, raw[j].p.x / 1000.0, raw[j].p.y / 1000.0,
+                                                               raw[j + 1].p.x / 1000.0, raw[j + 1].p.y / 1000.0));
+                    if (d + allowance > chord_bound) inside = false;
+                }
+                if (inside) { best = Transition{length, *curve}; best_k = curvature; }
+            }
+            const bool small = join_turn <= limits.join_floor_break_deg * det::kPi / 180.0;   // the join's total break
+            if (best && (best_k <= 1 / radius + 1e-12 || !small)) {
+                out_t = *best;
+                info.transition_length_m = best->length;
+                info.transition_radius_m = best_k > 1e-14 ? 1 / best_k : 0;
+                return JoinOutcome::Transition;
+            }
+            return small ? JoinOutcome::SmallBreak : JoinOutcome::Break;
+        };
+        const auto count_join = [&](JoinOutcome o) {
+            if (o == JoinOutcome::SmallBreak) ++result.join_small_breaks_kept;
+            else if (o == JoinOutcome::Break) ++result.join_heading_breaks;
+        };
+        if (check.honour_joins && !closed) {
+            const std::size_t last = knots.size() - 2;
+            double available0 = segment_length(0) - (knots.size() > 2 ? corners[1].trim : 0.0);
+            if (joins.start) count_join(transition(false, *joins.start, joins.start_turn, available0, result.join_end[0], ends[0]));
+            double available1 = segment_length(last) - (knots.size() > 2 ? corners[last].trim : ends[0].length);
+            if (joins.end) count_join(transition(true, *joins.end, joins.end_turn, available1, result.join_end[1], ends[1]));
+        }
         const auto append = [&](std::uint32_t index, std::uint32_t piece, const geom::Clothoid& curve) -> Result<void> {
             if (curve.length < 1e-8) return {};
             const auto pose = curve.at(0); if (!pose) return pose.error();
@@ -126,9 +208,17 @@ Result<RoadReferenceLine> fit_geometry(const std::vector<Knot>& knots, bool clos
             if (a.trim + b.trim > original_length + 1e-10)
                 return make_error(ErrorCode::LimitExceeded, "road reference: overlapping rounded corners");
             const auto heading = det::atan2(dy, dx);
+            const double lead = i == 0 ? ends[0].length : 0.0, tail = i + 2 == knots.size() ? ends[1].length : 0.0;
+            if (i == 0 && ends[0].curve) {
+                const auto t = append(knots[i].index, 1, *ends[0].curve); if (!t) return t.error();
+            }
             const auto straight = append(knots[i].index, 0,
-                {a.exit_x, a.exit_y, heading, std::max(0.0, original_length - a.trim - b.trim), 0, 0});
+                {a.exit_x + dx / original_length * lead, a.exit_y + dy / original_length * lead, heading,
+                 std::max(0.0, original_length - a.trim - b.trim - lead - tail), 0, 0});
             if (!straight) return straight.error();
+            if (i + 2 == knots.size() && ends[1].curve) {
+                const auto t = append(knots[i].index, 1, *ends[1].curve); if (!t) return t.error();
+            }
             if (b.angle != 0) {
                 const auto arc = append(knots[i].index, 1,
                     {b.entry_x, b.entry_y, b.heading, radius * std::fabs(b.angle), b.angle > 0 ? 1 / radius : -1 / radius, 0});
@@ -193,7 +283,7 @@ namespace {
 Result<RoadReferenceLine> fit_shape(const std::vector<Knot>& knots, bool closed, std::int64_t id,
     double radius, double deviation, const ReferenceFitLimits& limits, std::size_t coincident_pairs,
     const JoinHeadings& joins, double chord_bound, bool hard = false, bool fail_on_violation = false) {
-    auto original = fit_geometry(knots, closed, id, radius, deviation, limits, coincident_pairs, joins, chord_bound, {nullptr, fail_on_violation});
+    auto original = fit_geometry(knots, closed, id, radius, deviation, limits, coincident_pairs, joins, chord_bound, {nullptr, fail_on_violation, hard});
     if (original || original.error().code != ErrorCode::LimitExceeded) return original;
     // Smooth only shape vertices. Shared branch nodes and endpoints stay fixed.
     // Each moved vertex remains within half the original corridor; the fitted
@@ -238,7 +328,7 @@ Result<RoadReferenceLine> fit_shape(const std::vector<Knot>& knots, bool closed,
     }
     if (!changed) return original;
     // The hard corridor (ROADS ruling X3ts): the full bound, checked against the OSM polyline the vertices came from.
-    if (hard) return fit_geometry(smoothed, closed, id, radius, deviation * 0.5, limits, coincident_pairs, joins, chord_bound, {&knots, fail_on_violation});
+    if (hard) return fit_geometry(smoothed, closed, id, radius, deviation * 0.5, limits, coincident_pairs, joins, chord_bound, {&knots, fail_on_violation, true});
     // The smoothed vertices moved at most half the corridor from the original ones: the chord bound loses that much.
     return fit_geometry(smoothed, closed, id, radius, deviation * 0.5, limits, coincident_pairs, joins,
         chord_bound > 0 ? std::max(chord_bound - deviation * 0.5, 0.05) : 0.0);
@@ -341,7 +431,8 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
         !std::isfinite(limits.max_length_m) || limits.max_length_m <= 0 || limits.max_length_m > 100000 ||
         !std::isfinite(limits.chord_half_width_factor) || limits.chord_half_width_factor < 0 || limits.chord_half_width_factor > 10 ||
         !std::isfinite(limits.chord_margin_m) || limits.chord_margin_m < 0 || limits.chord_margin_m > 100 ||
-        !std::isfinite(limits.hard_corridor_m) || limits.hard_corridor_m < 0 || limits.hard_corridor_m > 100)
+        !std::isfinite(limits.hard_corridor_m) || limits.hard_corridor_m < 0 || limits.hard_corridor_m > 100 ||
+        !std::isfinite(limits.join_floor_break_deg) || limits.join_floor_break_deg < 0 || limits.join_floor_break_deg > 90)
         return make_error(ErrorCode::InvalidArgument, "road reference: fitting limits");
     std::vector<Knot> knots; std::size_t coincident = 0;
     for (std::size_t i = stretch.start_ref; i <= stretch.end_ref; ++i) {
@@ -384,6 +475,9 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
             (at_end ? joins.end : joins.start) = at_end ?
                 bisector_heading(direction(knots[knots.size() - 2].p, here), direction(here, *far)) :
                 bisector_heading(direction(*far, here), direction(here, knots[1].p));
+            (at_end ? joins.end_turn : joins.start_turn) = at_end ?
+                turn_angle(direction(knots[knots.size() - 2].p, here), direction(here, *far)) :
+                turn_angle(direction(*far, here), direction(here, knots[1].p));
             (at_end ? interior_join_end : interior_join_start) = true;
             continue;
         }
@@ -406,6 +500,9 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
             bisector_heading(direction(knots[knots.size() - 2].p, here), direction(here, *far)) :
             bisector_heading(direction(*far, here), direction(here, knots[1].p));
         (at_end ? joins.end : joins.start) = heading;
+        (at_end ? joins.end_turn : joins.start_turn) = at_end ?
+            turn_angle(direction(knots[knots.size() - 2].p, here), direction(here, *far)) :
+            turn_angle(direction(*far, here), direction(here, knots[1].p));
     }
     const bool chord_limited = limits.chord_half_width_factor > 0 || limits.chord_margin_m > 0;
     const bool hard = limits.hard_corridor_m > 0;
@@ -483,7 +580,7 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit(std::int64_t id, const Refer
         auto part = fit_stretch(id, range, limits); if (!part) return part.error();
         if (out.segments.size() + part->segments.size() > limits.max_segments || out.length_m + part->length_m > limits.max_length_m)
             return make_error(ErrorCode::LimitExceeded, "road reference: complete-way budget");
-        if (out.anchors.empty()) out.anchors.push_back(part->anchors.front());
+        if (out.anchors.empty()) { out.anchors.push_back(part->anchors.front()); out.join_end[0] = part->join_end[0]; }
         bool first = true;
         for (auto& segment : part->segments) {
             segment.station_m += out.length_m; segment.break_before = first && !out.segments.empty();
@@ -492,6 +589,9 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit(std::int64_t id, const Refer
         out.length_m += part->length_m; out.coincident_pairs += part->coincident_pairs;
         out.curvature_exception = out.curvature_exception || part->curvature_exception;
         out.chord_bound_relaxed = out.chord_bound_relaxed || part->chord_bound_relaxed;
+        out.join_heading_breaks += part->join_heading_breaks;
+        out.join_small_breaks_kept += part->join_small_breaks_kept;
+        out.join_end[1] = part->join_end[1];
         out.requested_min_radius_m = part->requested_min_radius_m;
         out.fitted_min_radius_m = out.fitted_min_radius_m == 0 ? part->fitted_min_radius_m :
             std::min(out.fitted_min_radius_m, part->fitted_min_radius_m);

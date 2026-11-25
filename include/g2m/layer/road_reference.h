@@ -20,6 +20,17 @@ struct RoadReferenceLine {
     bool curvature_exception = false;
     // The chord bound (ReferenceFitLimits::chord_*) made the stretch unfittable, so it keeps its unbounded fit.
     bool chord_bound_relaxed = false;
+    // Hard corridor only: line ends whose join heading the rounded fallback could not meet inside the corridor (the frame
+    // keeps a heading break there).
+    std::size_t join_heading_breaks = 0;
+    // ... and line ends whose break was at most ReferenceFitLimits::join_floor_break_deg with no transition at the class min
+    // radius: kept as a break on purpose (not counted in join_heading_breaks)
+    std::size_t join_small_breaks_kept = 0;
+    // Hard corridor only, census: each line end's join (0 start, 1 end): a join heading was given, the break the end segment
+    // has against it, and the transition used (length 0: none)
+    // break_rad: this side's end segment vs the join heading; join_break_rad: the join's total break (both raw end segments)
+    struct JoinEnd { bool join = false; double break_rad = 0, join_break_rad = 0, transition_length_m = 0, transition_radius_m = 0; };
+    JoinEnd join_end[2];
     double requested_min_radius_m = 0;
     double fitted_min_radius_m = 0; // certified bound, not a measured radius
     Result<geom::CurvePose> at(double station) const;
@@ -54,6 +65,11 @@ struct ReferenceFitLimits {
     // an AA1 interior-junction heading stays only when the stretch holds the corridor with it (else the stretch breaks
     // there and takes the served end heading). Zero = off. Set by the lane profile only (lane_profile_fit_limits).
     double hard_corridor_m = 0;
+    // ROADS ruling 2026-11-25 (hard corridor only): at a plain way-end join the rounded fallback meets the join heading with the
+    // largest-radius transition that fits; below the class min radius, a break of at most this many degrees (the end segment
+    // against the join heading) is kept instead (RoadReferenceLine::join_small_breaks_kept), a larger one takes the transition
+    // down to the 1 m floor. Set by the lane profile only.
+    double join_floor_break_deg = 0;
 };
 struct RoadStretch { std::uint32_t start_ref = 0, end_ref = 0; };
 // The single other way at a degree-two stretch end (a way join), as seen in the
