@@ -53,9 +53,9 @@ LaneSurfaceSection section_for(const RoadGeomTile& tile) {
     REQUIRE(shapes[0].bands >= 3); REQUIRE(shapes[1].bands == 0);
     const auto len = shapes[0].length_mm;
     LaneSurfaceRecord r; r.component = 7;
-    r.offset = {hermite_part(1), step_part(2, {{len - 20000, 0}, {len, -350}})};
+    r.offset = {hermite_part(1), step_part(2, {{len - 20000, 0}, {len + 4000, -350}})};   // the last knot brackets the entry end
     r.width.resize(shapes[0].bands);
-    r.width[1] = {step_part(1, {{0, -3500}, {60000, 0}}, true)};
+    r.width[1] = {step_part(1, {{-2000, -3500}, {60000, 0}}, true)};   // the first knot brackets the entry start
     r.open = {{false, 0, 30000, {1}}, {true, 0, 12000, {1}}, {true, len - 8000, len, {2, 99}}};
     LaneBoundaryRecord b; b.boundary = 1;
     b.runs = {{30000, MarkingKind::Block}, {len - 30000, MarkingKind::Broken}};
@@ -141,7 +141,12 @@ TEST_CASE("LS2 a solved part stored and read back: exact on the mm / nm grid, wi
 TEST_CASE("LS3 section 9 rejects every malformed record", "[layer][roads][lane_surface]") {
     rejects("unsorted knots", [](LaneSurfaceSection& s, std::int64_t) { std::swap(s.entries[0]->offset[0].knots[0], s.entries[0]->offset[0].knots[1]); });
     rejects("duplicate knot station", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->offset[0].knots[1].s_mm = 0; });
-    rejects("knot beyond the entry", [](LaneSurfaceSection& s, std::int64_t len) { s.entries[0]->offset[1].knots[1].s_mm = len + 1; });
+    rejects("inner knot beyond the entry", [](LaneSurfaceSection& s, std::int64_t len) {
+        s.entries[0]->offset[1].knots = {{len - 20000, 0, 0}, {len + 1, -100, 0}, {len + 2, -350, 0}}; });
+    rejects("inner knot before the entry", [](LaneSurfaceSection& s, std::int64_t) {
+        s.entries[0]->width[1][0].knots = {{-2000, -3500, 0}, {-1000, -3000, 0}, {60000, 0, 0}}; });
+    rejects("bracketing knot too far out", [](LaneSurfaceSection& s, std::int64_t) {
+        s.entries[0]->width[1][0].knots[0].s_mm = -builtin_lane_surface_limits_de().max_length_mm - 1; });
     rejects("too many knots", [](LaneSurfaceSection& s, std::int64_t) {
         auto& k = s.entries[0]->width[1][0].knots; k.clear();
         for (std::size_t i = 0; i <= static_cast<std::size_t>(builtin_lane_surface_limits_de().max_knots); ++i) k.push_back({static_cast<std::int64_t>(i), 0, 0}); });

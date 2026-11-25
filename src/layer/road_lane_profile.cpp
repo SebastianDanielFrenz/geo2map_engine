@@ -2444,6 +2444,20 @@ struct LaneProfileSolver::Impl {
     // R5 serving (design 2.3 / 2.7, ROADS V2 option b): facing non-counted bands absent on an open side, ramping in with the class
     // edge_band_m (smooth step 3x^2 - 2x^3) outside it. Left: new[k] = new[k+1] + m (b[k] - b[k+1]) for k < first_band; right
     // mirrored beyond last_band + 1. The counted bands keep their solved boundaries.
+    std::vector<OpenInterval> served_open(std::int64_t w, const std::vector<std::int64_t>& closed) const {
+        std::vector<OpenInterval> out;
+        const auto& d = way(w);
+        const SurfaceWay* swy = surface_way(w);
+        if (!d.xs || !swy || !d.has_driving) return out;
+        for (const auto& o : swy->open) {
+            if (!closed.empty() && !o.nodes.empty() &&
+                std::all_of(o.nodes.begin(), o.nodes.end(), [&](std::int64_t n) { return std::binary_search(closed.begin(), closed.end(), n); }))
+                continue;
+            out.push_back({o.left, poly_to_ref(d, o.from_m), poly_to_ref(d, o.to_m), o.nodes});
+        }
+        return out;
+    }
+    double edge_band(std::int64_t w) const { const auto& d = way(w); return d.cls ? static_cast<double>(d.cls->taper.edge_band_m) : 0.0; }
     bool served(std::int64_t w, const WayProfile* p, const std::vector<std::int64_t>& closed, double s, std::span<double> out) const {
         const auto& d = way(w);
         if (!d.xs || out.size() != d.xs->bands.size() + 1) return false;
@@ -3122,6 +3136,10 @@ LaneProfileSolver::LaneProfileSolver(const RoadReferenceBuilder& builder, const 
     : impl_(std::make_unique<Impl>(builder, road_rules, lg_rules, surface_rules, rules, plan)) {}
 LaneProfileSolver::~LaneProfileSolver() = default;
 ComponentProfile LaneProfileSolver::construct(std::size_t index) const { return impl_->construct(impl_->plan.components[index]); }
+std::vector<OpenInterval> LaneProfileSolver::served_open(std::int64_t way_id, const std::vector<std::int64_t>& closed) const {
+    return impl_->served_open(way_id, closed);
+}
+double LaneProfileSolver::edge_band_m(std::int64_t way_id) const { return impl_->edge_band(way_id); }
 bool LaneProfileSolver::served_boundaries(std::int64_t way_id, const WayProfile* p, const std::vector<std::int64_t>& closed, double s,
                                           std::span<double> out) const {
     return impl_->served(way_id, p, closed, s, out);

@@ -832,6 +832,19 @@ Evolution of the entry, not a new product:
       - Cause A (above) stays parked: 76 components, nothing implemented.
       - `boundary_crossings` (solved boundaries that cross) is counted, not gated.
       - No design speed in the data: a lateral-acceleration check on the fitted curvature (FR2C) has no input. Not invented.
+- **R5 D1 (deriver core):** `build_road_geom_tile` takes `RoadLaneSurfaceOptions` (off by default: the tile is byte-identical
+  to before). On, `solve_lane_surfaces` (`road_lane_serving.h`) runs plan, solver, merge rounds and marking table over the
+  context graph; every way of a solved component is fitted with `lane_profile_fit_limits`, its strict entries carry the free
+  cross-section in section 3 and `lane_surface_record` in section 9: the parts cut at the entry's cut station (the sum of the
+  way's earlier stretch lengths, as `RoadReferenceBuilder::fit` sums them), the open intervals clipped, the marking runs
+  clipped to [round(cut), round(cut) + round(length)] mm and re-tiled. A cut keeps the knots that bracket the entry (format
+  change, `docs/formats/road_geom.md` section 9: only the first knot may lie before the entry, only the last beyond it; the
+  first station is an svarint), because a smooth-step or Hermite segment cannot be split exactly at a cut; a part constant on
+  the entry keeps one knot, a part zero on it is dropped. Gores are kept by the tile that owns their node; the components of
+  the tile's ways are listed. A component with a node outside the context is truncated and takes the plan fallback (kind 0)
+  until the ring walk (D2) widens the context. Tests: test_road_lane_serving.cpp SV1 (off = before, on without links = only
+  the encoding differs), SV2 (records equal the whole-way solve within 1.5 mm at every metre, round trip);
+  test_road_lane_surface.cpp LS3 bracketing-knot rejections.
 
 ### 2.8 Known R3 limitations (parked by ROADS, 2026-11-24)
 

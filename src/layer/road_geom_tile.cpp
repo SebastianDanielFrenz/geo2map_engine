@@ -2,6 +2,7 @@
 #include "g2m/layer/road_completion.h"
 #include "g2m/layer/road_furniture.h"
 #include "g2m/layer/road_junction.h"
+#include "g2m/layer/road_lane_serving.h"
 #include "g2m/layer/road_underpass.h"
 #include "g2m/core/bytes.h"
 #include "g2m/core/det_math.h"
@@ -26,6 +27,13 @@ constexpr double kMaxFurnitureT = 200, kMaxFurnitureLength = 100, kMaxRaisedHeig
 constexpr std::size_t kMaxUnderpasses = 65536, kMaxUnderpassLowerWays = 64;   // encoding 9, section 8
 constexpr std::int64_t kMaxUnderpassDepthMm = 1000000;
 Error invalid(std::string message) { return make_error(ErrorCode::Malformed, "roads.geom: " + message); }
+// The free cross-section of a way of the builder's graph (rule 1 of the lane profile: its own tags only).
+Result<CrossSectionBase> resolve_cross_section_base_of(const RoadReferenceBuilder& builder, std::int64_t way_id, const RoadRules& rules) {
+    const auto& ways = builder.graph().ways;
+    const auto it = std::lower_bound(ways.begin(), ways.end(), way_id, [](const auto& w, std::int64_t id) { return w.osm_id < id; });
+    if (it == ways.end() || it->osm_id != way_id) return invalid("context lacks a tile way");
+    return resolve_cross_section_base(*it, rules);
+}
 void number(ByteWriter& w, double d) { w.u64(std::bit_cast<std::uint64_t>(d)); }
 double number(ByteReader& r) { return std::bit_cast<double>(r.u64()); }
 bool finite(double d) { return std::isfinite(d) && std::fabs(d) <= 1e9; }
@@ -287,7 +295,8 @@ bool road_tile_contains(const TileKey& key, const geom::PointMm& p) noexcept {
 }
 Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const RoadDemSampler& dem,
     const RoadProfileLimits& limits, const RoadGraph* context, const RoadRules& rules,
-    const RoadCompletionOptions& completion, RoadCompletionStats* completion_stats, const RoadUnderpassOptions& underpass) {
+    const RoadCompletionOptions& completion, RoadCompletionStats* completion_stats, const RoadUnderpassOptions& underpass,
+    const RoadLaneSurfaceOptions& lanes) {
     const auto valid = validate_road_graph_tile(graph); if (!valid) return valid.error();
     const auto contains_tile_ways = [&](const RoadGraph& g) -> Result<void> {
         const auto contained = validate_road_graph(g); if (!contained) return contained.error();
@@ -322,14 +331,34 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
     }
     RoadGeomTile result; result.source = graph;
     if (underpass.enabled) result.encoding = kRoadGeomEncoding;
+    // Lane surfaces (R5): the solver over the context first; its solved ways are fitted on its frame below.
+    const LaneSurfaceRules lane_rules = lanes.rules ? *lanes.rules : LaneSurfaceRules{};
+    std::optional<ServedLaneSurfaces> served;
+    RoadProfileLimits lane_limits = profile_limits;
+    if (lanes.enabled) {
+        auto s = solve_lane_surfaces(*builder, rules, lane_rules); if (!s) return s.error();
+        served = std::move(*s);
+        lane_limits.reference = lane_profile_fit_limits(rules, lane_rules.profile_rules());
+        result.encoding = kRoadGeomEncodingLaneSurfaces;
+    }
+    // per entry (lane surfaces on): the cut station along the solver's whole-way fit of a kind-1 candidate, else -1
+    std::vector<double> lane_cut;
     // Strict pass: one accepted profile or one explicit decline per stretch.
     for (const auto& way : graph.graph.ways) {
         const auto stretches = builder->stretches(way.osm_id); if (!stretches) return stretches.error();
+        const bool solved = served && served->find(way.osm_id);
+        double cut = 0;
         for (const auto stretch : *stretches) {
             if (result.entries.size() == kMaxEntries) return make_error(ErrorCode::LimitExceeded, "roads.geom: entry budget");
             RoadGeomEntry entry; entry.way_id = way.osm_id; entry.stretch = stretch;
-            auto profile = build_road_profile(*builder, dem, graph.key.zone, way.osm_id, stretch, profile_limits);
+            auto profile = build_road_profile(*builder, dem, graph.key.zone, way.osm_id, stretch, solved ? lane_limits : profile_limits);
             if (profile) entry.profile = std::move(*profile); else entry.decline = profile.error();
+            if (solved) {
+                lane_cut.push_back(cut);
+                // RoadReferenceBuilder::fit sums the stretch lengths in this order: the next stretch starts at the sum
+                if (entry.profile) cut += entry.profile->reference.length_m;
+                else { auto ref = builder->fit_stretch(way.osm_id, stretch, lane_limits.reference); if (!ref) return ref.error(); cut += ref->length_m; }
+            } else if (served) lane_cut.push_back(-1.0);
             result.entries.push_back(std::move(entry));
         }
     }
@@ -342,7 +371,13 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
     for (std::size_t index = 0; index < result.entries.size(); ++index) {
         auto& entry = result.entries[index];
         if (entry.profile) {
-            auto xs = resolve_cross_section(*builder, entry.way_id, entry.stretch, entry.profile->reference.length_m, rules, nullptr, &profile_limits.reference);
+            // a kind-1 candidate (a solved way's strict entry) serves the free cross-section: section 9 carries its ramps and offset
+            const bool kind1 = served && lane_cut[index] >= 0 &&
+                (result.origins.empty() || result.origins[index].provenance == ProfileProvenance::Strict);
+            if (served && !kind1) lane_cut[index] = -1.0;
+            Result<CrossSectionBase> xs = kind1 ? resolve_cross_section_base_of(*builder, entry.way_id, rules)
+                : resolve_cross_section(*builder, entry.way_id, entry.stretch, entry.profile->reference.length_m, rules, nullptr, &profile_limits.reference);
+            if (xs && kind1 && xs->xs) xs->xs->length_m = entry.profile->reference.length_m;
             if (!xs) return xs.error();
             // Stage 12-3: a band wider than the rules allow (e.g. a width tag split over too few lanes) declines the
             // stretch instead of failing the tile's validation. No format change: the existing stretch decline record.
@@ -385,6 +420,33 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
             if (u.lower_ways.size() > kMaxUnderpassLowerWays) u.lower_ways.resize(kMaxUnderpassLowerWays);
             result.underpasses.push_back(std::move(u));
         }
+    }
+    if (served) {
+        const auto& L = lane_rules.surface_limits();
+        auto& section = result.lane_surfaces;
+        section.entries.assign(result.entries.size(), std::nullopt);
+        for (std::size_t index = 0; index < result.entries.size(); ++index) {
+            const auto& entry = result.entries[index];
+            if (lane_cut[index] < 0 || !entry.profile || !entry.cross_section) continue;
+            const auto* sw = served->find(entry.way_id);
+            auto record = lane_surface_record(*sw, lane_cut[index], entry.profile->reference.length_m, L);
+            if (!record) return record.error();
+            section.entries[index] = std::move(*record);
+        }
+        for (const auto& g : served->gores) {
+            const auto* node = graph_node(builder->graph(), g.node_id);
+            if (!node || !road_tile_contains(graph.key, node->position) || g.polygon.size() < 3) continue;
+            LaneGoreRecord rec; rec.node_id = g.node_id; rec.secondary_way = g.secondary_way; rec.hatched = g.hatched;
+            rec.widest_mm = std::llround(g.widest_m * 1000.0);
+            for (const auto& [x, y] : g.polygon) rec.polygon.push_back({std::llround(x * 1000.0), std::llround(y * 1000.0)});
+            section.gores.push_back(std::move(rec));
+        }
+        for (const auto& way : graph.graph.ways) {
+            const auto id = served->component_of(way.osm_id);
+            if (const auto* c = id ? served->component(id) : nullptr) section.components.push_back(*c);
+        }
+        std::sort(section.components.begin(), section.components.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        section.components.erase(std::unique(section.components.begin(), section.components.end()), section.components.end());
     }
     const auto check = validate_road_geom_tile(result); if (!check) return check.error();
     return result;

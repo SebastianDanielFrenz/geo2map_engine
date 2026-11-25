@@ -37,7 +37,10 @@ Result<void> check_part(const LanePartRecord& p, std::int64_t length_mm, const L
     if (p.knots.empty() || p.knots.size() > static_cast<std::size_t>(L.max_knots)) return bad("knot count");
     for (std::size_t i = 0; i < p.knots.size(); ++i) {
         const auto& k = p.knots[i];
-        if (k.s_mm < 0 || k.s_mm > length_mm) return bad("knot station");
+        // R5 frame (a): an entry is a cut of its way's profile, so a part keeps the knot that brackets each cut: only the first knot
+        // may lie before the entry and only the last beyond it, each by at most max_length_mm
+        if (k.s_mm < -L.max_length_mm || k.s_mm > length_mm + L.max_length_mm) return bad("knot station");
+        if ((k.s_mm < 0 && i > 0) || (k.s_mm > length_mm && i + 1 < p.knots.size())) return bad("knot station");
         if (i > 0 && k.s_mm <= p.knots[i - 1].s_mm) return bad("knot order");
         if (k.v_mm < -L.max_value_mm || k.v_mm > L.max_value_mm) return bad("knot value");
         if (!on_grid(k.s_mm, L.station_step_mm) || !on_grid(k.v_mm, L.value_step_mm) || !on_grid(k.d_nm_per_m, L.slope_step_nm_per_m))
@@ -61,7 +64,9 @@ void write_parts(ByteWriter& w, const std::vector<LanePartRecord>& parts) {
         w.varint(p.knots.size());
         std::int64_t last = 0;
         for (const auto& k : p.knots) {
-            w.varint(static_cast<std::uint64_t>(k.s_mm - last)); last = k.s_mm;
+            // the first station signed (it may bracket the entry's start), then ascending deltas
+            if (&k == &p.knots.front()) w.svarint(k.s_mm); else w.varint(static_cast<std::uint64_t>(k.s_mm - last));
+            last = k.s_mm;
             w.svarint(k.v_mm);
             if (p.kind == KnotKind::Hermite) w.svarint(k.d_nm_per_m);
         }
@@ -78,8 +83,14 @@ bool read_parts(ByteReader& r, std::vector<LanePartRecord>& parts, const LaneSur
         const auto knots = r.varint(); if (!r.ok() || knots == 0 || knots > static_cast<std::uint64_t>(L.max_knots) || knots > r.remaining() / 2) return false;
         std::int64_t last = 0;
         for (std::uint64_t j = 0; j < knots; ++j) {
-            LaneKnotMm k; const auto ds = r.varint(); if (!r.ok() || ds > static_cast<std::uint64_t>(L.max_length_mm)) return false;
-            k.s_mm = last + static_cast<std::int64_t>(ds); last = k.s_mm;
+            LaneKnotMm k;
+            if (j == 0) {
+                k.s_mm = r.svarint(); if (!r.ok() || k.s_mm < -L.max_length_mm || k.s_mm > 2 * L.max_length_mm) return false;
+            } else {
+                const auto ds = r.varint(); if (!r.ok() || ds > static_cast<std::uint64_t>(2 * L.max_length_mm)) return false;
+                k.s_mm = last + static_cast<std::int64_t>(ds);
+            }
+            last = k.s_mm;
             k.v_mm = r.svarint();
             if (p.kind == KnotKind::Hermite) k.d_nm_per_m = r.svarint();
             p.knots.push_back(k);

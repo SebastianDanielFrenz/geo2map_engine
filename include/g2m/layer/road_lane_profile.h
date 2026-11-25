@@ -343,6 +343,11 @@ public:
     // bands absent inside an open interval and ramping in over the class edge_band_m outside it (smooth step); an interval whose
     // nodes all lie in `closed` is not open. False when the way has no cross-section or out has the wrong size.
     bool served_boundaries(std::int64_t way_id, const WayProfile* p, const std::vector<std::int64_t>& closed, double s, std::span<double> out) const;
+    // R5 serving: the way's open intervals as served_boundaries applies them - stations along the fitted reference (metres), an
+    // interval whose nodes all lie in `closed` dropped; ascending (left, from_m). The facing bands ramp in over edge_band_m(way)
+    // outside each interval (smooth step).
+    std::vector<OpenInterval> served_open(std::int64_t way_id, const std::vector<std::int64_t>& closed) const;
+    double edge_band_m(std::int64_t way_id) const;
     // the component's junction-only nodes (ROADS ruling 4b), ascending: the `closed` argument above
     std::vector<std::int64_t> junction_nodes(const ComponentProfile& profile) const;
     // R4 (design 2.6 / 2.7, road_marking_table.h): the marking runs of every interior boundary touching a counted lane of every way

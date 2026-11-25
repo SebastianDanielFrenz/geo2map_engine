@@ -252,8 +252,9 @@ Layout:
   - `u8 flags`: bit 0 = Hermite (else step), bit 1 = secondary rule, bit 2 = taper;
   - `svarint node`;
   - `varint knot_count`;
-  - per knot: `varint ds_mm` (a delta from the previous station, starting at 0),
-    `svarint v_mm`, and `svarint slope_nm_per_m` for a Hermite part only.
+  - per knot: the station (the first knot `svarint s_mm`, every later one
+    `varint ds_mm`, a delta from the previous station), `svarint v_mm`, and
+    `svarint slope_nm_per_m` for a Hermite part only.
 - `varint gore_count`, then per gore: `svarint node`, `svarint secondary_way`,
   `u8 hatched`, `varint widest_mm`, `varint vertex_count`, and the vertices as
   `svarint` x/y deltas in world mm, starting at (0, 0).
@@ -261,7 +262,10 @@ Layout:
 Validation (hard errors, `tests/layer/test_road_lane_surface.cpp` LS3, LS6, LS7):
 - Entry length at most `max_length_mm` (100 km).
 - Knots:
-  - 1..`max_knots` (128) per part, strictly ascending in [0, round(length)];
+  - 1..`max_knots` (128) per part, strictly ascending; every knot in [0, round(length)], except that the first may
+    lie before 0 and the last beyond round(length), each by at most `max_length_mm`: a kind-1 entry is the
+    whole-way solve cut at its stretch stations, and a part keeps the knots that bracket the cut, so the stored
+    function equals the solver's on the entry (a smooth-step or Hermite segment cannot be split exactly);
   - |value| <= `max_value_mm` (100 m);
   - on the quantisation grid;
   - no slope on a step part.

@@ -203,6 +203,16 @@ struct RoadUnderpassOptions {
     const RoadGraph* crossings = nullptr;
     RoadUnderpassStats* stats = nullptr;
 };
+struct LaneSurfaceRules;   // road_lane_serving.h
+// The lane-surface pass of build_road_geom_tile (street fidelity P3 phase R5, design 2.7). Off by default: the tile is built exactly as
+// before. On, the tile has encoding 11: the lane-profile solver runs over the context (solve_lane_surfaces), every way of a solved
+// component is fitted on the solver's frame (lane_profile_fit_limits) and its strict entries carry the free cross-section in section 3
+// and their cut of the solved profile in section 9 (kind 1); every other entry is kind 0, built as before. The gores whose node the
+// tile owns (road_tile_contains) and the components of the tile's ways are listed in section 9.
+struct RoadLaneSurfaceOptions {
+    bool enabled = false;
+    const LaneSurfaceRules* rules = nullptr;   // null: the built-in German set
+};
 // Every graph stretch has exactly one accepted profile or explicit decline.
 // Consumers must inspect declines; this is never an implicitly complete mesh.
 struct RoadGeomTile {
@@ -260,7 +270,8 @@ double feature_height_contribution_m(const ProfileFeature& f, double station_m) 
 Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph,
     const RoadDemSampler& dem, const RoadProfileLimits& limits = {}, const RoadGraph* context = nullptr,
     const RoadRules& rules = builtin_road_rules_de(), const RoadCompletionOptions& completion = {},
-    RoadCompletionStats* completion_stats = nullptr, const RoadUnderpassOptions& underpass = {});
+    RoadCompletionStats* completion_stats = nullptr, const RoadUnderpassOptions& underpass = {},
+    const RoadLaneSurfaceOptions& lanes = {});
 // Sum of every carved feature of `entry` at station s (metres, 0 without one). Features are sorted by entry, so this
 // is a binary search plus the entry's own features. A consumer adds it to the vertical profile and the crown:
 // z = profile(s) + crown(t) + feature_height_m(tile, entry, s), over the feature's lateral extent.
