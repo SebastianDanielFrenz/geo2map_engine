@@ -173,5 +173,9 @@ narrows to one layer and `/credits/<layer>/<utm>/<level>/<x>/<y>` to one tile (c
 `application/json`, `Cache-Control: no-store`, body `g2m.credits_result/1`: `world_id`, `layer`, `key` and `sources`, each
 with `source_id`, `name`, `licence`, `licence_url`, `notice` (and, where the source has them, `licence_statement`,
 `notice_when_modified`, `citation`, `catalogue`), or `{"source_id", "no_text": true}` for a source without catalogue text.
+Two forms: the per-tile call (with a tile path; loading screens) answers the SHORT form, exactly `source_id`, `name`,
+`notice`, `licence_url` per source (Mapterhorn: "© Mapterhorn", no attribution list). The calls without a tile (all, or one
+layer; the credits screen) answer the full entry, the Mapterhorn `catalogue` list and, where the catalogue data has one, a
+`credits_screen_note` line (GLO-30: it is a surface model). Geofabrik is not named in any of it.
 Other methods than GET/HEAD: 405; no credits provider configured: 404. See docs/pipeline/acquisition.md, "Credits and licences".
 

@@ -13,7 +13,8 @@
       "citation": "https://doi.org/10.5270/ESA-c5d3d65",
       "cited_from": "Copernicus Data Space Ecosystem, collection page COP-DEM, section 'Licensing and citation guidelines' > 'User Obligations' (the two notices, quoted exactly) and 'Licensing and citation guidelines' (the DOI).",
       "also_stated_at": "https://registry.opendata.aws/copernicus-dem/ (the AWS copy used for range reads: 'free basis for the general public under the terms and conditions of the Licence found on' the page above)",
-      "retrieved": "2026-11-24"
+      "retrieved": "2026-11-24",
+      "credits_screen_note": "GLO-30 is a surface model: tree canopy and buildings are included in its heights."
     },
     {
       "source_id": "mapterhorn",
@@ -32,7 +33,7 @@
     {
       "source_id": "osm",
       "layers": ["g2m.src.osm"],
-      "name": "OpenStreetMap (Geofabrik extracts)",
+      "name": "OpenStreetMap",
       "licence": "Open Data Commons Open Database License (ODbL) 1.0",
       "licence_url": "https://www.openstreetmap.org/copyright",
       "licence_statement": "OpenStreetMap is open data, licensed under the Open Data Commons Open Database License (ODbL) by the OpenStreetMap Foundation (OSMF).",

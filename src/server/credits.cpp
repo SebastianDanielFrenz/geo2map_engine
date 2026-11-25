@@ -55,17 +55,17 @@ Result<CreditsCatalogue> load_credits(std::span<const std::byte> bytes) {
         CreditEntry c;
         if (!rd.object(e, path) ||
             !rd.keys(e, path, {"source_id", "layers", "name", "licence", "licence_url", "licence_statement", "notice", "notice_when_modified",
-                               "citation", "cited_from", "also_stated_at", "retrieved", "catalogue"}) ||
+                               "citation", "cited_from", "also_stated_at", "retrieved", "catalogue", "credits_screen_note"}) ||
             !rd.text(e, path, "source_id", c.source_id) || !rd.text(e, path, "name", c.name) || !rd.text(e, path, "licence", c.licence) ||
             !rd.text(e, path, "licence_url", c.licence_url) || !rd.text(e, path, "notice", c.notice) ||
             !rd.text(e, path, "cited_from", c.cited_from) || !rd.text(e, path, "retrieved", c.retrieved) ||
             !optional_text(rd, e, path, "licence_statement", c.licence_statement) ||
             !optional_text(rd, e, path, "notice_when_modified", c.notice_when_modified) ||
-            !optional_text(rd, e, path, "citation", c.citation) || !optional_text(rd, e, path, "also_stated_at", c.also_stated_at))
+            !optional_text(rd, e, path, "citation", c.citation) || !optional_text(rd, e, path, "credits_screen_note", c.credits_screen_note) || !optional_text(rd, e, path, "also_stated_at", c.also_stated_at))
             return fail();
         if (c.source_id.empty() || c.source_id.size() > 64 || !ids.insert(c.source_id).second) { rd.fail(path + ": empty, too long or duplicate source_id"); return fail(); }
         for (const std::string* t : {&c.name, &c.licence, &c.licence_url, &c.licence_statement, &c.notice, &c.notice_when_modified, &c.citation,
-                                     &c.cited_from, &c.also_stated_at})
+                                     &c.cited_from, &c.also_stated_at, &c.credits_screen_note})
             if (!printable_text(*t, 2000)) { rd.fail(path + ": a text is too long or has control characters"); return fail(); }
         if (c.notice.empty() || c.cited_from.empty() || c.licence_url.rfind("https://", 0) != 0) { rd.fail(path + ": notice, cited_from and an https licence_url are required"); return fail(); }
         if (c.retrieved.size() != 10 || c.retrieved[4] != '-' || c.retrieved[7] != '-') { rd.fail(path + ".retrieved must be YYYY-MM-DD"); return fail(); }
@@ -119,6 +119,12 @@ Result<std::string> CreditsService::credits_json(const CreditsQuery& query) cons
             continue;
         }
         o["name"] = c->name;
+        if (query.key) {   // the per-tile credit: the short form only
+            o["notice"] = c->notice;
+            o["licence_url"] = c->licence_url;
+            sources.push_back(std::move(o));
+            continue;
+        }
         o["layers"] = c->layers;
         o["licence"] = c->licence;
         o["licence_url"] = c->licence_url;
@@ -128,6 +134,7 @@ Result<std::string> CreditsService::credits_json(const CreditsQuery& query) cons
         if (!c->citation.empty()) o["citation"] = c->citation;
         o["cited_from"] = c->cited_from;
         o["retrieved"] = c->retrieved;
+        if (!c->credits_screen_note.empty()) o["credits_screen_note"] = c->credits_screen_note;
         if (!c->catalogue_url.empty()) {
             ojson cat = ojson::object();
             cat["url"] = c->catalogue_url;

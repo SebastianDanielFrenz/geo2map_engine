@@ -493,18 +493,23 @@ What a world shows the player about the data behind it.
   `tests/http/test_http_server.cpp`. Recorded sabotages: layer filter ignored, https check removed (each fails its case).
   The Mapterhorn `latest_fetch` sabotage was not run.
 
-### Open questions for the owner (no legal judgement made)
+### Owner decisions (2026-11-25, item 9)
 
-1. **ODbL share-alike.** Tiles derived from OSM are a Produced Work or a Derived Database: does the game need to offer the
-   derived database (the baked tiles) on request, and under which licence do the world's OSM-derived layers go out? Open
-   as Q7b of the plan.
-2. **Mapterhorn over-credit.** A loading screen listing all 151 sources of attribution.json for a single tile: show the whole
-   list on the credits screen only and "(c) Mapterhorn" elsewhere?
-3. **Geofabrik.** The OSM entry credits OSM contributors only; also name Geofabrik as the extract provider?
-4. **Query granularity.** One call per layer or tile is available; should the client instead get a "keys list" call for a
-   screen of tiles?
-5. **DSM vs DTM.** GLO-30 is a surface model (canopy, buildings); the credit text says nothing on that. Shown to players?
-6. **OSM peak memory.** Hessen needs 11.7 GB peak RSS (item 5); the strategy for large extracts is open.
+1. **ODbL.** The baked tiles are a Produced Work, not a Derived Database: OSM contributor attribution stays; no
+   derived-database offer is owed.
+2. **Mapterhorn over-credit.** The per-tile credit is "(c) Mapterhorn" only (short form: `source_id`, `name`, `notice`,
+   `licence_url`); the whole `attribution.json` list is returned only by the credits-screen call (a query without a key).
+3. **Geofabrik** is not named in player-facing text (the OSM entry's name is "OpenStreetMap"); it stays in the ledger and
+   origin metadata (the download URL, pins, events).
+4. **Query granularity:** a batched tile fetch (item 10, below).
+5. **DSM vs DTM.** The credits screen shows one GLO-30 line saying it is a surface model (canopy and buildings in its
+   heights): `credits_screen_note` of the glo30 entry in `data/acquisition/credits.json`, a data text, not a literal.
+6. **OSM peak memory.** Settled: the per-extract on-demand on-disk index (item 8) is the strategy; its size (about 450 GB
+   estimated for a whole-world bake, linear extrapolation of Hessen, not measured) is accepted.
+
+Tests: `[credits]` "a tile credit is the short form" (per-tile = exactly the four fields, no attribution list, no Geofabrik;
+credits-screen call lists every source of the pinned catalogue and carries the GLO-30 note). Recorded sabotage: the per-tile
+query returning the full entry fails it.
 
 ### OSM index (item 8)
 Big extracts are no longer imported whole (11.7 GB peak RSS for Hessen): stage 1 streams the PBF once into a derived on-disk

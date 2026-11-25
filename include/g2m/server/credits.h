@@ -38,6 +38,7 @@ struct CreditEntry {
     std::string cited_from;                // where the texts were copied from
     std::string also_stated_at;            // optional
     std::string retrieved;                 // YYYY-MM-DD
+    std::string credits_screen_note;       // optional: one line only the credits screen shows (e.g. GLO-30 is a surface model)
     std::string catalogue_url;             // optional: a per-source attribution catalogue (Mapterhorn's attribution.json)
     std::string catalogue_note;
     friend bool operator==(const CreditEntry&, const CreditEntry&) = default;
@@ -51,9 +52,12 @@ struct CreditsCatalogue {
 
 Result<CreditsCatalogue> load_credits(std::span<const std::byte> bytes);
 
+// A query WITH a key is the per-tile credit (loading screens): the short form, exactly source_id, name, notice, licence_url
+// per source (Mapterhorn: "(c) Mapterhorn", never its attribution list). A query without a key is the credits screen: the
+// full texts, the Mapterhorn attribution list and the credits_screen_note lines.
 struct CreditsQuery {
     std::string layer;                     // empty = every served layer
-    std::optional<TileKey> key;            // with a layer: only that tile
+    std::optional<TileKey> key;            // with a layer: only that tile (short form)
 };
 
 class ICreditsProvider {
