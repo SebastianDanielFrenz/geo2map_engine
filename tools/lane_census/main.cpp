@@ -94,6 +94,8 @@
 #include "g2m/layer/road_surface_plan.h"
 #include "g2m/server/tile_store.h"
 #include "g2m/layer/road_geom_tile.h"
+#include "g2m/layer/terrain_layers.h"
+#include "g2m/layer/tile_container.h"
 #include "g2m/world/terrain_service.h"
 #include "g2m/world/ticket.h"
 
@@ -106,6 +108,9 @@
 #include <iterator>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <thread>
+#include <atomic>
 #include <memory>
 #include <set>
 #include <string>
@@ -1715,6 +1720,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     std::set<std::int64_t> ref_diff_ways, ref_inner_diff_ways;
     std::map<std::string, std::size_t> ref_diff_field;
     std::vector<std::string> ref_lines;
+    std::vector<std::string> gate_lines;   // every hard-gate case (GC cross-tile, GF inner reference, G2I inner bound), uncapped
     RoadProfileLimits plain_limits; plain_limits.reference.allow_curvature_exceptions = true;
     // the deriver's plain reference limits: the chord bound comes from the rules (road_geom_tile.cpp, G2M-024)
     plain_limits.reference.chord_half_width_factor = static_cast<double>(rr.reference.chord_half_width_percent) / 100.0;
@@ -1786,12 +1792,11 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                         const auto what = reference_difference(entry.profile->reference, fr->second);
                         if (!what.empty()) {
                             ++cross_diff; cross_diff_ways.insert(entry.way_id);
-                            if (ref_lines.size() < 30) {
-                                char buf[256];
-                                std::snprintf(buf, sizeof buf, "GC %lld %u-%u %s tile %d/%d len %.4f first %.4f", static_cast<long long>(entry.way_id),
-                                              entry.stretch.start_ref, entry.stretch.end_ref, what.c_str(), tx, ty, entry.profile->reference.length_m, fr->second.length_m);
-                                ref_lines.push_back(buf);
-                            }
+                            char buf[256];
+                            std::snprintf(buf, sizeof buf, "GC %lld %u-%u %s tile %d/%d len %.4f first %.4f %s", static_cast<long long>(entry.way_id),
+                                          entry.stretch.start_ref, entry.stretch.end_ref, what.c_str(), tx, ty, entry.profile->reference.length_m,
+                                          fr->second.length_m, in ? "inner" : "edge");
+                            gate_lines.push_back(buf);
                         }
                     }
                     // the deriver fits a solved way's strict entries on the lane limits; the completion tier rebuilds a declined one on the plain limits
@@ -1810,12 +1815,12 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                         if (!what.empty()) {
                             ++ref_diff; ref_diff_ways.insert(entry.way_id); ++ref_diff_field[what];
                             if (in) { ++ref_inner_diff; ref_inner_diff_ways.insert(entry.way_id); }
-                            if (ref_lines.size() < 30) {
+                            if (ref_lines.size() < 30 || in) {
                                 char buf[256];
                                 std::snprintf(buf, sizeof buf, "GF %lld %u-%u %s %s tile %d/%d len %.4f region %.4f", static_cast<long long>(entry.way_id),
                                               entry.stretch.start_ref, entry.stretch.end_ref, rec ? "kind1" : "kind0", what.c_str(), tx, ty,
                                               entry.profile->reference.length_m, region->length_m);
-                                ref_lines.push_back(std::string(buf) + (in ? " inner" : " edge"));
+                                (in ? gate_lines : ref_lines).push_back(std::string(buf) + (in ? " inner" : " edge"));
                             }
                         }
                     }
@@ -1987,6 +1992,12 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                 if (in) { ++inner_compared; inner_over += eover; inner_max_mm = std::max(inner_max_mm, emax); }
                 n_over += en_over; max_n_ratio = std::max(max_n_ratio, eratio);
                 if (in) { inner_n_over += en_over; inner_max_n_ratio = std::max(inner_max_n_ratio, eratio); }
+                if (in && en_over) {
+                    char buf[192];
+                    std::snprintf(buf, sizeof buf, "G2I %lld %u-%u tile %d/%d samples_over %zu ratio %.4f max_mm %.4f", static_cast<long long>(entry.way_id),
+                                  entry.stretch.start_ref, entry.stretch.end_ref, tx, ty, en_over, eratio, emax);
+                    gate_lines.push_back(buf);
+                }
                 worst.push_back({emax, entry.way_id, entry.stretch.start_ref, entry.stretch.end_ref, eover});
                 std::sort(worst.begin(), worst.end(), [](const Worst& a, const Worst& b) { return a.mm > b.mm || (a.mm == b.mm && a.way < b.way); });
                 if (worst.size() > 20) worst.pop_back();
@@ -2028,6 +2039,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     std::printf("GSUM gate2_edge_samples_over_not_gated %zu\n", n_over - inner_n_over);
     std::printf("GSUM served_no_region_reference %zu\nGSUM served_declined_earlier_stretch %zu\n", no_reference, declined_before);
     for (const auto& l : ref_lines) std::printf("%s\n", l.c_str());
+    for (const auto& l : gate_lines) std::printf("%s\n", l.c_str());
     std::printf("GSUM reference_checks %zu\nGSUM reference_diff %zu\nGSUM reference_diff_ways %zu\nGSUM reference_inner_checks %zu\n"
                 "GSUM reference_inner_diff %zu\nGSUM reference_inner_diff_ways %zu\nGSUM reference_region_fail %zu\n", ref_checks, ref_diff,
                 ref_diff_ways.size(), ref_inner_checks, ref_inner_diff, ref_inner_diff_ways.size(), ref_region_fail);
@@ -2051,8 +2063,149 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     return gates_ok && mixed == 0 ? 0 : 2;
 }
 
+// ROADS ruling 2026-11-25 (closure cap, item 2): how far the home data is from the caps of a served roads.geom tile with lane
+// surfaces. Each tile replays the server's discovery loop (server.cpp: additional_inputs_for until a stage adds nothing, at most
+// IDeriver::kMaxDiscoveryStages calls) against the production RoadGeomDeriver, with roads.graph inputs derived from the source store
+// and elev.base inputs read from it. Reported per box: the adding passes (a closure round that names a new graph tile costs one pass,
+// so every closure's rounds are at most the passes), the input count (kMaxInputHashes), the input bytes (kMaxBodyRawSize, the
+// deriver's budget), the roads.graph tiles pulled, and the largest OverExtent component of the region plan (the ring stops there).
+constexpr int kClosureRounds = 256;   // = kRoadClosureMaxRounds (src/layer/derive_road_geom.cpp); de.json at R6
+int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const TileKey& k1) {
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    {   // the largest over-extent component the ring walk follows to its extent bound
+        std::vector<RoadGraph> graphs;
+        for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
+            for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) {
+                TileKey key = k0; key.x = tx; key.y = ty;
+                auto g = derive_graph(store, scope, key);
+                if (g) graphs.push_back(std::move(*g));
+            }
+        std::vector<const RoadGraph*> ptrs;
+        for (const auto& g : graphs) ptrs.push_back(&g);
+        const auto merged = merge_road_graphs(ptrs);
+        if (!merged) { std::cerr << "merge: " << merged.error().message << "\n"; return 1; }
+        graphs.clear();
+        const auto builder = RoadReferenceBuilder::make(*merged);
+        if (!builder) { std::cerr << "builder: " << builder.error().message << "\n"; return 1; }
+        const auto plan = plan_road_surfaces(*builder, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+        const SurfaceComponent* big = nullptr;
+        std::size_t over = 0;
+        for (const auto& c : plan.components)
+            if (c.fallback == SurfaceFallback::OverExtent) { ++over; if (!big || c.extent_m > big->extent_m) big = &c; }
+        std::printf("GSUM headroom_over_extent_components %zu largest_extent_m %.1f ways %zu (component_max_extent_m %d)\n", over,
+                    big ? big->extent_m : 0.0, big ? big->ways.size() : std::size_t{0}, builtin_surface_plan_rules_de().component_max_extent_m);
+        std::fflush(stdout);
+    }
+    RoadGeomDeriverOptions opts; opts.lane_surfaces = true;
+    const RoadGeomDeriver deriver(opts);
+    const std::size_t max_stages = std::clamp<std::size_t>(deriver.discovery_stages(), 1, IDeriver::kMaxDiscoveryStages);
+    std::mutex mu;
+    std::map<InputTileRef, std::shared_ptr<const InputTile>> cache;   // graph tiles with body, elev.base tiles header only
+    const auto fetch = [&](const InputTileRef& ref) -> Result<std::shared_ptr<const InputTile>> {
+        { std::lock_guard lock(mu); const auto it = cache.find(ref); if (it != cache.end()) return it->second; }
+        auto in = std::make_shared<InputTile>();
+        in->ref = ref;
+        if (ref.layer == kRoadGraphLayer) {
+            RoadGraphDeriver gd;
+            std::vector<InputTile> gin;
+            for (const auto& r : gd.inputs_for(ref.key)) {
+                auto tile = store.get({scope, r.layer, r.key});
+                if (!tile) return tile.error();
+                InputTile x; x.ref = r;
+                if (*tile) { x.header = std::move((*tile)->header); x.body = std::move((*tile)->body); }
+                gin.push_back(std::move(x));
+            }
+            const auto derived = gd.derive({ref.key, 0, gin});
+            if (!derived) return derived.error();
+            TileHeader h; h.layer = std::string(kRoadGraphLayer); h.layer_version = 1; h.key = ref.key;
+            h.body_hash = content_hash(derived->body); h.body_size = derived->body.size();
+            in->header = std::move(h); in->body = derived->body;
+        } else {
+            auto tile = store.get({scope, ref.layer, ref.key});
+            if (!tile) return tile.error();
+            if (*tile) { in->header = std::move((*tile)->header); in->header->body_size = (*tile)->body.size(); }   // the body is never read
+        }
+        std::shared_ptr<const InputTile> c = in;
+        std::lock_guard lock(mu);
+        return cache.emplace(ref, c).first->second;
+    };
+    struct Row { std::size_t passes = 0, inputs = 0, graph = 0; std::uint64_t bytes = 0; bool stage_cap = false; std::string error; };
+    std::vector<TileKey> keys;
+    for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
+        for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) { TileKey key = k0; key.x = tx; key.y = ty; keys.push_back(key); }
+    std::vector<Row> rows(keys.size());
+    std::atomic<std::size_t> next{0};
+    const auto work = [&]() {
+        for (std::size_t i = next++; i < keys.size(); i = next++) {
+            Row& row = rows[i];
+            std::vector<std::shared_ptr<const InputTile>> held;
+            std::set<InputTileRef> have;
+            for (const auto& r : deriver.inputs_for(keys[i])) {
+                auto f = fetch(r); if (!f) { row.error = f.error().message; break; }
+                held.push_back(*f); have.insert(r);
+            }
+            if (!row.error.empty()) continue;
+            if (!held.front()->header) { row.error = "no graph tile"; continue; }
+            bool added = true;
+            for (std::size_t stage = 0; stage < max_stages && added && row.error.empty(); ++stage) {
+                std::vector<InputTile> inputs;
+                for (const auto& h : held) inputs.push_back(*h);
+                std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) { return a.ref < b.ref; });
+                const auto extra = deriver.additional_inputs_for({keys[i], 0, inputs});
+                if (!extra) { row.error = extra.error().message; break; }
+                added = false;
+                for (const auto& r : *extra) {
+                    if (have.count(r)) continue;
+                    auto f = fetch(r); if (!f) { row.error = f.error().message; break; }
+                    held.push_back(*f); have.insert(r); added = true;
+                }
+                if (added) ++row.passes;
+            }
+            row.stage_cap = added;   // the last allowed stage still named new tiles: the served derive would fail
+            row.inputs = held.size();
+            for (const auto& h : held) {
+                if (h->header) row.bytes += h->header->body_size;
+                if (h->ref.layer == kRoadGraphLayer) ++row.graph;
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    const unsigned n = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    for (unsigned k = 0; k < n; ++k) pool.emplace_back(work);
+    for (auto& th : pool) th.join();
+    Row mx; std::size_t errors = 0, capped = 0, half = 0, considered = 0;
+    std::size_t at_passes = 0, at_inputs = 0, at_bytes = 0, at_graph = 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        if (!r.error.empty()) { if (r.error != "no graph tile") { ++errors; if (errors <= 5) std::fprintf(stderr, "tile %d/%d: %s\n", keys[i].x, keys[i].y, r.error.c_str()); } continue; }
+        ++considered;
+        if (r.stage_cap) ++capped;
+        if (r.passes > mx.passes) { mx.passes = r.passes; at_passes = i; }
+        if (r.inputs > mx.inputs) { mx.inputs = r.inputs; at_inputs = i; }
+        if (r.bytes > mx.bytes) { mx.bytes = r.bytes; at_bytes = i; }
+        if (r.graph > mx.graph) { mx.graph = r.graph; at_graph = i; }
+        if (2 * r.passes > max_stages || 2 * r.inputs > kMaxInputHashes || 2 * r.bytes > kMaxBodyRawSize ||
+            2 * static_cast<std::int64_t>(r.passes) > kClosureRounds) ++half;
+    }
+    const auto at = [&](std::size_t i) { return std::to_string(keys[i].x) + "/" + std::to_string(keys[i].y); };
+    std::printf("GSUM headroom_tiles %zu errors %zu stage_cap_hits %zu over_half_a_cap %zu\n", considered, errors, capped, half);
+    std::printf("GSUM headroom_adding_passes_max %zu (tile %s; cap %zu discovery stages; every closure's rounds <= passes, cap %d rounds)\n",
+                mx.passes, at(at_passes).c_str(), max_stages, kClosureRounds);
+    std::printf("GSUM headroom_inputs_max %zu (tile %s; cap %zu)\n", mx.inputs, at(at_inputs).c_str(), kMaxInputHashes);
+    std::printf("GSUM headroom_input_bytes_max %llu (tile %s; cap %llu)\n", static_cast<unsigned long long>(mx.bytes), at(at_bytes).c_str(),
+                static_cast<unsigned long long>(kMaxBodyRawSize));
+    std::printf("GSUM headroom_graph_tiles_max %zu (tile %s)\n", mx.graph, at(at_graph).c_str());
+    std::map<std::size_t, std::size_t> hist;
+    for (const auto& r : rows) if (r.error.empty()) ++hist[r.passes];
+    std::printf("GSUM headroom_passes_hist");
+    for (const auto& [p, c] : hist) std::printf(" %zu:%zu", p, c);
+    std::printf("\nGSUM headroom_seconds %.1f\n", std::chrono::duration<double>(Clock::now() - t0).count());
+    return 0;
+}
 int main(int argc, char** argv) {
     std::string store_dir, scope, gates_dir;
+    bool headroom = false;
     double e0 = 0, n0 = 0, e1 = 0, n1 = 0;
     bool box = false, quiet = false, wide = false, surfaces = false, geom = false, profiles = false;
     double gbox[4] = {0, 0, 0, 0};
@@ -2068,6 +2221,7 @@ int main(int argc, char** argv) {
         else if (a == "--gates" && i + 1 < argc) gates_dir = argv[++i];
         else if (a == "--gate-margin" && i + 1 < argc) g_gate_margin = std::atoi(argv[++i]);
         else if (a == "--gate-tiles") g_gate_tiles = true;
+        else if (a == "--headroom") headroom = true;
         else if (a == "--surfaces") surfaces = true;
         else if (a == "--profiles") profiles = true;
         else if (a == "--markings") g_markings = true;
@@ -2109,6 +2263,7 @@ int main(int argc, char** argv) {
         cache.emplace(std::make_pair(k.y, k.x), ptr);
         return ptr;
     };
+    if (headroom) return run_headroom(**store, scope.c_str(), *k0, *k1);
     if (!gates_dir.empty()) return run_gates(**store, store_dir, scope.c_str(), *k0, *k1, gates_dir);
     if (profiles) return run_profiles(**store, scope.c_str(), *k0, *k1, geom ? gbox : nullptr);
     if (surfaces) return run_surfaces(**store, scope.c_str(), *k0, *k1, geom ? gbox : nullptr);

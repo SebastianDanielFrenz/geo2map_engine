@@ -72,6 +72,10 @@ Result<std::optional<std::vector<InputTileRef>>> bridge_dependencies(const RoadG
 // A pure function of (tile, inputs) once complete: the closure is the component, whatever tile asks.
 // `step_of` is one round over the context known so far: road_component_dependencies (tunnels, 7a-2) or lane_surface_dependencies
 // (R5 D2, the lane-surface ring).
+// The closure round cap (ROADS 2026-11-25): a hit is a LimitExceeded tile error, never a fallback. It moves into de.json
+// ("closure.max_rounds") at R6 together with the golden re-record (de.json is hashed into the config; the patch is kept with the
+// R6 list). In served derivation the 32 discovery stages bind first (docs/pipeline/roads.md, "Dependency caps").
+constexpr int kRoadClosureMaxRounds = 256;
 template <class Step>
 Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& graph, std::span<const InputTile> inputs,
     std::span<const InputTileRef> stage_one_context, bool* complete, const Step& step_of, const char* what) {
@@ -87,7 +91,7 @@ Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& grap
         tiles.push_back(std::move(*tile));
     }
     std::vector<InputTileRef> refs;
-    for (int round = 0; round < 256; ++round) {
+    for (int round = 0; round < kRoadClosureMaxRounds; ++round) {
         std::vector<const RoadGraph*> graphs{&graph.graph};
         for (const auto& tile : tiles) graphs.push_back(&tile.graph);
         const auto context = merge_road_graphs(graphs); if (!context) return context.error();
