@@ -79,6 +79,9 @@ struct ProfileKnot {
 enum class KnotKind : std::uint8_t { Step = 0, Hermite = 1 };
 // A C1 function over ascending knots; the first value before the first knot, the last after the last. Two knots at the same
 // station are a step (never constructed).
+// The value on one segment a <= s <= b (b.v_m when the segment is empty): the arithmetic of KnotFunction::at, shared with the
+// allocation-free reader of a stored part (lane_part_value, road_lane_surface.h).
+double knot_segment_value(KnotKind kind, const ProfileKnot& a, const ProfileKnot& b, double s) noexcept;
 struct KnotFunction {
     KnotKind kind = KnotKind::Step;
     std::vector<ProfileKnot> knots;

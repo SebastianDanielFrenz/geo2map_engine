@@ -242,6 +242,11 @@ struct RoadGeomTile {
     // Encoding 11 (R5): section 9, parallel to entries. Empty (no entries, gores or components) for every other encoding.
     LaneSurfaceSection lane_surfaces;
 };
+// R5 D3: the entry's section-9 record when it is kind 1, else nullptr (kind 0, encoding 10). Every consumer of a tile entry's
+// edges passes it to the consumer API (carve_footprint and the others), so a solved way is read with its solved edges.
+inline const LaneSurfaceRecord* lane_record_of(const RoadGeomTile& tile, std::size_t entry) noexcept {
+    return entry < tile.lane_surfaces.entries.size() && tile.lane_surfaces.entries[entry] ? &*tile.lane_surfaces.entries[entry] : nullptr;
+}
 // The per-entry shape section 9 is checked against: band count of the entry's cross-section (0 without one) and its reference
 // length in mm.
 std::vector<LaneSurfaceEntryShape> lane_surface_shapes(const RoadGeomTile& tile);

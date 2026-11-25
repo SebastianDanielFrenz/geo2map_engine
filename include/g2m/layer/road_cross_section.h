@@ -311,19 +311,19 @@ struct LateralPoint { double x = 0, y = 0; };
 Result<LateralPoint> lateral_point(const RoadReferenceLine& reference, double s, double t);
 
 // ---- Consumer API (design sections 8.1 and 9.1). All pure, allocation-free, noexcept. ----
-// R5 D3: every query takes an optional LaneSurfaceEval (road_lane_surface.h, built once from the entry's section-9 record): with
-// it the boundaries are the solved lane surface's (lane_surface_boundaries) instead of xs.boundaries_at; xs is then the entry's
-// free cross-section (section 3). Without it (a kind-0 entry, encoding 10) nothing changes.
-struct LaneSurfaceEval;
-bool lane_surface_boundaries(const RoadCrossSection& xs, const LaneSurfaceEval& lane, double s, std::span<double> out) noexcept;
+// R5 D3: every query takes an optional section-9 record (road_lane_surface.h, the entry's kind-1 record): with it the boundaries
+// are the solved lane surface's (lane_surface_boundaries) instead of xs.boundaries_at; xs is then the entry's free cross-section
+// (section 3). Without it (a kind-0 entry, encoding 10) nothing changes.
+struct LaneSurfaceRecord;
+bool lane_surface_boundaries(const RoadCrossSection& xs, const LaneSurfaceRecord& lane, double s, std::span<double> out) noexcept;
 
 // t of the carriageway edges at station s: counted lanes plus the Parking and Cycle bands that sit on the
 // carriageway (design 3.4: the order outward is Parking, Cycle, Shoulder, Verge or Sidewalk).
 struct CarriagewayEdges { double left = 0, right = 0; };
-CarriagewayEdges carriageway_edges(const RoadCrossSection& xs, double s, const LaneSurfaceEval* lane = nullptr) noexcept;
+CarriagewayEdges carriageway_edges(const RoadCrossSection& xs, double s, const LaneSurfaceRecord* lane = nullptr) noexcept;
 // t of the driving-lane edges at station s: the outer edges of the outermost counted non-Parking bands (design 2.3 /
 // rule 3: the facing edge of a shared surface). No such band: the carriageway edges.
-CarriagewayEdges driving_lane_edges(const RoadCrossSection& xs, double s, const LaneSurfaceEval* lane = nullptr) noexcept;
+CarriagewayEdges driving_lane_edges(const RoadCrossSection& xs, double s, const LaneSurfaceRecord* lane = nullptr) noexcept;
 
 enum class CrownKind : std::uint8_t { Roof = 0, OneSidedRight = 1, OneSidedLeft = 2 };
 // The one footprint that carving, the render ribbon and the grip raster all use (lateral t in metres,
@@ -346,7 +346,7 @@ inline constexpr double kRoadKerbHeightM = 0.12;
 // lanes (the carriageway centre if the lanes have no such boundary); a one-way carriageway falls one-sided
 // (RoadAttributes::crown_per_mille, 25 per mille) to the right of the TRAVEL direction: OneSidedRight with the
 // pivot on the left carriageway edge, or OneSidedLeft with the pivot on the right edge for oneway=-1.
-CarveFootprint carve_footprint(const RoadCrossSection& xs, double s, const LaneSurfaceEval* lane = nullptr) noexcept;
+CarveFootprint carve_footprint(const RoadCrossSection& xs, double s, const LaneSurfaceRecord* lane = nullptr) noexcept;
 
 // Lane queries for traffic. A lane's own turn data is in its travel direction as in OSM.
 struct LaneQuery {
@@ -361,5 +361,5 @@ struct LaneQuery {
 // ordered left to right in the TRAVEL direction; lanes narrower than 0.5 m (mid-taper) are excluded. Writes at
 // most out.size() entries and returns how many were written (any other `travel` value returns 0).
 std::size_t driving_lanes_at(const RoadCrossSection& xs, double s, LaneDirection travel, std::span<LaneQuery> out,
-                             const LaneSurfaceEval* lane = nullptr) noexcept;
+                             const LaneSurfaceRecord* lane = nullptr) noexcept;
 } // namespace g2m

@@ -242,8 +242,8 @@ TEST_CASE("E8 the consumer API on a kind-1 entry is the solver's served_boundari
         for (std::size_t j = 0; j < i; ++j) if (tile->entries[j].way_id == e.way_id) cut += tile->entries[j].profile->reference.length_m;
         const auto& xs = *e.cross_section;
         const std::size_t n = xs.bands.size();
-        const auto ev = lane_surface_eval(*rec);
-        auto shut = ev; shut.open.clear();   // the recorded sabotage: open sides ignored
+        const auto& ev = *rec;
+        auto shut = *rec; shut.open.clear();   // the recorded sabotage: open sides ignored
         std::vector<double> got(n + 1), want(n + 1), closed(n + 1);
         CAPTURE(e.way_id, cut);
         for (double s = 0; s <= e.profile->reference.length_m; s += 0.25) {
@@ -265,6 +265,80 @@ TEST_CASE("E8 the consumer API on a kind-1 entry is the solver's served_boundari
     CHECK(worst <= 0.0015);      // the mm grid of the record (stations, values, open ends)
     CHECK(worst_api == 0.0);
     CHECK(blind > 0.5);          // without the open sides the facing bands stand: the test sees them
+}
+
+TEST_CASE("E6 a mixed tile: a solved way's free end keeps encoding 10's join ramp, so its edges meet the fallback ways as before", "[layer][roads][lane_surface]") {
+    // chain_graph(true) with a 250 m extent bound (E7c): the merge's component is solved, the slow diverge's falls back, so way 10
+    // is kind 1 with its end node 3 free and ways 15 and 32 leave node 3 as kind 0. Tile (2, 0) holds node 3.
+    const auto world = chain_graph(true);
+    auto sr = builtin_surface_plan_rules_de();
+    sr.component_max_extent_m = 250;
+    LaneSurfaceRules rules; rules.surface = &sr;
+    const TileKey key{zone, 2, 2, 0};
+    const auto make = [&](bool lanes) {
+        auto in = g2m_test::road_geom_inputs(world, key, true); REQUIRE(in);
+        std::vector<HeightTile> heights(in->dem_keys.size());
+        std::vector<const HeightTile*> views;
+        for (std::size_t i = 0; i < heights.size(); ++i) { heights[i].key = in->dem_keys[i]; g2m_test::fill_dem(heights[i], {}); views.push_back(&heights[i]); }
+        const auto dem = RoadDemSampler::make(views); REQUIRE(dem);
+        RoadProfileLimits limits; limits.reference.allow_curvature_exceptions = true;
+        RoadLaneSurfaceOptions options; options.enabled = lanes; options.rules = &rules;
+        auto tile = build_road_geom_tile(in->tile, *dem, limits, &in->context, builtin_road_rules_de(), {}, nullptr, {}, options);
+        REQUIRE(tile);
+        return std::move(*tile);
+    };
+    const auto ten = make(false), eleven = make(true);
+    REQUIRE(eleven.encoding == 11);
+    // the last entry of a way and its record (if any)
+    const auto last_of = [](const RoadGeomTile& tile, std::int64_t way_id) {
+        std::size_t found = tile.entries.size();
+        for (std::size_t i = 0; i < tile.entries.size(); ++i) if (tile.entries[i].way_id == way_id) found = i;
+        REQUIRE(found < tile.entries.size());
+        REQUIRE(tile.entries[found].profile); REQUIRE(tile.entries[found].cross_section);
+        return found;
+    };
+    const std::size_t i10 = last_of(ten, 10), j10 = last_of(eleven, 10);
+    REQUIRE(lane_record_of(eleven, j10));
+    for (const std::int64_t w : {15, 32}) {
+        const std::size_t i = last_of(eleven, w);
+        CHECK_FALSE(lane_record_of(eleven, i));
+        CHECK(eleven.entries[i].cross_section == ten.entries[last_of(ten, w)].cross_section);   // kind 0: served as encoding 10
+    }
+    // way 10's boundaries at its end (node 3) as world points: encoding 10 vs the kind-1 record, and the record without the kept
+    // ramps (the recorded sabotage: no ruling-1 translation)
+    const auto points = [](const RoadGeomEntry& e, const LaneSurfaceRecord* rec) {
+        const auto& xs = *e.cross_section; const double s = e.profile->reference.length_m;
+        std::vector<double> b(xs.bands.size() + 1);
+        if (rec) REQUIRE(lane_surface_boundaries(xs, *rec, s, b)); else REQUIRE(xs.boundaries_at(s, b));
+        std::vector<LateralPoint> out;
+        for (const double tt : b) { const auto pt = lateral_point(e.profile->reference, s, tt); REQUIRE(pt); out.push_back(*pt); }
+        return out;
+    };
+    const auto& rec = *lane_record_of(eleven, j10);
+    auto bare = rec;
+    std::int64_t end_node = 0;
+    {
+        const auto* sw = solve_lane_surfaces(*RoadReferenceBuilder::make(world), builtin_road_rules_de(), rules)->find(10);
+        REQUIRE(sw); CHECK_FALSE(sw->start_free); CHECK(sw->end_free); end_node = sw->end_node;
+    }
+    std::size_t kept = 0;
+    const auto strip = [&](std::vector<LanePartRecord>& parts) {
+        const auto n = parts.size();
+        parts.erase(std::remove_if(parts.begin(), parts.end(), [&](const LanePartRecord& p) { return p.node_id == end_node; }), parts.end());
+        kept += n - parts.size();
+    };
+    strip(bare.offset); for (auto& band : bare.width) strip(band);
+    const auto want = points(ten.entries[i10], nullptr), got = points(eleven.entries[j10], &rec), blind = points(eleven.entries[j10], &bare);
+    REQUIRE(want.size() == got.size());
+    double worst = 0, worst_blind = 0;
+    for (std::size_t k = 0; k < want.size(); ++k) {
+        worst = std::max(worst, std::hypot(got[k].x - want[k].x, got[k].y - want[k].y));
+        worst_blind = std::max(worst_blind, std::hypot(blind[k].x - want[k].x, blind[k].y - want[k].y));
+    }
+    CAPTURE(worst, worst_blind, kept);
+    CHECK(kept >= 1);
+    CHECK(worst <= 0.001);
+    CHECK(worst_blind > 0.01);
 }
 
 TEST_CASE("E7 the same way from two tiles gives identical bytes: the ring walk fetches the component's far tile", "[layer][roads][lane_surface]") {

@@ -186,8 +186,9 @@ double KnotFunction::at(double s) const noexcept {
     if (s <= knots.front().s_m) return knots.front().v_m;
     if (s >= knots.back().s_m) return knots.back().v_m;
     const auto it = std::upper_bound(knots.begin(), knots.end(), s, [](double v, const ProfileKnot& k) { return v < k.s_m; });
-    const ProfileKnot& b = *it;
-    const ProfileKnot& a = *(it - 1);
+    return knot_segment_value(kind, *(it - 1), *it, s);
+}
+double knot_segment_value(KnotKind kind, const ProfileKnot& a, const ProfileKnot& b, double s) noexcept {
     const double ds = b.s_m - a.s_m;
     if (!(ds > 0.0)) return b.v_m;
     if (kind == KnotKind::Hermite) return hermite_value(a, b, (s - a.s_m) / ds);

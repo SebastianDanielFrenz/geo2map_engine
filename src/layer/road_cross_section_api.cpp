@@ -15,7 +15,7 @@ bool on_carriageway(LaneKind k) noexcept {
 
 // Boundaries of xs at s into `t` (bands + 1 values). False for an empty or oversized section.
 // With `lane` (R5 D3): the solved lane surface's boundaries from the entry's section-9 record.
-bool boundaries(const RoadCrossSection& xs, double s, std::array<double, kMaxBands + 1>& t, const LaneSurfaceEval* lane) noexcept {
+bool boundaries(const RoadCrossSection& xs, double s, std::array<double, kMaxBands + 1>& t, const LaneSurfaceRecord* lane) noexcept {
     const std::size_t n = xs.bands.size();
     if (n == 0 || n > kMaxBands) return false;
     const std::span<double> out(t.data(), n + 1);
@@ -36,7 +36,7 @@ template <class Pred> bool band_range(const RoadCrossSection& xs, Pred pred, std
 
 } // namespace
 
-CarriagewayEdges carriageway_edges(const RoadCrossSection& xs, double s, const LaneSurfaceEval* lane) noexcept {
+CarriagewayEdges carriageway_edges(const RoadCrossSection& xs, double s, const LaneSurfaceRecord* lane) noexcept {
     std::array<double, kMaxBands + 1> t{};
     if (!boundaries(xs, s, t, lane)) return {};
     std::size_t first = 0, last = 0;
@@ -47,7 +47,7 @@ CarriagewayEdges carriageway_edges(const RoadCrossSection& xs, double s, const L
     return {t[first], t[last + 1]};
 }
 
-CarriagewayEdges driving_lane_edges(const RoadCrossSection& xs, double s, const LaneSurfaceEval* lane) noexcept {
+CarriagewayEdges driving_lane_edges(const RoadCrossSection& xs, double s, const LaneSurfaceRecord* lane) noexcept {
     std::array<double, kMaxBands + 1> t{};
     if (!boundaries(xs, s, t, lane)) return {};
     std::size_t first = 0, last = 0;
@@ -56,7 +56,7 @@ CarriagewayEdges driving_lane_edges(const RoadCrossSection& xs, double s, const 
     return {t[first], t[last + 1]};
 }
 
-CarveFootprint carve_footprint(const RoadCrossSection& xs, double s, const LaneSurfaceEval* lane) noexcept {
+CarveFootprint carve_footprint(const RoadCrossSection& xs, double s, const LaneSurfaceRecord* lane) noexcept {
     CarveFootprint f;
     std::array<double, kMaxBands + 1> t{};
     if (!boundaries(xs, s, t, lane)) return f;
@@ -118,7 +118,7 @@ CarveFootprint carve_footprint(const RoadCrossSection& xs, double s, const LaneS
 }
 
 std::size_t driving_lanes_at(const RoadCrossSection& xs, double s, LaneDirection travel, std::span<LaneQuery> out,
-                             const LaneSurfaceEval* lane) noexcept {
+                             const LaneSurfaceRecord* lane) noexcept {
     if (travel != LaneDirection::Forward && travel != LaneDirection::Backward) return 0;
     std::array<double, kMaxBands + 1> t{};
     if (!boundaries(xs, s, t, lane)) return 0;

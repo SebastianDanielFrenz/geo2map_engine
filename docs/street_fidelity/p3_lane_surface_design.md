@@ -862,10 +862,18 @@ Evolution of the entry, not a new product:
 - **R5 D3 step 1 (consumer evaluator):** a consumer must reproduce `served_boundaries` from the record alone. Two inputs were
   missing from the D1 record: the class edge band (the facing bands' ramp length), and open intervals of the way lying just
   beyond the entry, which still ramp it within one edge band. The record gains `edge_band_mm` (0 without an open interval) and
-  keeps open intervals clipped to [-edge, length + edge] (from now an `svarint`). `lane_surface_eval` / `lane_surface_boundaries`
-  (`road_lane_surface.h`) evaluate it; the consumer API takes the evaluator as an optional argument. Encoding 10 is unchanged
+  keeps open intervals clipped to [-edge, length + edge] (from now an `svarint`). `lane_surface_boundaries`
+  (`road_lane_surface.h`) evaluates it; the consumer API takes the record as an optional argument. Encoding 10 is unchanged
   (goldens identical). Tests E8 (record vs solver <= 1.5 mm, API exact, sabotage open sides dropped > 0.5 m), LS3 window and
   edge-band rejections, LS3b round trip of an interval before the entry.
+- **R5 D3 step 2 (record read directly, junctions, free ends):** the evaluator object is gone: `lane_surface_boundaries` reads
+  the record through `lane_part_value` (allocation-free, bit-identical to `lane_part_function(p).at(s)`, LS3b; one segment
+  formula `knot_segment_value` shared with `KnotFunction::at`), so the noexcept per-point consumers need no cache. The deriver
+  builds section 9 before the junctions, and the junction carve and the road surface pass `lane_record_of(tile, entry)`.
+  ROADS ruling 1 (plan item 3), applied to every free end (a way end not linked in any of its solved components, a fallback
+  node included): the entry keeps encoding 10's join ramp as exact step parts (`keep_join_ramps`; Hold / Transition offsets and
+  band-count mismatches counted, not translated). Test E6: mixed tile, edges at the free end identical to encoding 10 (0.0 m),
+  sabotage (kept parts dropped) 1.87 m.
 
 ### 2.8 Known R3 limitations (parked by ROADS, 2026-11-24)
 

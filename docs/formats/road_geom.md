@@ -304,15 +304,27 @@ Validation (hard errors, `tests/layer/test_road_lane_surface.cpp` LS3, LS6, LS7)
 `lane_part_function` evaluates a stored part as the solver's `KnotFunction`, and
 `lane_part_record` converts a solved part.
 
-Consumer evaluation (R5 D3): `lane_surface_eval(record)` builds the record in metres once
-(`LaneSurfaceEval`, allocates); `lane_surface_boundaries(xs, eval, s, out)` (allocation-free) gives
+Consumer evaluation (R5 D3): `lane_surface_boundaries(xs, record, s, out)` (allocation-free; it
+reads each part through `lane_part_value`, bit-identical to `lane_part_function(part).at(s)`) gives
 the entry's band boundaries at station s: section 3's free widths plus the width parts, the anchor
 band placed at the summed offset parts (the arithmetic of `WayProfile::boundaries_at`), then on each
 side with an open interval the non-counted bands outside the outermost counted non-parking band
 scaled by m = smoothstep(distance to the nearest interval of that side / edge band), m = 0 inside
 one (`LaneProfileSolver::served_boundaries`). The consumer API (`carriageway_edges`,
-`driving_lane_edges`, `carve_footprint`, `driving_lanes_at`) takes the evaluator as an optional last
-argument; without it (kind 0, encoding 10) it reads `boundaries_at` as before. Test
+`driving_lane_edges`, `carve_footprint`, `driving_lanes_at`) takes the record as an optional last
+argument (`lane_record_of(tile, entry)`: the kind-1 record or null); without it (kind 0, encoding 10)
+it reads `boundaries_at` as before. The tile's junctions and road surface read kind-1 entries
+through it.
+
+Free ends (ROADS ruling 1): a solved way's first or last node that is not a linked node of any of
+its solved components (a fallback component's node, or no link) is governed by no solved rule, so
+the entry there keeps encoding 10's join ramp as exact Step parts tagged with that node
+(`keep_join_ramps`): an offset ramp d over a becomes the part (L - a, 0) -> (L, d) at the end and
+(0, d) -> (a, 0) at the start; a band taper the same on the width delta (from width - width). A Hold
+or Transition offset at a free end, or a band count differing from the record's, is counted and not
+translated. Test E6: the merge solved and the diverge a fallback (extent bound 250 m), way 10's band
+edges at its free end equal encoding 10's exactly (0.0 m); without the kept parts (the recorded
+sabotage) they differ by 1.87 m. Test
 `test_road_lane_serving.cpp` E8: on every kind-1 entry of the fork graph, every 0.25 m, the record
 reproduces the solver within 1.5 mm (the mm grid) and `carve_footprint` equals it exactly; with the
 open intervals dropped (the recorded sabotage) the facing bands stand and differ by more than 0.5 m.

@@ -120,17 +120,11 @@ Result<LaneSurfaceSection> decode_lane_surface_section(std::span<const std::uint
 // The stored part as the function the solver built (metres); exact up to the mm rounding of the stations and values.
 KnotFunction lane_part_function(const LanePartRecord& part);
 
-// R5 D3: a kind-1 entry's record in metres, built once (allocates) and read by the consumer API (road_cross_section.h:
-// carriageway_edges, driving_lane_edges, carve_footprint, driving_lanes_at take it as their optional last argument) through
-// lane_surface_boundaries, which is allocation-free: LaneProfileSolver::served_boundaries from the record alone.
-struct LaneSurfaceEval {
-    struct Open { bool left = false; double from_m = 0, to_m = 0; };
-    std::vector<KnotFunction> offset;
-    std::vector<std::vector<KnotFunction>> width;   // per band
-    std::vector<Open> open;
-    double edge_band_m = 0;
-};
-LaneSurfaceEval lane_surface_eval(const LaneSurfaceRecord& record);
+// R5 D3: lane_part_function(part).at(s) without building the function (allocation-free, bit-identical). The consumer API
+// (road_cross_section.h: carriageway_edges, driving_lane_edges, carve_footprint, driving_lanes_at) takes a kind-1 entry's record
+// as its optional last argument and reads it through lane_surface_boundaries: LaneProfileSolver::served_boundaries from the
+// record alone.
+double lane_part_value(const LanePartRecord& part, double s) noexcept;
 // The solved part as stored: stations, values and Hermite slopes rounded (llround) to the limits' steps (data: 1 mm, 1 mm,
 // 1 nm/m; the solver's slopes are already on that grid). Inverse of lane_part_function up to that rounding.
 LanePartRecord lane_part_record(const ProfilePart& part, const LaneSurfaceLimits& limits = builtin_lane_surface_limits_de());

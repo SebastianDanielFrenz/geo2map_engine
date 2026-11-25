@@ -48,6 +48,10 @@ struct ServedLaneWay {
     std::vector<OpenInterval> open;           // LaneProfileSolver::served_open: reference stations, junction-only intervals dropped
     std::vector<std::int64_t> closed;         // the junction nodes `open` was taken with (both components' with two), ascending
     double edge_band_m = 0;                   // LaneProfileSolver::edge_band_m: the facing bands' ramp outside an open interval
+    // The way's first / last node is not a linked node of its solved components (a fallback component's node, or no link): no solved
+    // rule governs that end, so encoding 10's join ramp there is kept (keep_join_ramps, ROADS ruling 1).
+    bool start_free = false, end_free = false;
+    std::int64_t start_node = 0, end_node = 0;
     std::vector<BoundaryMarkings> boundaries; // ascending boundary; runs tile [0, round(profile.length_m)] in mm
     // Two components: the marking split in mm along the fit. Each component classifies the whole way; the start side's runs serve
     // [0, split_mm], the end side's [split_mm, length]. The split is the middle of the anchor gap, start.claim + (L - start.claim -
@@ -93,6 +97,21 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
 // [round(cut_m), round(cut_m) + round(length_m)] in mm and re-tiled (the last run ends at the entry length). Fails when the record
 // breaks a format limit.
 Result<LaneSurfaceRecord> lane_surface_record(const ServedLaneWay& way, double cut_m, double length_m, const LaneSurfaceLimits& limits);
+
+// ROADS ruling 1 (R5 plan item 3): at a free end of a solved way (ServedLaneWay::start_free / end_free) the entry keeps encoding 10's
+// join ramp. `ramped` is the entry's encoding-10 cross-section (resolve_cross_section on the served stretch fit); its smooth-step
+// ramps at that end become step parts of the record, exactly: an offset ramp c(L) = d over a is the step part (L - a, 0) -> (L, d)
+// (d S((s - L + a) / a) = d (1 - S((L - s) / a))), a band taper the same on the width delta from_width - width; the start side
+// mirrored ((0, d) -> (a, 0)). Stations are on the record's grid (L = the entry length rounded as lane_surface_record does). A Hold or
+// Transition offset spans the whole entry, so it has no one-sided equivalent: counted, not translated; so is a band count that
+// differs from the record's.
+struct KeptJoinRamps {
+    std::size_t offset_ramps = 0, width_ramps = 0;
+    std::size_t untranslated_offsets = 0;   // Hold / Transition at a free end
+    std::size_t band_mismatches = 0;
+};
+KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection& ramped, bool at_start, bool at_end, std::int64_t start_node,
+                              std::int64_t end_node, double length_m, const LaneSurfaceLimits& limits);
 
 // One round of the deriver's lane-surface ring walk (R5 D2, design 2.5). Every tile holding a way must see the same solve of its
 // component, so the context must hold, completely (every way incident to every node of their ways), the component of each tile way

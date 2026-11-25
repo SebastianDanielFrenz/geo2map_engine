@@ -278,32 +278,36 @@ KnotFunction lane_part_function(const LanePartRecord& part) {
                            part.kind == KnotKind::Hermite ? static_cast<double>(k.d_nm_per_m) / 1e9 : 0.0});
     return f;
 }
-LaneSurfaceEval lane_surface_eval(const LaneSurfaceRecord& record) {
-    LaneSurfaceEval e;
-    for (const auto& p : record.offset) e.offset.push_back(lane_part_function(p));
-    for (const auto& band : record.width) {
-        auto& fs = e.width.emplace_back();
-        for (const auto& p : band) fs.push_back(lane_part_function(p));
-    }
-    for (const auto& o : record.open) e.open.push_back({o.left, static_cast<double>(o.from_mm) / 1000.0, static_cast<double>(o.to_mm) / 1000.0});
-    e.edge_band_m = static_cast<double>(record.edge_band_mm) / 1000.0;
-    return e;
+namespace {
+ProfileKnot knot_m(const LanePartRecord& part, const LaneKnotMm& k) noexcept {
+    return {static_cast<double>(k.s_mm) / 1000.0, static_cast<double>(k.v_mm) / 1000.0,
+            part.kind == KnotKind::Hermite ? static_cast<double>(k.d_nm_per_m) / 1e9 : 0.0};
+}
+} // namespace
+double lane_part_value(const LanePartRecord& part, double s) noexcept {
+    const auto& ks = part.knots;
+    if (ks.empty()) return 0.0;
+    if (s <= static_cast<double>(ks.front().s_mm) / 1000.0) return static_cast<double>(ks.front().v_mm) / 1000.0;
+    if (s >= static_cast<double>(ks.back().s_mm) / 1000.0) return static_cast<double>(ks.back().v_mm) / 1000.0;
+    const auto it = std::upper_bound(ks.begin(), ks.end(), s,
+        [](double v, const LaneKnotMm& k) { return v < static_cast<double>(k.s_mm) / 1000.0; });
+    return knot_segment_value(part.kind, knot_m(part, *(it - 1)), knot_m(part, *it), s);
 }
 // The same arithmetic as WayProfile::boundaries_at (the free widths plus the width parts, the anchor placed at the offset) and
 // LaneProfileSolver::served_boundaries (the facing non-counted bands scaled by the smooth step of the distance to the nearest open
 // interval of that side over the edge band), read from the record.
-bool lane_surface_boundaries(const RoadCrossSection& xs, const LaneSurfaceEval& lane, double s, std::span<double> out) noexcept {
+bool lane_surface_boundaries(const RoadCrossSection& xs, const LaneSurfaceRecord& lane, double s, std::span<double> out) noexcept {
     const std::size_t n = xs.bands.size();
     if (out.size() != n + 1 || n == 0 || xs.anchor.band >= n || lane.width.size() != n) return false;
     const auto width = [&](std::size_t band) {
         double w = static_cast<double>(xs.bands[band].width_mm) / 1000.0;
-        for (const auto& f : lane.width[band]) w += f.at(s);
+        for (const auto& p : lane.width[band]) w += lane_part_value(p, s);
         return std::max(0.0, w);
     };
     const std::size_t a = xs.anchor.band;
     const double wa = width(a);
     double t = 0.0;
-    for (const auto& f : lane.offset) t += f.at(s);
+    for (const auto& p : lane.offset) t += lane_part_value(p, s);
     double left = t;
     if (xs.anchor.edge == AnchorEdge::Centre) left = t + wa / 2.0;
     else if (xs.anchor.edge == AnchorEdge::Right) left = t + wa;
@@ -321,10 +325,11 @@ bool lane_surface_boundaries(const RoadCrossSection& xs, const LaneSurfaceEval& 
         last = i; has_driving = true;
     }
     if (!has_driving) return true;
-    const double edge = lane.edge_band_m;
+    const double edge = static_cast<double>(lane.edge_band_mm) / 1000.0;
     double ml = 1.0, mr = 1.0;
     for (const auto& o : lane.open) {
-        const double dist = s < o.from_m ? o.from_m - s : (s > o.to_m ? s - o.to_m : 0.0);
+        const double from = static_cast<double>(o.from_mm) / 1000.0, to = static_cast<double>(o.to_mm) / 1000.0;
+        const double dist = s < from ? from - s : (s > to ? s - to : 0.0);
         double m = 1.0;
         if (dist <= 0.0) m = 0.0;
         else if (edge > 0.0 && dist < edge) { const double x = dist / edge; m = x * x * (3.0 - 2.0 * x); }

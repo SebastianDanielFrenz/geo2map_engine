@@ -397,6 +397,31 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
         if (!features) return features.error();
         result.features.insert(result.features.end(), features->begin(), features->end());
     }
+    // Section 9 records (R5): before the junctions and the furniture, which read a kind-1 entry's solved edges through them.
+    if (served) {
+        const auto& L = lane_rules.surface_limits();
+        auto& section = result.lane_surfaces;
+        section.entries.assign(result.entries.size(), std::nullopt);
+        for (std::size_t index = 0; index < result.entries.size(); ++index) {
+            const auto& entry = result.entries[index];
+            if (lane_cut[index] < 0 || !entry.profile || !entry.cross_section) continue;
+            const auto* sw = served->find(entry.way_id);
+            auto record = lane_surface_record(*sw, lane_cut[index], entry.profile->reference.length_m, L);
+            if (!record) return record.error();
+            // ROADS ruling 1: a free end keeps encoding 10's join ramp; it lies on the way's first / last stretch
+            const bool first = index == 0 || result.entries[index - 1].way_id != entry.way_id;
+            const bool last = index + 1 == result.entries.size() || result.entries[index + 1].way_id != entry.way_id;
+            const bool at_start = first && sw->start_free, at_end = last && sw->end_free;
+            if (at_start || at_end) {
+                auto ref = builder->fit_stretch(entry.way_id, entry.stretch, profile_limits.reference); if (!ref) return ref.error();
+                auto ramped = resolve_cross_section(*builder, entry.way_id, entry.stretch, ref->length_m, rules, nullptr, &profile_limits.reference);
+                if (!ramped) return ramped.error();
+                if (ramped->xs) keep_join_ramps(*record, *ramped->xs, at_start, at_end, sw->start_node, sw->end_node,
+                                                entry.profile->reference.length_m, L);
+            }
+            section.entries[index] = std::move(*record);
+        }
+    }
     // Encoding 7 (design 5.1): the junctions the tile can resolve, kept where the owner node lies in this tile; then the
     // furniture of the tile's entries and of the owned junctions; then one origin per entry.
     auto junctions = build_road_junctions(result, *builder, rules); if (!junctions) return junctions.error();
@@ -422,17 +447,7 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
         }
     }
     if (served) {
-        const auto& L = lane_rules.surface_limits();
         auto& section = result.lane_surfaces;
-        section.entries.assign(result.entries.size(), std::nullopt);
-        for (std::size_t index = 0; index < result.entries.size(); ++index) {
-            const auto& entry = result.entries[index];
-            if (lane_cut[index] < 0 || !entry.profile || !entry.cross_section) continue;
-            const auto* sw = served->find(entry.way_id);
-            auto record = lane_surface_record(*sw, lane_cut[index], entry.profile->reference.length_m, L);
-            if (!record) return record.error();
-            section.entries[index] = std::move(*record);
-        }
         for (const auto& g : served->gores) {
             const auto* node = graph_node(builder->graph(), g.node_id);
             if (!node || !road_tile_contains(graph.key, node->position) || g.polygon.size() < 3) continue;

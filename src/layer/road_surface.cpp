@@ -35,7 +35,7 @@ double road_surface_height_m(const RoadGeomTile& tile, std::size_t entry, double
     s = std::clamp(s, 0.0, length);
     const auto pose = profile.at(s);
     if (!pose) return kNaN;
-    const CarveFootprint f = carve_footprint(*e.cross_section, s);
+    const CarveFootprint f = carve_footprint(*e.cross_section, s, lane_record_of(tile, entry));
     t = std::clamp(t, f.outer_right, f.outer_left);
     const double crossfall = static_cast<double>(profile.attributes.crown_per_mille) / 1000.0;
     const double c_t = road_crown_m(f.crown, crossfall, t - f.crown_pivot, params.crown_round_m);

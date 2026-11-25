@@ -196,9 +196,18 @@ TEST_CASE("LS3b an open interval up to one edge band beyond the entry round trip
     const auto body = encode_road_geom(tile); REQUIRE(body);
     const auto back = decode_road_geom(*body); REQUIRE(back);
     CHECK(back->lane_surfaces == s);
-    const auto ev = lane_surface_eval(*back->lane_surfaces.entries[0]);
-    CHECK(ev.edge_band_m == 2.0);
-    CHECK(ev.open[0].from_m == -2.0);
+    // the allocation-free reader equals the stored part's function bit for bit, inside and beyond the knots
+    const auto& rec = *back->lane_surfaces.entries[0];
+    std::size_t differ = 0, n = 0;
+    std::vector<const LanePartRecord*> parts;
+    for (const auto& p : rec.offset) parts.push_back(&p);
+    for (const auto& band : rec.width) for (const auto& p : band) parts.push_back(&p);
+    for (const auto* p : parts) {
+        const auto f = lane_part_function(*p);
+        for (double s = -6.0; s <= static_cast<double>(len) / 1000.0 + 6.0; s += 0.0625) { ++n; if (lane_part_value(*p, s) != f.at(s)) ++differ; }
+    }
+    CHECK(n > 1000);
+    CHECK(differ == 0);
 }
 
 TEST_CASE("LS4 encodings 10 and below carry no lane surfaces and are written as before", "[layer][roads][lane_surface]") {

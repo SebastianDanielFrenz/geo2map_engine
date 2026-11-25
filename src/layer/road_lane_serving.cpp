@@ -87,6 +87,18 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
     }
     std::sort(pieces.begin(), pieces.end(), [](const Piece& a, const Piece& b) { return a.way_id != b.way_id ? a.way_id < b.way_id : a.component < b.component; });
     const auto& graph = builder.graph();
+    // the way's end nodes and whether each is a linked node of one of its solved components
+    const auto mark_free_ends = [&](ServedLaneWay& sw, std::initializer_list<const std::vector<std::int64_t>*> node_sets) {
+        const auto gw = std::lower_bound(graph.ways.begin(), graph.ways.end(), sw.way_id, [](const RoadGraphWay& w, std::int64_t id) { return w.osm_id < id; });
+        if (gw == graph.ways.end() || gw->osm_id != sw.way_id || gw->node_ids.empty()) return false;
+        const auto linked = [&](std::int64_t node) {
+            for (const auto* ns : node_sets) if (std::binary_search(ns->begin(), ns->end(), node)) return true;
+            return false;
+        };
+        sw.start_node = gw->node_ids.front(); sw.end_node = gw->node_ids.back();
+        sw.start_free = !linked(sw.start_node); sw.end_free = !linked(sw.end_node);
+        return true;
+    };
     for (std::size_t lo = 0; lo < pieces.size();) {
         std::size_t hi = lo + 1;
         while (hi < pieces.size() && pieces[hi].way_id == pieces[lo].way_id) ++hi;
@@ -99,6 +111,7 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
             sw.open = solver.served_open(way_id, p.closed);
             sw.closed = p.closed; sw.edge_band_m = solver.edge_band_m(way_id);
             sw.boundaries = std::move(p.boundaries);
+            if (!mark_free_ends(sw, {&mp.components[p.index].nodes})) return bad("way " + std::to_string(way_id) + " not in the graph");
             out.ways.push_back(std::move(sw)); lo = hi; continue;
         }
         // two components: order them in way direction by the first node of the way that lies in each (a node lies in exactly one)
@@ -173,6 +186,8 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
             sw.boundaries.push_back(std::move(bm));
         }
         if (dis.length_mm > 0) out.split_disagreements.push_back(dis);
+        if (!mark_free_ends(sw, {&mp.components[a->index].nodes, &mp.components[b->index].nodes}))
+            return bad("way " + std::to_string(way_id) + " not in the graph");
         ++out.two_component_ways;
         out.ways.push_back(std::move(sw));
         lo = hi;
@@ -184,6 +199,38 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
     for (auto& w : out.ways)
         std::sort(w.boundaries.begin(), w.boundaries.end(), [](const BoundaryMarkings& a, const BoundaryMarkings& b) { return a.boundary < b.boundary; });
     return out;
+}
+
+KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection& ramped, bool at_start, bool at_end, std::int64_t start_node,
+                              std::int64_t end_node, double length_m, const LaneSurfaceLimits& L) {
+    KeptJoinRamps k;
+    if (!at_start && !at_end) return k;
+    const std::int64_t len_mm = std::llround(length_m * 1000.0 / static_cast<double>(L.station_step_mm)) * L.station_step_mm;
+    const auto part = [](std::int64_t node, std::int64_t s0, std::int64_t v0, std::int64_t s1, std::int64_t v1) {
+        LanePartRecord p; p.kind = KnotKind::Step; p.rule = ProfileRule::Relax; p.node_id = node;
+        p.knots = {{s0, v0, 0}, {s1, v1, 0}};
+        return p;
+    };
+    // start: d (1 - S(s / a)) = the step from (0, d) to (a, 0); end: d (1 - S((L - s) / a)) = the step from (L - a, 0) to (L, d)
+    const auto add = [&](std::vector<LanePartRecord>& parts, bool start, std::int64_t d, std::int64_t a) {
+        if (d == 0 || a <= 0) return false;
+        parts.push_back(start ? part(start_node, 0, d, a, 0) : part(end_node, len_mm - a, 0, len_mm, d));
+        return true;
+    };
+    const auto& off = ramped.offset;
+    if (off.mode == OffsetMode::Ramps) {
+        if (at_start && add(record.offset, true, off.start_mm, off.start_length_mm)) ++k.offset_ramps;
+        if (at_end && add(record.offset, false, off.end_mm, off.end_length_mm)) ++k.offset_ramps;
+    } else if (off.mode == OffsetMode::Hold || off.mode == OffsetMode::Transition) {
+        ++k.untranslated_offsets;
+    }
+    if (ramped.bands.size() != record.width.size()) { ++k.band_mismatches; return k; }
+    for (std::size_t i = 0; i < ramped.bands.size(); ++i) {
+        const auto& b = ramped.bands[i];
+        if (at_start && add(record.width[i], true, b.start.from_width_mm - b.width_mm, b.start.length_mm)) ++k.width_ramps;
+        if (at_end && add(record.width[i], false, b.end.from_width_mm - b.width_mm, b.end.length_mm)) ++k.width_ramps;
+    }
+    return k;
 }
 
 Result<LaneSurfaceRecord> lane_surface_record(const ServedLaneWay& way, double cut_m, double length_m, const LaneSurfaceLimits& L) {
