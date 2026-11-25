@@ -2463,7 +2463,8 @@ struct LaneProfileSolver::Impl {
         return out;
     }
     double edge_band(std::int64_t w) const { const auto& d = way(w); return d.cls ? static_cast<double>(d.cls->taper.edge_band_m) : 0.0; }
-    bool served(std::int64_t w, const WayProfile* p, const std::vector<std::int64_t>& closed, double s, std::span<double> out) const {
+    bool served(std::int64_t w, const WayProfile* p, const std::vector<std::int64_t>& closed, double s, std::span<double> out,
+                double cut = std::numeric_limits<double>::quiet_NaN(), std::int64_t step_mm = 1) const {
         const auto& d = way(w);
         if (!d.xs || out.size() != d.xs->bands.size() + 1) return false;
         if (p ? !p->boundaries_at(s, out) : !d.xs->boundaries_at(s, out)) return false;
@@ -2475,7 +2476,11 @@ struct LaneProfileSolver::Impl {
             if (!closed.empty() && !o.nodes.empty() &&
                 std::all_of(o.nodes.begin(), o.nodes.end(), [&](std::int64_t n) { return std::binary_search(closed.begin(), closed.end(), n); }))
                 continue;
-            const double a = poly_to_ref(d, o.from_m), b = poly_to_ref(d, o.to_m);
+            double a = poly_to_ref(d, o.from_m), b = poly_to_ref(d, o.to_m);
+            if (std::isfinite(cut)) {   // the record's ends (ROADS ruling 3)
+                a = cut + static_cast<double>(lane_station_round_mm(a - cut, step_mm)) / 1000.0;
+                b = cut + static_cast<double>(lane_station_round_mm(b - cut, step_mm)) / 1000.0;
+            }
             const double dist = s < a ? a - s : (s > b ? s - b : 0.0);
             double m = 1.0;
             if (dist <= 0.0) m = 0.0;
@@ -3146,8 +3151,8 @@ std::vector<OpenInterval> LaneProfileSolver::served_open(std::int64_t way_id, co
 }
 double LaneProfileSolver::edge_band_m(std::int64_t way_id) const { return impl_->edge_band(way_id); }
 bool LaneProfileSolver::served_boundaries(std::int64_t way_id, const WayProfile* p, const std::vector<std::int64_t>& closed, double s,
-                                          std::span<double> out) const {
-    return impl_->served(way_id, p, closed, s, out);
+                                          std::span<double> out, double entry_cut_m, std::int64_t station_step_mm) const {
+    return impl_->served(way_id, p, closed, s, out, entry_cut_m, station_step_mm);
 }
 std::vector<std::int64_t> LaneProfileSolver::junction_nodes(const ComponentProfile& profile) const { return impl_->junction_nodes(profile); }
 ComponentMarkings LaneProfileSolver::markings(const SurfaceComponent& component, const ComponentProfile& profile, const MarkingTable& table) const {

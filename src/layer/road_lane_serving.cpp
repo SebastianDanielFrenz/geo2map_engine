@@ -243,12 +243,34 @@ KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection&
         std::int64_t covered = 0;
         for (const auto& [f, t] : pieces) covered += t - f;
         const std::int64_t node = at_start ? start_node : end_node;
+        // ROADS ruling 2026-11-25 (1, C): a piece keeps the shift only where the solver's offset is identically zero there, read from
+        // the record's own integers: every part whose knots reach into [f, t] - or whose held end value does (a part holds its first /
+        // last value beyond its knots) - must have every knot value and slope 0. The record's offset holds only the solver's parts here.
+        const std::vector<LanePartRecord> solver_offset = record.offset;
+        const auto solver_zero = [&](std::int64_t f, std::int64_t t) {
+            for (const auto& q : solver_offset) {
+                if (q.knots.empty()) continue;
+                const auto& a = q.knots.front(); const auto& b = q.knots.back();
+                const bool reaches = (a.s_mm <= t && b.s_mm >= f) || (a.s_mm > f && a.v_mm != 0) || (b.s_mm < t && b.v_mm != 0);
+                if (!reaches) continue;
+                for (const auto& kn : q.knots) if (kn.v_mm != 0 || kn.d_nm_per_m != 0) return false;
+            }
+            return true;
+        };
+        const auto decide = [&](std::int64_t f, std::int64_t t) {
+            const bool keep = solver_zero(f, t);
+            k.pieces.push_back({f, t, keep});
+            if (!keep) ++k.solver_owned_pieces;
+            return keep;
+        };
         if (covered == 0 || len_mm <= 0) ++k.dropped_offsets;
         else if (covered >= len_mm) {
-            // Hold: start_mm over the whole entry; Transition: start_mm + (end_mm - start_mm) S(s / L) - one step part over the entry
-            const std::int64_t v1 = off.mode == OffsetMode::Hold ? off.start_mm : off.end_mm;
-            record.offset.push_back(part(node, 0, off.start_mm, len_mm, v1));
             ++k.kept_offsets;
+            if (decide(0, len_mm)) {
+                // Hold: start_mm over the whole entry; Transition: start_mm + (end_mm - start_mm) S(s / L) - one step part over the entry
+                const std::int64_t v1 = off.mode == OffsetMode::Hold ? off.start_mm : off.end_mm;
+                record.offset.push_back(part(node, 0, off.start_mm, len_mm, v1));
+            }
         } else {
             // ROADS ruling 2026-11-25 (B1): the kept part is clipped to the open intervals - the solver governs where solved, encoding
             // 10's shift where open, no re-fit. One part per open piece [f, t], its value at every point the encoding-10 shift. A part
@@ -258,6 +280,7 @@ KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection&
             const double dv = static_cast<double>(off.end_mm - off.start_mm), lm = static_cast<double>(len_mm);
             const auto qv = [&](double mm) { return std::llround(mm / static_cast<double>(L.value_step_mm)) * L.value_step_mm; };
             for (const auto& [f, t] : pieces) {
+                if (!decide(f, t)) continue;
                 LanePartRecord p; p.rule = ProfileRule::Relax; p.node_id = node;
                 if (off.mode == OffsetMode::Hold) {
                     p.kind = KnotKind::Step;
@@ -301,7 +324,7 @@ Result<LaneSurfaceRecord> lane_surface_record(const ServedLaneWay& way, double c
     r.components = way.components;
     r.offset = cut_parts(way.profile.offset, cut_m, length_m, L);
     for (const auto& band : way.profile.width) r.width.push_back(cut_parts(band, cut_m, length_m, L));
-    const auto q = [](double metres, std::int64_t step) { return std::llround(metres * 1000.0 / static_cast<double>(step)) * step; };
+    const auto q = lane_station_round_mm;   // shared with served_boundaries (ROADS ruling 3)
     const std::int64_t len_mm = q(length_m, L.station_step_mm);
     // the facing bands ramp in over the edge band outside an open interval, so an interval up to one edge band beyond the entry
     // still shapes it: the window is [-edge, length + edge] (design 2.7, R5 D3)

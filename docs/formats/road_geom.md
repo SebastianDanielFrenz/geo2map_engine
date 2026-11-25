@@ -346,7 +346,12 @@ quadratic on each half, so the cubic reproduces it) for Transition. A part holds
 its knots, so at a clip point inside the entry the part returns to 0 over one station step on the
 solved side; that step in served centre is what the census reports. The solver's parts are not touched
 (`KeptJoinRamps::clipped_offsets`, test SV4 with the unclipped whole-entry part as the recorded
-sabotage).
+sabotage). The shift and the solver's offset are never added (ROADS ruling 2026-11-25 (1, C)): a
+piece, whole-entry or clipped, keeps the shift only where the solver's own offset is identically
+zero there, decided per piece from the record's integers (every knot value and slope of every offset
+part whose knots, or held end values, reach into the piece is 0); wherever it is not, the solver
+owns the centre and the shift is dropped for that piece (`KeptJoinRamps::pieces`,
+`solver_owned_pieces`; test SV4, the sum of the two as the recorded sabotage).
 A band count differing from the record's is counted and not translated. Test E6: the merge solved and the diverge a fallback (extent bound 250 m), way 10's band
 edges at its free end equal encoding 10's exactly (0.0 m); without the kept parts (the recorded
 sabotage) they differ by 1.87 m. Test

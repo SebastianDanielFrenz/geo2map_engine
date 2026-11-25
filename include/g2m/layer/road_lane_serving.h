@@ -116,6 +116,12 @@ struct KeptJoinRamps {
     // centre there is encoding 10's; both - clipped (ROADS ruling B1): one part per open piece of the entry, encoding 10's shift
     // inside it, back to 0 one station step beyond each clip point inside the entry
     std::size_t dropped_offsets = 0, kept_offsets = 0, clipped_offsets = 0;
+    // ROADS ruling 2026-11-25 (1, C): of the kept / clipped classes, each open piece keeps encoding 10's shift only where the solver's
+    // own offset is identically zero (every knot value and slope of every record offset part reaching into the piece is 0); where it
+    // is not, the solver owns the centre and the shift is dropped for that piece. The two are never added.
+    struct HoldPiece { std::int64_t from_mm = 0, to_mm = 0; bool kept = false; };
+    std::vector<HoldPiece> pieces;          // the open pieces of a kept / clipped Hold or Transition, ascending
+    std::size_t solver_owned_pieces = 0;    // pieces dropped because the solver's offset is nonzero there
     std::size_t band_mismatches = 0;
 };
 KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection& ramped, bool at_start, bool at_end, std::int64_t start_node,

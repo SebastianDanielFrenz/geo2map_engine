@@ -1786,7 +1786,13 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     // stretch the solver's (gate: 0, outside the one station step beyond each clip point); the step in served centre at each clip
     // point inside the entry is reported, and every way over 10 mm listed
     double clipped_open_diff = 0, clipped_solved_diff = 0, clip_step_max = 0;
-    std::size_t clip_points = 0;
+    std::size_t clip_points = 0, clip_step_over = 0;
+    // ROADS ruling 2026-11-25 (1, C): a kept / clipped offset's open pieces - the shift kept only where the solver's offset is
+    // identically zero, else the piece is the solver's (centre == solver, gate 0). Per class: the solver-owned pieces and the largest
+    // |encoding-10 shift - solver offset| inside them; the census re-decides each piece from samples (disagreements are a hard gate).
+    double owned_piece_diff = 0;
+    std::size_t piece_disagree = 0;
+    std::map<std::string, std::pair<std::size_t, double>> owned_class;
     std::vector<std::string> clip_lines;
     std::size_t free_ends = 0;
     std::set<std::int64_t> tile_fallback_components;
@@ -1939,40 +1945,61 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                                 const int cls = covered == 0 ? 0 : covered >= len_mm ? 1 : 2;
                                 if ((cls == 0) != (k.dropped_offsets == 1) || (cls == 1) != (k.kept_offsets == 1) || (cls == 2) != (k.clipped_offsets == 1))
                                     ++free_class_disagree;
-                                if (cls == 2) {
+                                const auto sum = [](const LaneSurfaceRecord& r, double s) { double v = 0; for (const auto& p : r.offset) v += lane_part_value(p, s); return v; };
+                                const double st = static_cast<double>(L.station_step_mm) / 1000.0;
+                                std::size_t owned_here = 0;
+                                double owned_shift = 0;
+                                if (cls != 0) {
                                     std::vector<std::pair<std::int64_t, std::int64_t>> pieces;
                                     for (const auto& [f, to] : cover) {
                                         if (!pieces.empty() && f <= pieces.back().second) pieces.back().second = std::max(pieces.back().second, to);
                                         else pieces.push_back({f, to});
                                     }
-                                    const double st = static_cast<double>(L.station_step_mm) / 1000.0;
-                                    const auto sum = [](const LaneSurfaceRecord& r, double s) { double v = 0; for (const auto& p : r.offset) v += lane_part_value(p, s); return v; };
-                                    const auto where = [&](double s) {   // 1 open, 0 solved, -1 within one station step beyond a clip point
-                                        for (const auto& [f, to] : pieces) {
-                                            const double a = static_cast<double>(f) / 1000.0, b = static_cast<double>(to) / 1000.0;
-                                            if (s >= a && s <= b) return 1;
-                                            if ((f > 0 && s > a - st && s < a) || (to < len_mm && s > b && s < b + st)) return -1;
+                                    if (pieces.size() != k.pieces.size()) ++piece_disagree;
+                                    // 1 kept piece, 2 solver-owned piece, 0 solved stretch, -1 within one station step beyond a kept piece's clip
+                                    const auto where = [&](double s) {
+                                        for (const auto& p : k.pieces) {
+                                            const double a = static_cast<double>(p.from_mm) / 1000.0, b = static_cast<double>(p.to_mm) / 1000.0;
+                                            if (s >= a && s <= b) return p.kept ? 1 : 2;
+                                            if (p.kept && ((p.from_mm > 0 && s > a - st && s < a) || (p.to_mm < len_mm && s > b && s < b + st))) return -1;
                                         }
                                         return 0;
                                     };
+                                    for (std::size_t pi = 0; pi < k.pieces.size(); ++pi) {
+                                        const auto& p = k.pieces[pi];
+                                        if (pi < pieces.size() && (pieces[pi].first != p.from_mm || pieces[pi].second != p.to_mm)) ++piece_disagree;
+                                        // the census's own decision: the solver's offset sampled over the piece
+                                        double solver_max = 0, shift_gap = 0;
+                                        for (double s = static_cast<double>(p.from_mm) / 1000.0; s <= static_cast<double>(p.to_mm) / 1000.0 + 1e-9; s += 0.125) {
+                                            solver_max = std::max(solver_max, std::abs(sum(solver_cut, s)));
+                                            shift_gap = std::max(shift_gap, std::abs(oxs.offset_m(s) - sum(solver_cut, s)) * 1000.0);
+                                        }
+                                        if ((solver_max == 0.0) != p.kept) ++piece_disagree;
+                                        if (!p.kept) { ++owned_here; owned_shift = std::max(owned_shift, shift_gap); }
+                                    }
                                     for (double s = 0; s <= len + 1e-9; s += 0.125) {
                                         const int w = where(s);
                                         if (w == 1) clipped_open_diff = std::max(clipped_open_diff, std::abs(sum(*rebuilt, s) - oxs.offset_m(s)) * 1000.0);
+                                        else if (w == 2) owned_piece_diff = std::max(owned_piece_diff, std::abs(sum(*rebuilt, s) - sum(solver_cut, s)) * 1000.0);
                                         else if (w == 0) clipped_solved_diff = std::max(clipped_solved_diff, std::abs(sum(*rebuilt, s) - sum(solver_cut, s)) * 1000.0);
                                     }
-                                    for (const auto& [f, to] : pieces)
-                                        for (const auto [c, out] : {std::pair{f, f - L.station_step_mm}, std::pair{to, to + L.station_step_mm}}) {
+                                    for (const auto& p : k.pieces) {
+                                        if (!p.kept) continue;
+                                        for (const auto [c, out] : {std::pair{p.from_mm, p.from_mm - L.station_step_mm}, std::pair{p.to_mm, p.to_mm + L.station_step_mm}}) {
                                             if (c <= 0 || c >= len_mm) continue;
                                             ++clip_points;
                                             const double step = std::abs(sum(*rebuilt, static_cast<double>(c) / 1000.0) - sum(*rebuilt, static_cast<double>(out) / 1000.0)) * 1000.0;
                                             clip_step_max = std::max(clip_step_max, step);
+                                            const bool over = step > static_cast<double>(L.value_step_mm) + 1.0;
+                                            if (over) ++clip_step_over;
                                             char cb[192];
                                             std::snprintf(cb, sizeof cb, "CLIP %lld %u-%u at %lld mm step %.1f mm solver %.1f mm encoding10 %.1f mm%s", static_cast<long long>(entry.way_id),
                                                           entry.stretch.start_ref, entry.stretch.end_ref, static_cast<long long>(c), step,
                                                           sum(solver_cut, static_cast<double>(c) / 1000.0) * 1000.0, oxs.offset_m(static_cast<double>(c) / 1000.0) * 1000.0,
-                                                          step > 10.0 ? " OVER_10MM" : "");
+                                                          over ? " OVER_GATE" : "");
                                             clip_lines.push_back(cb);
                                         }
+                                    }
                                 }
                                 if (cls == 0) {   // dropped: the served centre must be the solver's, to the bit
                                     for (double s = 0; s <= len + 1e-9; s += 0.5) {
@@ -1982,7 +2009,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                                         dropped_centre_diff = std::max(dropped_centre_diff, std::abs(a - b) * 1000.0);
                                     }
                                 }
-                                if (cls == 1) {   // kept: lanes-on vs the encoding-10 surface
+                                if (cls == 1 && k.pieces.size() == 1 && k.pieces[0].kept) {   // kept whole entry: lanes-on vs the encoding-10 surface
                                     const auto& exs = *off->entries[oi->second].cross_section;
                                     std::vector<double> bon(exs.bands.size() + 1), boff(exs.bands.size() + 1);
                                     for (double s = 0; s <= len + 1e-9; s += 0.5) {
@@ -1996,12 +2023,13 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                                     return it != merged->ways.end() && it->osm_id == entry.way_id ? &*it : nullptr; }();
                                 const std::string hw = gw ? tag_of(*gw, "highway") : "?";
                                 ++free_class[hw][cls];
+                                if (owned_here) { auto& oc = owned_class[hw]; oc.first += owned_here; oc.second = std::max(oc.second, owned_shift); }
                                 char buf[256];
-                                std::snprintf(buf, sizeof buf, "FE %lld %u-%u %s %s %s open %lld/%lld mm offset %d..%d mm solver_offset_max %.1f mm %s",
+                                std::snprintf(buf, sizeof buf, "FE %lld %u-%u %s %s %s open %lld/%lld mm offset %d..%d mm solver_offset_max %.1f mm solver_owned %zu shift_gap %.1f mm %s",
                                               static_cast<long long>(entry.way_id), entry.stretch.start_ref, entry.stretch.end_ref, hw.c_str(),
                                               oxs.offset.mode == OffsetMode::Hold ? "hold" : "transition", cls == 0 ? "dropped" : cls == 1 ? "kept" : "clipped",
                                               static_cast<long long>(covered), static_cast<long long>(len_mm), oxs.offset.start_mm, oxs.offset.end_mm,
-                                              solver_off, in ? "inner" : "edge");
+                                              solver_off, owned_here, owned_shift, in ? "inner" : "edge");
                                 free_lines.push_back(buf);
                             }
                         }
@@ -2055,7 +2083,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                         for (std::size_t i = a; i-- > 0;) sk[i] = sk[i + 1] + slope(bare.width[i]);
                         for (std::size_t i = a + 1; i < nb; ++i) sk[i + 1] = sk[i] + slope(bare.width[i]);
                     }
-                    if (!solver.served_boundaries(entry.way_id, &sw->profile, sw->closed, std::min(s + cut, sw->profile.length_m), want)) continue;
+                    if (!solver.served_boundaries(entry.way_id, &sw->profile, sw->closed, std::min(s + cut, sw->profile.length_m), want, cut, L.station_step_mm)) continue;
                     ++samples;
                     double d = 0;
                     bool n_bad = false;
@@ -2133,9 +2161,11 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     std::printf("GSUM free_hold_class_disagree %zu\nGSUM free_dropped_centre_max_diff_mm %.6f\nGSUM free_kept_surface_max_diff_mm %.6f\n",
                 free_class_disagree, dropped_centre_diff, kept_surface_diff);
     for (const auto& l : clip_lines) std::printf("%s\n", l.c_str());
-    std::printf("GSUM free_clipped_open_max_diff_mm %.6f (gate <= value step)\nGSUM free_clipped_solved_max_diff_mm %.6f (gate 0)\n"
-                "GSUM free_clip_points %zu step_max_mm %.1f (reported; ways over 10 mm marked OVER_10MM)\n",
-                clipped_open_diff, clipped_solved_diff, clip_points, clip_step_max);
+    std::printf("GSUM free_kept_piece_max_diff_mm %.6f (gate <= value step)\nGSUM free_clipped_solved_max_diff_mm %.6f (gate 0)\n"
+                "GSUM free_owned_piece_max_diff_mm %.6f (gate 0)\nGSUM free_piece_disagree %zu (gate 0)\n"
+                "GSUM free_clip_points %zu step_max_mm %.1f over_gate %zu (gate 0: step <= value step + 1 mm)\n",
+                clipped_open_diff, clipped_solved_diff, owned_piece_diff, piece_disagree, clip_points, clip_step_max, clip_step_over);
+    for (const auto& [hw, n] : owned_class) std::printf("GSUM free_solver_owned.%s pieces %zu max_shift_minus_solver_mm %.1f\n", hw.c_str(), n.first, n.second);
     for (const auto& [hw, n] : free_class) std::printf("GSUM free_hold.%s dropped %zu kept %zu clipped %zu\n", hw.c_str(), n[0], n[1], n[2]);
     std::printf("GSUM cross_tile_checks %zu\nGSUM cross_tile_multi_ways %zu\nGSUM cross_tile_diff %zu\nGSUM cross_tile_diff_ways %zu\nGSUM record_without_region_solve %zu\n",
                 cross_checks, cross_multi_ways.size(), cross_diff, cross_diff_ways.size(), solved_mismatch);
@@ -2146,7 +2176,8 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     std::printf("GSUM seconds %.1f\n", std::chrono::duration<double>(Clock::now() - t_start).count());
     // hard gates (ROADS 2026-11-25): tile independence of the reference line, the free ends' dropped / kept / clipped rule
     const bool gates_ok = cross_diff == 0 && ref_inner_diff == 0 && inner_n_over == 0 && free_class_disagree == 0 && dropped_centre_diff == 0 && kept_surface_diff <= static_cast<double>(L.value_step_mm) &&
-                          clipped_open_diff <= static_cast<double>(L.value_step_mm) && clipped_solved_diff == 0;
+                          clipped_open_diff <= static_cast<double>(L.value_step_mm) && clipped_solved_diff == 0 && owned_piece_diff == 0 &&
+                          piece_disagree == 0 && clip_step_over == 0;
     std::printf("GSUM hard_gates %s\n", gates_ok ? "pass" : "FAIL");
     return gates_ok ? 0 : 2;
 }

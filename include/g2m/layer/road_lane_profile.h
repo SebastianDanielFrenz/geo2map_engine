@@ -16,8 +16,10 @@
 #include "g2m/layer/road_reference.h"
 #include "g2m/layer/road_rules.h"
 #include "g2m/layer/road_surface_plan.h"
+#include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -69,6 +71,11 @@ const LaneProfileRules& builtin_lane_profile_rules_de();
 // profile rules (ROADS ruling X3t).
 ReferenceFitLimits lane_profile_fit_limits(const RoadRules& rules, const LaneProfileRules& profile);
 
+// The station rounding of section 9 (ROADS ruling 3): metres along an entry to the station grid, in mm. Shared by
+// lane_surface_record (open-interval ends, length, edge band) and served_boundaries, so both read the same interval ends.
+inline std::int64_t lane_station_round_mm(double metres, std::int64_t step_mm) {
+    return std::llround(metres * 1000.0 / static_cast<double>(step_mm)) * step_mm;
+}
 struct ProfileKnot {
     double s_m = 0, v_m = 0;
     double d_m = 0;   // dv/ds at the knot: read only by a Hermite function
@@ -345,7 +352,10 @@ public:
     // R5 serving (design 2.3 / 2.7): the way's boundaries from `p` (the free cross-section when null) with the facing non-counted
     // bands absent inside an open interval and ramping in over the class edge_band_m outside it (smooth step); an interval whose
     // nodes all lie in `closed` is not open. False when the way has no cross-section or out has the wrong size.
-    bool served_boundaries(std::int64_t way_id, const WayProfile* p, const std::vector<std::int64_t>& closed, double s, std::span<double> out) const;
+    // With a finite `entry_cut_m` (the entry's cut station along the way) every open-interval end is rounded as the entry's section 9
+    // record stores it: cut + lane_station_round_mm(end - cut, station_step_mm) (ROADS ruling 3: the record is what is served).
+    bool served_boundaries(std::int64_t way_id, const WayProfile* p, const std::vector<std::int64_t>& closed, double s, std::span<double> out,
+                           double entry_cut_m = std::numeric_limits<double>::quiet_NaN(), std::int64_t station_step_mm = 1) const;
     // R5 serving: the way's open intervals as served_boundaries applies them - stations along the fitted reference (metres), an
     // interval whose nodes all lie in `closed` dropped; ascending (left, from_m). The facing bands ramp in over edge_band_m(way)
     // outside each interval (smooth step).

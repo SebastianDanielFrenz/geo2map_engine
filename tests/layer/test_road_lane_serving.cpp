@@ -295,7 +295,7 @@ TEST_CASE("E8 the consumer API on a kind-1 entry is the solver's served_boundari
         CAPTURE(e.way_id, cut);
         for (double s = 0; s <= e.profile->reference.length_m; s += 0.25) {
             REQUIRE(lane_surface_boundaries(xs, ev, s, got));
-            REQUIRE(solver.served_boundaries(e.way_id, &sw->profile, sw->closed, s + cut, want));
+            REQUIRE(solver.served_boundaries(e.way_id, &sw->profile, sw->closed, s + cut, want, cut, builtin_lane_surface_limits_de().station_step_mm));
             REQUIRE(lane_surface_boundaries(xs, shut, s, closed));
             for (std::size_t k = 0; k <= n; ++k) {
                 worst = std::max(worst, std::abs(got[k] - want[k]));
@@ -312,6 +312,59 @@ TEST_CASE("E8 the consumer API on a kind-1 entry is the solver's served_boundari
     CHECK(worst <= 0.0015);      // the mm grid of the record (stations, values, open ends)
     CHECK(worst_api == 0.0);
     CHECK(blind > 0.5);          // without the open sides the facing bands stand: the test sees them
+}
+
+TEST_CASE("E8b served_boundaries takes the record's open-interval ends: an end between stations", "[layer][roads][lane_surface]") {
+    // ROADS ruling 3: the record rounds each open-interval end to the station grid relative to the entry's cut; the solver's
+    // served_boundaries, given the same cut and step, must use the same ends (lane_station_round_mm, shared). A coarse station step
+    // and a cut off the grid put the ends between stations, so an unrounded end (the recorded sabotage) shows in the edge-band ramp.
+    const auto g = fork_graph();
+    const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+    const auto& rr = builtin_road_rules_de();
+    const auto served = solve_lane_surfaces(*b, rr); REQUIRE(served);
+    const auto plan = plan_road_surfaces(*b, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    LaneProfileSolver solver(*b, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), builtin_lane_profile_rules_de(), plan);
+    auto coarse = builtin_lane_surface_limits_de();
+    coarse.station_step_mm = 1000;   // test-only: a coarse grid makes the half-step end shift visible
+    std::size_t opened = 0;
+    double worst = 0, raw_worst = 0, moved = 0;
+    std::size_t samples = 0;
+    for (const auto& sw : served->ways) {
+        if (sw.open.empty()) continue;
+        const double cut = 0.3217, len = sw.profile.length_m - cut;
+        const auto rec = lane_surface_record(sw, cut, len, coarse); REQUIRE(rec);
+        if (rec->open.empty()) continue;
+        ++opened;
+        const auto& xs = sw.profile.free;
+        const std::size_t n = xs.bands.size();
+        std::vector<double> got(n + 1), want(n + 1), raw(n + 1);
+        CAPTURE(sw.way_id);
+        std::vector<double> c0(n + 1), c1(n + 1), c2(n + 1);
+        const double h = static_cast<double>(coarse.station_step_mm) / 1000.0;
+        for (double s = 0; s <= len; s += 0.01) {
+            // only where the parts are flat over a station step either side: there the knot rounding adds nothing
+            REQUIRE(sw.profile.boundaries_at(s + cut, c0));
+            REQUIRE(sw.profile.boundaries_at(std::max(0.0, s + cut - h), c1));
+            REQUIRE(sw.profile.boundaries_at(std::min(sw.profile.length_m, s + cut + h), c2));
+            bool flat = true;
+            for (std::size_t k = 0; k <= n; ++k) flat = flat && c1[k] == c0[k] && c2[k] == c0[k];
+            if (!flat) continue;
+            ++samples;
+            REQUIRE(lane_surface_boundaries(xs, *rec, s, got));
+            REQUIRE(solver.served_boundaries(sw.way_id, &sw.profile, sw.closed, s + cut, want, cut, coarse.station_step_mm));
+            REQUIRE(solver.served_boundaries(sw.way_id, &sw.profile, sw.closed, s + cut, raw));
+            for (std::size_t k = 0; k <= n; ++k) {
+                worst = std::max(worst, std::abs(got[k] - want[k]));
+                raw_worst = std::max(raw_worst, std::abs(got[k] - raw[k]));
+                moved = std::max(moved, std::abs(want[k] - raw[k]));
+            }
+        }
+    }
+    CAPTURE(opened, samples, worst, raw_worst, moved);
+    CHECK(opened >= 1);
+    CHECK(samples > 1000);
+    CHECK(worst <= 0.0015);      // the mm grid of the values; the open ends are the record's own
+    CHECK(raw_worst > 0.01);     // the sabotage: the solver's unrounded ends miss the record's by up to half a station step
 }
 
 TEST_CASE("E6 a mixed tile: a solved way's free end keeps encoding 10's join ramp, so its edges meet the fallback ways as before", "[layer][roads][lane_surface]") {
@@ -735,6 +788,40 @@ TEST_CASE("SV4 a free end's Hold / Transition offset: dropped outside the open i
             unclipped.offset.back().kind = KnotKind::Step;
             gate(unclipped, open_worst, solved_worst);
             CHECK(solved_worst > 200.0);
+            // ROADS ruling 2026-11-25 (1, C): a piece where the solver's own offset is not identically zero is the solver's - the shift is
+            // dropped there, never added. The solved part below reaches into the piece [5, 10] m; the piece [15, 25] m keeps the shift.
+            auto owned = record_with({{5000, 10000}, {15000, 25000}});
+            LanePartRecord reach = solved; reach.knots = {{4000, 0, 0}, {7000, 600, 0}, {9000, 0, 0}};
+            owned.offset.push_back(reach);
+            const auto owned_solver = owned;
+            const auto ko = keep_join_ramps(owned, xs, false, true, 11, 12, len, L);
+            CHECK(ko.clipped_offsets == 1);
+            CHECK(ko.solver_owned_pieces == 1);
+            REQUIRE(ko.pieces.size() == 2);
+            CHECK_FALSE(ko.pieces[0].kept);
+            CHECK(ko.pieces[1].kept);
+            REQUIRE(owned.offset.size() == 2);   // the solver's part and the kept piece's
+            double owned_worst = 0, kept_worst = 0;
+            for (double s = 0; s <= len + 1e-9; s += 0.125) {
+                if (s <= 15.0 - static_cast<double>(L.station_step_mm) / 1000.0) owned_worst = std::max(owned_worst, std::abs(sum(owned, s) - sum(owned_solver, s)) * 1000.0);
+                if (s >= 15.0) kept_worst = std::max(kept_worst, std::abs(sum(owned, s) - xs.offset_m(s)) * 1000.0);
+            }
+            CHECK(owned_worst == 0.0);
+            CHECK(kept_worst <= static_cast<double>(L.value_step_mm));
+            // sabotage: the shift added to the solver's offset in the owned piece
+            auto added = owned;
+            added.offset.push_back(mixed.offset[1]);
+            double added_worst = 0;
+            for (double s = 5.0; s <= 10.0; s += 0.125) added_worst = std::max(added_worst, std::abs(sum(added, s) - sum(owned_solver, s)) * 1000.0);
+            CHECK(added_worst > 200.0);
+            // a whole-entry piece with a nonzero solver offset is dropped too
+            auto whole = record_with({{-5000, len_mm + 5000}});
+            whole.offset.push_back(reach);
+            const auto whole_solver = whole;
+            const auto kw = keep_join_ramps(whole, xs, false, true, 11, 12, len, L);
+            CHECK(kw.kept_offsets == 1);
+            CHECK(kw.solver_owned_pieces == 1);
+            CHECK(whole == whole_solver);
         }
     }
 }
