@@ -239,6 +239,17 @@ end or run length must be a multiple of `station_step_mm`, a knot value of
 `value_step_mm`, a Hermite slope of `slope_step_nm_per_m` (all 1 today), and
 `lane_part_record` rounds to those steps.
 
+Reconstruction bound: a boundary read from the record (`lane_surface_boundaries`) differs from the
+solver's (`served_boundaries`) at station s by at most n x value_step_mm / 2 + station_step_mm / 2 x
+the sum of the involved parts' segment slopes at s. n is the number of non-empty parts the boundary
+is built from (the offset's, the anchor band's weighted by the anchor's side - 0 left, 1/2 centre, 1
+right, its complement for the boundary across it - and every band between it and the anchor); the
+slope of a part is the largest |dv/ds| of the segment holding s (2 dv/ds for a smooth step, the
+extremum of the slope polynomial for a Hermite cubic, 0 outside the knots), weighted the same way.
+Every term is read from the record and the limit set; no part knot shares a station with another
+part's, so the roundings do not cancel and cannot be quantised cumulatively without adding knots.
+The lane census gate (`g2m_lane_census --gates`) checks it every metre on every inner-tile entry.
+
 Layout:
 - `varint component_count`, then per component `svarint id` (a delta from the
   previous id, starting at 0) and `u8 fallback` (`ProfileFallback`; 0 = none).
@@ -323,8 +334,12 @@ its solved components (a fallback component's node, or no link) is governed by n
 the entry there keeps encoding 10's join ramp as exact Step parts tagged with that node
 (`keep_join_ramps`): an offset ramp d over a becomes the part (L - a, 0) -> (L, d) at the end and
 (0, d) -> (a, 0) at the start; a band taper the same on the width delta (from width - width). A Hold
-or Transition offset at a free end, or a band count differing from the record's, is counted and not
-translated. Test E6: the merge solved and the diverge a fallback (extent bound 250 m), way 10's band
+or Transition offset at a free end (ROADS ruling 2026-11-25 (3)) goes by the record's open intervals:
+wholly outside them the solved parts set the centre and it is dropped (the served centre is the
+solver's, to the bit); wholly inside one it is kept as one whole-entry Step part, (0, start) -> (L,
+start) for Hold and (0, start) -> (L, end) for Transition, so the surface there is encoding 10's; an
+offset partly inside is counted as mixed and neither added nor dropped (`KeptJoinRamps`, test SV4).
+A band count differing from the record's is counted and not translated. Test E6: the merge solved and the diverge a fallback (extent bound 250 m), way 10's band
 edges at its free end equal encoding 10's exactly (0.0 m); without the kept parts (the recorded
 sabotage) they differ by 1.87 m. Test
 `test_road_lane_serving.cpp` E8: on every kind-1 entry of the fork graph, every 0.25 m, the record

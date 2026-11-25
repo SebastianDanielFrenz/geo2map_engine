@@ -223,6 +223,22 @@ KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection&
         if (at_end && add(record.offset, false, off.end_mm, off.end_length_mm)) ++k.offset_ramps;
     } else if (off.mode == OffsetMode::Hold || off.mode == OffsetMode::Transition) {
         ++k.untranslated_offsets;
+        std::vector<std::pair<std::int64_t, std::int64_t>> cover;
+        for (const auto& o : record.open) {
+            const std::int64_t f = std::max<std::int64_t>(o.from_mm, 0), t = std::min(o.to_mm, len_mm);
+            if (t > f) cover.push_back({f, t});
+        }
+        std::sort(cover.begin(), cover.end());
+        std::int64_t covered = 0, reach = 0;
+        for (const auto& [f, t] : cover) { const std::int64_t a = std::max(f, reach); if (t > a) { covered += t - a; reach = t; } }
+        if (covered == 0) ++k.dropped_offsets;
+        else if (covered < len_mm || len_mm <= 0) ++k.mixed_offsets;
+        else {
+            // Hold: start_mm over the whole entry; Transition: start_mm + (end_mm - start_mm) S(s / L) - one step part over the entry
+            const std::int64_t v1 = off.mode == OffsetMode::Hold ? off.start_mm : off.end_mm;
+            record.offset.push_back(part(at_start ? start_node : end_node, 0, off.start_mm, len_mm, v1));
+            ++k.kept_offsets;
+        }
     }
     if (ramped.bands.size() != record.width.size()) { ++k.band_mismatches; return k; }
     for (std::size_t i = 0; i < ramped.bands.size(); ++i) {

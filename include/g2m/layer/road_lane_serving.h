@@ -107,7 +107,11 @@ Result<LaneSurfaceRecord> lane_surface_record(const ServedLaneWay& way, double c
 // differs from the record's.
 struct KeptJoinRamps {
     std::size_t offset_ramps = 0, width_ramps = 0;
-    std::size_t untranslated_offsets = 0;   // Hold / Transition at a free end
+    std::size_t untranslated_offsets = 0;   // Hold / Transition at a free end (= dropped + kept + mixed)
+    // where such an offset lies (ROADS ruling 2026-11-25 (3)): wholly outside the record's open intervals, where the solved parts
+    // set the centre - dropped; wholly inside one, where no solved part reaches - kept as one whole-entry part, so the served
+    // centre there is encoding 10's; both - mixed, neither added nor dropped silently: counted for the caller to report
+    std::size_t dropped_offsets = 0, kept_offsets = 0, mixed_offsets = 0;
     std::size_t band_mismatches = 0;
 };
 KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection& ramped, bool at_start, bool at_end, std::int64_t start_node,

@@ -63,12 +63,15 @@ InputTile input_tile(std::string layer, TileKey key, const TileBody& body, Verti
 }
 // The server protocol (inputs_for, then additional_inputs_for until nothing new, then derive) over `world` with a flat DEM;
 // `graph_tiles` receives the roads.graph tiles the deriver asked for.
-RoadGeomTile derive_tile(const RoadGraph& world, const TileKey& target, bool lanes, std::vector<TileKey>* graph_tiles = nullptr) {
+// `drop` (sabotage): that tile's roads.graph is served without its ways.
+RoadGeomTile derive_tile(const RoadGraph& world, const TileKey& target, bool lanes, std::vector<TileKey>* graph_tiles = nullptr,
+                         const TileKey* drop = nullptr) {
     RoadGeomDeriver deriver(RoadGeomDeriverOptions{lanes});
     std::vector<InputTile> inputs;
     const auto resolve = [&](const InputTileRef& ref) {
         if (ref.layer == kRoadGraphLayer) {
-            const auto g = select_road_graph_tile(world, ref.key); REQUIRE(g);
+            auto g = select_road_graph_tile(world, ref.key); REQUIRE(g);
+            if (drop && ref.key == *drop) { g->graph.nodes.clear(); g->graph.ways.clear(); g->graph.edges.clear(); g->owned_edges.clear(); g->restrictions.clear(); }
             return input_tile(ref.layer, ref.key, *encode_road_graph(*g));
         }
         HeightTile t; t.key = ref.key; t.h.fill(25600);
@@ -138,6 +141,33 @@ bool same_entry(const RoadGeomEntry& x, const RoadGeomEntry& y) {
     if (x.profile.has_value() != y.profile.has_value() || x.decline.has_value() != y.decline.has_value()) return false;
     if (x.profile && x.profile->reference.length_m != y.profile->reference.length_m) return false;
     return x.cross_section == y.cross_section;
+}
+// The reference line as roads.geom stores it (join_end is construction data and not encoded): bit-equal or not.
+bool same_reference(const RoadReferenceLine& a, const RoadReferenceLine& b) {
+    if (a.length_m != b.length_m || a.anchors.size() != b.anchors.size() || a.segments.size() != b.segments.size()) return false;
+    for (std::size_t i = 0; i < a.anchors.size(); ++i)
+        if (a.anchors[i].node_id != b.anchors[i].node_id || a.anchors[i].station_m != b.anchors[i].station_m) return false;
+    for (std::size_t i = 0; i < a.segments.size(); ++i) {
+        const auto &x = a.segments[i], &y = b.segments[i];
+        const auto &c = x.curve, &d = y.curve;
+        if (x.original_pair_index != y.original_pair_index || x.station_m != y.station_m || x.piece_index != y.piece_index ||
+            x.break_before != y.break_before || c.x0 != d.x0 || c.y0 != d.y0 || c.heading0 != d.heading0 || c.length != d.length ||
+            c.curvature0 != d.curvature0 || c.curvature_rate != d.curvature_rate) return false;
+    }
+    return a.fitted_min_radius_m == b.fitted_min_radius_m && a.requested_min_radius_m == b.requested_min_radius_m &&
+           a.curvature_exception == b.curvature_exception;
+}
+// For every way two tiles both serve: entries whose reference lines differ (stretch by stretch), and the number compared.
+std::pair<std::size_t, std::size_t> reference_differences(const RoadGeomTile& a, const RoadGeomTile& b) {
+    std::size_t compared = 0, differ = 0;
+    for (const auto& x : a.entries)
+        for (const auto& y : b.entries) {
+            if (x.way_id != y.way_id || x.stretch.start_ref != y.stretch.start_ref || x.stretch.end_ref != y.stretch.end_ref) continue;
+            if (!x.profile || !y.profile) { differ += x.profile.has_value() != y.profile.has_value(); ++compared; continue; }
+            ++compared;
+            if (!same_reference(x.profile->reference, y.profile->reference)) ++differ;
+        }
+    return {compared, differ};
 }
 const LaneComponentRecord* component_in(const RoadGeomTile& tile, std::int64_t id) {
     for (const auto& c : tile.lane_surfaces.components) if (c.id == id) return &c;
@@ -584,4 +614,102 @@ TEST_CASE("SV3 an entry no open interval reaches stores no edge band, so its rec
     };
     check(0, 100, false);     // [0, 100]: the interval lies more than one edge band beyond the window
     check(100, 140, true);    // [100, 240]: the interval starts 10 m beyond the entry, inside the 20 m edge band
+}
+
+TEST_CASE("SV4 a free end's Hold / Transition offset: dropped outside the open intervals, kept as one whole-entry part inside, mixed counted", "[layer][roads][lane_surface]") {
+    const auto& L = builtin_lane_surface_limits_de();
+    const double len = 20.0;
+    const std::int64_t len_mm = 20000;
+    RoadCrossSection xs;
+    CrossSectionBand band; band.counted = true; band.width_mm = 3500;
+    xs.bands = {band};
+    xs.length_m = len;
+    const auto record_with = [&](std::vector<std::pair<std::int64_t, std::int64_t>> open) {
+        LaneSurfaceRecord r;
+        r.width.resize(1);
+        for (const auto& [f, t] : open) { LaneOpenRecord o; o.from_mm = f; o.to_mm = t; o.nodes = {7}; r.open.push_back(o); }
+        return r;
+    };
+    for (const auto mode : {OffsetMode::Hold, OffsetMode::Transition}) {
+        xs.offset = {};
+        xs.offset.mode = mode;
+        xs.offset.start_mm = -1750;
+        xs.offset.end_mm = mode == OffsetMode::Transition ? 250 : 0;
+        SECTION(mode == OffsetMode::Hold ? "hold" : "transition") {
+            // dropped: no open interval reaches the entry, the solved parts alone set the centre
+            auto dropped = record_with({});
+            const auto before = dropped;
+            const auto kd = keep_join_ramps(dropped, xs, true, false, 11, 12, len, L);
+            CHECK(kd.untranslated_offsets == 1);
+            CHECK(kd.dropped_offsets == 1);
+            CHECK(kd.kept_offsets + kd.mixed_offsets == 0);
+            CHECK(dropped == before);
+            // kept: the entry lies in an open interval, the served surface is encoding 10's to one value step
+            auto kept = record_with({{-5000, len_mm + 5000}});
+            const auto kk = keep_join_ramps(kept, xs, false, true, 11, 12, len, L);
+            CHECK(kk.kept_offsets == 1);
+            REQUIRE(kept.offset.size() == 1);
+            CHECK(kept.offset[0].node_id == 12);
+            for (const auto& k : kept.offset[0].knots) {   // on the record's grid, inside the entry
+                CHECK(k.s_mm % L.station_step_mm == 0);
+                CHECK(k.v_mm % L.value_step_mm == 0);
+                CHECK((k.s_mm >= 0 && k.s_mm <= len_mm));
+            }
+            double worst = 0;
+            std::vector<double> on(2), off(2);
+            for (double s = 0; s <= len + 1e-9; s += 0.25) {
+                REQUIRE(lane_surface_boundaries(xs, kept, s, on));
+                REQUIRE(xs.boundaries_at(s, off));
+                for (std::size_t i = 0; i < on.size(); ++i) worst = std::max(worst, std::abs(on[i] - off[i]) * 1000.0);
+            }
+            CHECK(worst <= static_cast<double>(L.value_step_mm));
+            // mixed: an interval covers part of the entry - neither added nor dropped silently
+            auto mixed = record_with({{5000, 10000}});
+            const auto km = keep_join_ramps(mixed, xs, true, false, 11, 12, len, L);
+            CHECK(km.mixed_offsets == 1);
+            CHECK(mixed.offset.empty());
+        }
+    }
+}
+
+TEST_CASE("E7d a way's reference line is the same bytes from every tile that serves it; a neighbour missing from the graph breaks it", "[layer][roads][lane_surface]") {
+    // ROADS ruling 2026-11-25 (1): tile independence of the reference line, at the input - no tolerance
+    const auto world = rejoin_graph();
+    const TileKey t0{zone, 2, 0, 0}, t1{zone, 2, 1, 0}, t2{zone, 2, 2, 0};
+    for (const bool lanes : {false, true}) {
+        CAPTURE(lanes);
+        const auto a = derive_tile(world, t0, lanes), b = derive_tile(world, t1, lanes), c = derive_tile(world, t2, lanes);
+        std::size_t compared = 0;
+        for (const auto& [x, y] : {std::pair{&a, &b}, std::pair{&b, &c}, std::pair{&a, &c}}) {
+            const auto [n, differ] = reference_differences(*x, *y);
+            compared += n;
+            CHECK(differ == 0);
+        }
+        CHECK(compared >= 3);
+    }
+    const auto b = derive_tile(world, t1, true);
+    {   // sabotage 1: tile 0 derived with tile 1's graph emptied - the ways it shares with tile 1 no longer see their own geometry
+        const auto bad = derive_tile(world, t0, true, nullptr, &t1);
+        const auto [n, differ] = reference_differences(bad, b);
+        CAPTURE(n, differ);
+        CHECK(differ > 0);
+    }
+    {   // sabotage 2: the ring walk truncated at the stage-1 margin (tile 2, which only the walk brings, served empty): the solved
+        // diverge component of the anchored way 10 (chain_graph: node 3 in tile 2, its link beyond tile 1's halo) is then cut,
+        // and tile 0's record of way 10 stops agreeing with tile 1's
+        const auto chain = chain_graph();
+        const auto cb = derive_tile(chain, t1, true);
+        const auto cut = derive_tile(chain, t0, true, nullptr, &t2), good = derive_tile(chain, t0, true);
+        std::size_t record_differ = 0, good_differ = 0;
+        for (const std::int64_t id : {10}) {
+            const auto rc = records_of(cut, id), rg = records_of(good, id), rb = records_of(cb, id);
+            REQUIRE(rg.size() == rb.size());
+            for (std::size_t i = 0; i < rg.size(); ++i) good_differ += !(rg[i].second == rb[i].second);
+            if (rc.size() != rb.size()) { ++record_differ; continue; }
+            for (std::size_t i = 0; i < rc.size(); ++i) record_differ += !(rc[i].second == rb[i].second);
+        }
+        CAPTURE(record_differ, good_differ);
+        CHECK(good_differ == 0);
+        CHECK(record_differ > 0);
+    }
 }
