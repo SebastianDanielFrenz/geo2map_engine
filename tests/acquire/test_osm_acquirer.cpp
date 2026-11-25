@@ -18,6 +18,8 @@
 #include <atomic>
 #include <cmath>
 #include <chrono>
+#include <condition_variable>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -773,4 +775,123 @@ TEST_CASE("osm: a missing index copy is refetched and used only when it has the 
         REQUIRE_FALSE(r.ok());
         CHECK(r.error().code == ErrorCode::HashMismatch);
     }
+}
+
+// ---- background download + stage 1 (item 8.7) -----------------------------------------------------------------------
+// Recorded sabotage (run 2026-11-25, restored): bg_run appends a tombstone ledger row for the interest key after the download
+// -> "never writes a ledger row" (ledger_rows() == 0), the 25-row count and the mid-build row comparison all fail (7 CHECKs).
+// The request priority (the job yields to a waiting acquire() at a step boundary) is not separately sabotage-tested: a request
+// waits on the same mutex either way, so the observable results are equal; the guard is the status/ledger/index-bytes equality.
+namespace {
+std::map<std::string, std::string> index_files(const std::filesystem::path& work) {
+    std::map<std::string, std::string> out;
+    const auto root = work / "osm_index";
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec)) return out;
+    for (const auto& d : std::filesystem::directory_iterator(root))
+        if (d.is_directory())
+            for (const auto& f : std::filesystem::recursive_directory_iterator(d.path()))
+                if (f.is_regular_file()) out[std::filesystem::relative(f.path(), d.path()).generic_string()] = read_text(f.path());
+    return out;
+}
+} // namespace
+
+TEST_CASE("osm: background build makes the PBF and the index, never a ledger row or a tile; the index bytes equal an on-request build", "[acquisition][osm][background]") {
+    Rig bg("bg_on");
+    bg.cfg.limits.sources["osm"].background_build = 1;
+    Rig req("bg_off");
+    {
+        auto a = bg.acquirer();
+        std::atomic<bool> stop{false};
+        std::atomic<bool> bad_detail{false};
+        std::thread poll([&] {
+            while (!stop) {
+                const auto s = a->status();
+                if (s.phase == OsmStatus::Phase::Indexing && s.detail.rfind("background: ", 0) != 0) bad_detail = true;
+            }
+        });
+        a->set_interest_point(kKey, 1000);
+        a->wait_background();
+        stop = true;
+        poll.join();
+        CHECK_FALSE(bad_detail.load());
+        CHECK(bg.ledger_rows() == 0);                     // never a ledger row
+        CHECK_FALSE(bg.stored_body(kKey).has_value());    // never a tile
+        CHECK(a->status().phase == OsmStatus::Phase::Idle);
+        CHECK_FALSE(index_files(bg.cfg.work_dir).empty());
+        const auto before = bg.fake.total();
+        // the request after the background job: no new request, tiles as ever
+        auto r = a->acquire(kKey, 2000);
+        REQUIRE(r.ok());
+        CHECK(*r == AcquireOutcome::Imported);
+        CHECK(bg.fake.total() == before);
+        CHECK(bg.ledger_rows() == 25);
+    }
+    {
+        auto a = req.acquirer();
+        REQUIRE(a->acquire(kKey, 2000).ok());
+    }
+    CHECK(index_files(bg.cfg.work_dir) == index_files(req.cfg.work_dir));   // same index bytes, background or on request
+    bool has = false;
+    const auto want = direct_body(kKey, &has);
+    const auto got = bg.stored_body(kKey);
+    CHECK(got.has_value() == has);
+    if (has && got) CHECK(*got == want);
+}
+
+TEST_CASE("osm: without osm.background_build the interest point does nothing", "[acquisition][osm][background]") {
+    Rig rig("bg_default");
+    auto a = rig.acquirer();
+    a->set_interest_point(kKey, 1000);
+    a->wait_background();
+    CHECK(rig.fake.total() == 1);   // only the index-v1.json fetch of create()
+    CHECK(index_files(rig.cfg.work_dir).empty());
+}
+
+TEST_CASE("osm: a request arriving mid background download waits for the step and gets the same tiles", "[acquisition][osm][background]") {
+    Rig base("bg_base");
+    {
+        auto a = base.acquirer();
+        REQUIRE(a->acquire(kKey, 2000).ok());
+    }
+    Rig rig("bg_mid");
+    rig.cfg.limits.sources["osm"].background_build = 1;
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool open = false, reached = false;
+    rig.fake.hook = [&](const FetchRequest& req) {
+        if (req.range.has_value() && req.url.find(".osm.pbf") != std::string::npos) {
+            std::unique_lock l(gate_mu);
+            reached = true;
+            gate_cv.notify_all();
+            gate_cv.wait(l, [&] { return open; });
+        }
+    };
+    auto a = rig.acquirer();
+    a->set_interest_point(kKey, 1000);
+    {
+        std::unique_lock l(gate_mu);
+        gate_cv.wait(l, [&] { return reached; });   // the background download is in progress
+    }
+    CHECK(a->status().phase == OsmStatus::Phase::Downloading);
+    Result<AcquireOutcome> r = AcquireOutcome::NoData;
+    std::thread requester([&] { r = a->acquire(kKey, 2000); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    {
+        std::lock_guard l(gate_mu);
+        open = true;
+    }
+    gate_cv.notify_all();
+    requester.join();
+    a->wait_background();
+    REQUIRE(r.ok());
+    CHECK(*r == AcquireOutcome::Imported);
+    CHECK(rig.ledger_rows() == base.ledger_rows());
+    bool has = false;
+    const auto want = direct_body(kKey, &has);
+    const auto got = rig.stored_body(kKey);
+    CHECK(got.has_value() == has);
+    if (has && got) CHECK(*got == want);
+    CHECK(index_files(rig.cfg.work_dir) == index_files(base.cfg.work_dir));
+    CHECK(rig.fake.count(".osm.pbf") == base.fake.count(".osm.pbf"));   // one download, not two
 }

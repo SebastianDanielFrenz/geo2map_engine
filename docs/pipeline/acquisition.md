@@ -285,7 +285,7 @@ A key no extract covers gets a tombstone ("no extract of the index covers this k
   = 2 tiles (25 tiles) that exactly this extract set serves (a border tile has its own set) and that has no ledger row -
   from the index (`import_osm_from_index`: S_tile via clip_osm's own rules, then clip_osm; byte-identical to the
   whole-extract import, gates in `[import][osm][index][tiles]`). The other tiles of the extract stay pending until a
-  client asks for them (any zone: the index cells are geographic); `osm.background_build` is 0. Per tile: a ledger row (`Data`
+  client asks for them (any zone: the index cells are geographic); `osm.background_build` (default 0) only controls stage 1, see "Background". Per tile: a ledger row (`Data`
   with the origin hashes of the files, or a `Tombstone` when the clip is empty) first, then the pinned raw tile - the crash
   order of the store. `import_jobs` threads do not change the output. A border tile is built only after BOTH files are
   present and indexed. `acquire(key)` therefore means "this key and its ring are written".
@@ -511,3 +511,16 @@ Big extracts are no longer imported whole (11.7 GB peak RSS for Hessen): stage 1
 index (`docs/formats/osm_index.md`, memory bounded by `osm.import_rss_budget_bytes`), stage 2 builds a requested tile and its
 ring from it on demand (`g2m/import/osm_index_tiles.h`; byte-identical to the whole-extract clip). 8.4 delivers stage 2 as a
 library with its gates on fixtures; the acquirer switch (8.5) and the Hessen smoke (8.6) follow.
+
+### Background download + stage 1 (`osm.background_build`)
+
+With `osm.background_build` = 1, `OsmAcquirer::set_interest_point(key)` (a world was opened / an interest point set) downloads and
+indexes the extract set of that key on one background thread before any tile request. It produces only the pinned PBF (pin +
+`downloaded:` event in the acquisition store, the origin blob) and the derived index: **never a ledger row, never a tile** (tiles
+exist only on request: key + ring). The job takes one step at a time (a download, an index build) under the same mutex as
+`acquire()` and yields to a waiting `acquire()` before each step; a step in progress is not cancelled (a request waits for it, so
+no download is repeated). Shutdown abandons a background download at the next range chunk. Status while it runs: phase
+`indexing` with detail `background: <stage>` (wire fields unchanged); after it the phase returns to `idle`. Budgets are the
+foreground ones (`index_disk_budget_bytes`, the stage 1 memory limits); the job never evicts the index of an extract a waiting
+request needs. Same code path as the on-request build, so the index bytes are identical (test `[background]`). A newer interest
+point replaces a pending one that has not started.

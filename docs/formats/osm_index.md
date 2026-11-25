@@ -96,3 +96,8 @@ The index path must reproduce every line (opt-in smoke, not CTest).
 - Stage 1: 47.8 s, peak RSS 486 MB, index 1920 MB on disk (whole-extract import before: 11.7 GB RSS).
 - Stage 2: all 17,763 tiles in 487 s (27 ms/tile), peak RSS 657 MB. Gate (b): 17,763 of 17,763 body hashes equal the golden list. Gate (f): 657 MB <= 2 GiB.
 - `node_cache_bytes` is a TOTAL split over the workers and indexes: with the budget per worker, 8 workers peaked at 2521 MB.
+
+## Background build
+
+`osm.background_build` = 1 builds stage 1 (download + this index) of an interest point's extract set in the background, see
+`docs/pipeline/acquisition.md` "Background download + stage 1". The index bytes are the same as when built on request.

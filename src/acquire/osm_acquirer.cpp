@@ -14,11 +14,16 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <thread>
 #include <ctime>
 #include <fstream>
 #include <mutex>
 #include <set>
+#include <optional>
 
 namespace g2m {
 
@@ -151,6 +156,9 @@ std::string osm_epoch_for(std::int64_t t) {
 
 // ---- acquirer ---------------------------------------------------------------------------------------------------
 
+// True on the background thread: status details get the "background: " prefix and its downloads can be abandoned at shutdown.
+thread_local bool t_background = false;
+
 struct OsmAcquirer::Impl {
     IFetcher& fetcher;
     AcquisitionStore& store;
@@ -165,7 +173,17 @@ struct OsmAcquirer::Impl {
     bool frozen = false;
     std::string reason;
     std::uint64_t requests = 0, bytes = 0;
-    std::mutex mu;                       // serialises acquire()
+    std::mutex mu;                       // serialises acquire() and every step of the background job
+    std::atomic<int> waiting{0};         // acquire() calls waiting for `mu`: the background job yields to them
+    std::set<std::string> waiting_ids;   // extract ids those calls need (under state_mu): their indexes are never evicted by the background job
+    // Background download + stage 1 (osm.background_build, OsmAcquirer::set_interest_point).
+    std::mutex bg_mu;
+    std::condition_variable bg_cv;
+    std::thread bg_thread;
+    std::optional<std::pair<TileKey, std::int64_t>> bg_pending;
+    bool bg_busy = false;
+    bool bg_stop = false;
+    std::atomic<bool> bg_stopping{false};
     mutable std::mutex state_mu;         // status, frozen flag, stats
     OsmStatus status;
     // extract index -> zone code -> projected polygon (UTM millimetres)
@@ -388,6 +406,7 @@ struct OsmAcquirer::Impl {
             if (!out) return make_error(ErrorCode::Io, "osm: cannot write " + part.string());
             const std::uint64_t chunk = static_cast<std::uint64_t>(lim.max_range_bytes);
             while (total == 0 || done < total) {
+                if (t_background && bg_stopping.load()) { failed = err(ErrorCode::Busy, "osm: background download abandoned at shutdown"); break; }
                 const std::uint64_t want = total == 0 ? chunk : std::min(chunk, total - done);
                 auto piece = range.read(done, want);
                 if (!piece) { failed = piece.error(); break; }
@@ -468,9 +487,26 @@ struct OsmAcquirer::Impl {
     // the hashes of the files of this acquire: their indexes are never evicted. Disk: over index_disk_budget_bytes the
     // least recently used other index goes first; an index that cannot fit alone is refused before and verified after
     // the build, and never left behind.
-    Result<std::shared_ptr<const import::OsmIndex>> ensure_index(const std::string& extract_id, const Downloaded& d, const std::set<std::string>& in_use) {
+    Result<std::shared_ptr<const import::OsmIndex>> ensure_index(const std::string& extract_id, const Downloaded& d, const std::set<std::string>& in_use_in) {
         namespace fs = std::filesystem;
         std::error_code ec;
+        std::set<std::string> in_use = in_use_in;
+        if (t_background) {   // never evict the index of an extract a request is waiting on
+            std::set<std::string> ids;
+            {
+                std::lock_guard lock(state_mu);
+                ids = waiting_ids;
+            }
+            if (!ids.empty())
+                if (auto events = store.source_events(cfg.source.id); events)
+                    for (const auto& e : *events) {
+                        for (const auto& id : ids)
+                            if (e.kind == "downloaded:" + id + ":" + epoch) {
+                                const json dj = json::parse(e.detail, nullptr, false);
+                                if (dj.is_object() && dj.contains("sha256") && dj["sha256"].is_string()) in_use.insert(dj["sha256"].get<std::string>());
+                            }
+                    }
+        }
         fs::create_directories(index_root(), ec);
         const fs::path dir = index_root() / hex_of(d.hash);
         if (fs::exists(dir / "index.json", ec)) {
@@ -511,8 +547,9 @@ struct OsmAcquirer::Impl {
         if (lim.index_spill_buffer_bytes > 0) io.spill_buffer_bytes = static_cast<std::uint64_t>(lim.index_spill_buffer_bytes);
         if (lim.index_node_cache_bytes > 0) io.node_cache_bytes = static_cast<std::uint64_t>(lim.index_node_cache_bytes);
         if (lim.index_sort_chunk_bytes > 0) io.sort_chunk_bytes = static_cast<std::uint64_t>(lim.index_sort_chunk_bytes);
-        io.progress = [&](const std::string& stage, std::uint64_t) { set_status([&](OsmStatus& st) { st.detail = stage; }); };
-        set_status([&](OsmStatus& st) { st.phase = OsmStatus::Phase::Indexing; st.extract_id = extract_id; st.detail = "nodes"; });
+        const std::string prefix = t_background ? "background: " : "";
+        io.progress = [&, prefix](const std::string& stage, std::uint64_t) { set_status([&](OsmStatus& st) { st.detail = prefix + stage; }); };
+        set_status([&](OsmStatus& st) { st.phase = OsmStatus::Phase::Indexing; st.extract_id = extract_id; st.detail = prefix + "nodes"; });
         auto built = import::build_osm_index(d.path.string(), dir, io);
         if (!built) return built.error();
         if (budget != 0 && dir_bytes(dir) > budget) {
@@ -662,10 +699,88 @@ struct OsmAcquirer::Impl {
         set_status([&](OsmStatus& st) { st.phase = OsmStatus::Phase::Ready; st.message.clear(); });
         return self_has_data ? AcquireOutcome::Imported : AcquireOutcome::NoData;
     }
+
+    // ---- background download + stage 1 ------------------------------------------------------------------------
+    // One step (a download, an index build) at a time under `mu`; before each step the job yields to any waiting
+    // acquire() (a step in progress is not cancelled). It writes no ledger row and no tile: only the pinned PBF (pin and
+    // "downloaded" event, the origin store) and the derived index.
+    void bg_run(const TileKey& key, std::int64_t now) {
+        t_background = true;
+        if (!index_error.empty()) return;
+        const auto set = choose_set(key);
+        std::set<std::string> in_use;
+        for (const std::size_t i : set) {
+            while (waiting.load() > 0 && !bg_stopping.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (bg_stopping.load()) return;
+            std::lock_guard lock(mu);
+            {
+                std::lock_guard sl(state_mu);
+                if (frozen) return;
+            }
+            auto d = download(i, now);
+            if (!d) {
+                if (is_remote_changed(d.error())) (void)freeze(d.error(), 0, now);
+                else set_status([&](OsmStatus& s) { s.phase = OsmStatus::Phase::Idle; s.message = d.error().message; s.detail.clear(); });
+                return;
+            }
+            in_use.insert(hex_of(d->hash));
+            auto ix = ensure_index(extracts[i].id, *d, in_use);
+            std::error_code ec;
+            if (d->temp) std::filesystem::remove(d->path, ec);
+            if (!ix) {
+                set_status([&](OsmStatus& s) { s.phase = OsmStatus::Phase::Idle; s.message = ix.error().message; s.detail.clear(); });
+                return;
+            }
+            set_status([&](OsmStatus& s) {
+                if (s.detail.rfind("background: ", 0) == 0 || s.phase == OsmStatus::Phase::Downloading) { s.phase = OsmStatus::Phase::Idle; s.detail.clear(); s.message.clear(); }
+            });
+        }
+    }
+
+    void bg_loop() {
+        std::unique_lock lock(bg_mu);
+        for (;;) {
+            bg_cv.wait(lock, [&] { return bg_stop || bg_pending.has_value(); });
+            if (bg_stop) return;
+            const auto job = *bg_pending;
+            bg_pending.reset();
+            bg_busy = true;
+            lock.unlock();
+            bg_run(job.first, job.second);
+            lock.lock();
+            bg_busy = false;
+            bg_cv.notify_all();
+        }
+    }
+
+    void set_interest_point(const TileKey& key, std::int64_t now) {
+        if (lim.background_build == 0 || key.level != 2) return;
+        std::lock_guard lock(bg_mu);
+        bg_pending = std::make_pair(key, now);
+        if (!bg_thread.joinable()) bg_thread = std::thread([this] { bg_loop(); });
+        bg_cv.notify_all();
+    }
+
+    void wait_background() {
+        std::unique_lock lock(bg_mu);
+        bg_cv.wait(lock, [&] { return !bg_pending.has_value() && !bg_busy; });
+    }
+
+    void stop_background() {
+        {
+            std::lock_guard lock(bg_mu);
+            bg_stop = true;
+            bg_stopping = true;
+            bg_cv.notify_all();
+        }
+        if (bg_thread.joinable()) bg_thread.join();
+    }
 };
 
 OsmAcquirer::OsmAcquirer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-OsmAcquirer::~OsmAcquirer() = default;
+OsmAcquirer::~OsmAcquirer() {
+    if (impl_) impl_->stop_background();
+}
 
 Result<std::unique_ptr<OsmAcquirer>> OsmAcquirer::create(IFetcher& fetcher, AcquisitionStore& store, TileStore& raw,
                                                          OsmAcquirerConfig config, std::int64_t now) {
@@ -744,9 +859,31 @@ Result<std::unique_ptr<OsmAcquirer>> OsmAcquirer::create(IFetcher& fetcher, Acqu
 }
 
 Result<AcquireOutcome> OsmAcquirer::acquire(const TileKey& key, std::int64_t now) {
+    // A request takes priority over the background job: it announces itself (the job yields before its next step) and
+    // the indexes of the extracts it needs are never evicted by the job.
+    impl_->waiting.fetch_add(1);
+    {
+        std::lock_guard sl(impl_->state_mu);
+        impl_->waiting_ids.clear();
+    }
+    if (key.level == 2) {
+        std::set<std::string> ids;
+        for (const auto i : impl_->choose_set(key)) ids.insert(impl_->extracts[i].id);
+        std::lock_guard sl(impl_->state_mu);
+        impl_->waiting_ids = std::move(ids);
+    }
     std::lock_guard lock(impl_->mu);
-    return impl_->acquire(key, now);
+    impl_->waiting.fetch_sub(1);
+    auto r = impl_->acquire(key, now);
+    {
+        std::lock_guard sl(impl_->state_mu);
+        impl_->waiting_ids.clear();
+    }
+    return r;
 }
+
+void OsmAcquirer::set_interest_point(const TileKey& key, std::int64_t now) { impl_->set_interest_point(key, now); }
+void OsmAcquirer::wait_background() { impl_->wait_background(); }
 
 std::vector<std::string> OsmAcquirer::extracts_for(const TileKey& key) const {
     std::vector<std::string> out;

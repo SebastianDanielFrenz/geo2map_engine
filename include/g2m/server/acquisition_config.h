@@ -43,7 +43,7 @@ struct SourceLimits {
     std::int64_t index_spill_buffer_bytes = 0;    // stage 1: partition spill buffers (all partitions together)
     std::int64_t index_node_cache_bytes = 0;      // node page cache (stage 1 way pass and stage 2)
     std::int64_t index_sort_chunk_bytes = 0;      // stage 1: one partition sorted in memory at a time
-    std::int32_t background_build = 0;            // 1 = build every tile of an extract in the background (default 0: requested tile + ring only)
+    std::int32_t background_build = 0;            // 1 = OsmAcquirer::set_interest_point downloads + indexes (stage 1) the interest key's extract set in the background; tiles are always built on request (key + ring)
     friend bool operator==(const SourceLimits&, const SourceLimits&) = default;
 };
 

@@ -97,6 +97,15 @@ public:
     // and leaves no partial index.
     Result<AcquireOutcome> acquire(const TileKey& key, std::int64_t now);
 
+    // A world was opened / an interest point set at `key`: with limits osm.background_build = 1 the extract set of the key
+    // is downloaded and indexed on a background thread (stage 1 only: no ledger row, no tile). The job takes one step
+    // (a download, an index build) at a time and yields to a waiting acquire() before each step; a step in progress is
+    // not cancelled. Status: phase Indexing with detail "background: <stage>". Without the limit: a no-op. A newer call
+    // replaces a pending (not yet started) one.
+    void set_interest_point(const TileKey& key, std::int64_t now);
+    // Blocks until the background job has nothing pending or running (tests, orderly shutdown).
+    void wait_background();
+
     // The extract ids acquire() would use for `key`, smallest first; empty if none covers it. No request.
     std::vector<std::string> extracts_for(const TileKey& key) const;
 
