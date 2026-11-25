@@ -627,13 +627,31 @@ TEST_CASE("osm: the index disk budget deletes the least recently used index; one
                 if (e.is_directory() && e.path().extension() != ".building") ++n;
         return n;
     };
-    // a budget that holds one index (about 13x a tiny PBF; 5.5x on a real extract) but not two
-    rig.cfg.limits.sources["osm"].index_disk_budget_bytes = static_cast<std::int64_t>(14 * rig.pbf.size());
+    // The index size depends on the platform (9x a tiny PBF on Linux, 13x on Windows; 5.5x on a real extract): build the first
+    // with no budget, then set one that holds it but not it plus the estimate (5x PBF) of the second.
+    const auto size_of = [&](const std::filesystem::path& d) {
+        std::uint64_t n = 0;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(d, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+            if (it->is_regular_file(ec)) n += static_cast<std::uint64_t>(it->file_size(ec));
+        return n;
+    };
+    {
+        auto first = rig.acquirer();
+        REQUIRE(first->acquire(kKey, 1900).ok());
+    }
+    const std::uint64_t first_bytes = size_of(root);
+    REQUIRE(first_bytes > 0);
+    CHECK(count_indexes() == 1);
+    // (the second index is estimated from the first's size ratio; the budget must also force the reverse eviction below)
+    const double p1 = static_cast<double>(rig.pbf.size()), p2 = static_cast<double>(read_text(other_path).size());
+    const double second_bytes = static_cast<double>(first_bytes) * p2 / p1;
+    rig.cfg.limits.sources["osm"].index_disk_budget_bytes = static_cast<std::int64_t>(std::min(static_cast<double>(first_bytes) + 5 * p2, second_bytes + 5 * p1) - 1);
     auto a = rig.acquirer();
     auto r1 = a->acquire(kKey, 2000);
     INFO(std::string(r1.ok() ? "" : r1.error().message));
     REQUIRE(r1.ok());
-    CHECK(*r1 == AcquireOutcome::Imported);
+    CHECK((*r1 == AcquireOutcome::Imported || *r1 == AcquireOutcome::AlreadyPresent));
     CHECK(count_indexes() == 1);
     const TileKey second{kZone, 2, 363, 5430};   // 372 km east of nothing: inside second_test (365..385 km easting)
     REQUIRE(a->extracts_for(second) == std::vector<std::string>{"second_test"});

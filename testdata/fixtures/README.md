@@ -119,6 +119,17 @@ bytes, SHA-256 `b9e460b72d896c4ea95e4bbba8c87489d9f01b30a99761cc6ea7a2ae194b3e48
 - **Size**: 142 bytes.
 - **SHA-256**: `3431f2e25aefc19947999dd657949947441e47e432a8da664befe4a372a53f22`
 
+## osm/merge_a.osm.pbf, osm/merge_b.osm.pbf
+
+- **Source**: hand-built, not cut from real data - `g2m_fixture_cut write-merge-pair --out-a osm/merge_a.osm.pbf --out-b osm/merge_b.osm.pbf`
+  (`tests/support/fixture_cut/main.cpp`, acquisition item 8.4): two tiny valid PBF files (osmium's own writer, `add_metadata=false`,
+  generator `"g2m_fixture_cut"`) whose objects CONFLICT on purpose: node 100 differs in position and tags, node 101 in tags, way 10 in
+  tags, relation 50 has the longer member list in b, relation 51 is a tie. Coordinates are arbitrary, inside Hessen's utm32n zone.
+- **Purpose**: gate (e) of the OSM index (`tests/unit/test_osm_index_tiles.cpp`): a two-extract merge by priority equals
+  merge-then-clip.
+- **Sizes / SHA-256**: merge_a 376 bytes `12591583561cdd97c4ee7e02736af363fb7fc5db1a1b7d3458db15c83aa2b227`; merge_b 388 bytes
+  `989c8fb5c6d9cdf76c6e4f71acf6f8e582c0aa0f349066a5b7aa4d4debfb5ca8`.
+
 ## dgm1/PKT_fixture.zip
 
 - **Source**: Hessen DGM1 (1 m digital terrain model), staged read-only at
