@@ -1236,6 +1236,7 @@ struct LaneProfileSolver::Impl {
         double push_coarse = 0, push_loc = 0;          // census: the overlap part at those two stations (the ramp-out start)
         double g_max = 0, fo_end = 0, fp_end = 0, fp_v = 0;   // census (ROADS J2), see IntervalNote
         double max_shift = 0;                                 // census (LANDING row), see IntervalNote
+        double brk_deg = 0, brk_at_m = 0, head0_deg = 0;      // census (landing design note), see IntervalNote
         int ramp_o = -1, ramp_p = -1;                         // census (ROADS S2), see IntervalNote
         int cap_o = 0, cap_p = 0;                             // census (ROADS S3), see IntervalNote
         std::vector<ComponentProfile::SharedStretch> stretches;
@@ -1576,6 +1577,17 @@ struct LaneProfileSolver::Impl {
         if (!Fo.knots.empty()) out.fo_end = Fo.knots.back().s_m;
         if (!Fp.knots.empty()) out.fp_end = Fp.knots.back().s_m;
         if (Fp.knots.size() >= 2) out.fp_v = Fp.knots[Fp.knots.size() - 2].v_m;
+        {   // census only (ROADS landing design note): heading of the resulting centre against the reference, largest 2 m change
+            constexpr double kDeg = 180.0 / 3.14159265358979323846, kStep = 0.25;
+            const auto n = static_cast<std::int64_t>(std::ceil((std::max(out.fo_end, out.fp_end) + 2.0) / kStep));
+            const auto head = [&](double dd) { return det::atan((Fo.knots.empty() ? 0.0 : Fo.slope(dd)) + (Fp.knots.empty() ? 0.0 : Fp.slope(dd))) * kDeg; };
+            out.head0_deg = head(0.0);
+            for (std::int64_t i = 0; i + 8 <= n; ++i) {
+                const double a = static_cast<double>(i) * kStep;
+                const double b = std::abs(head(a + 2.0) - head(a));
+                if (b > out.brk_deg) { out.brk_deg = b; out.brk_at_m = a; }
+            }
+        }
         if (d_last >= 0) { out.d_lo = std::max(0.0, d_first - step); out.d_hi = d_last_loc; }
         // distribute onto the legs
         // ROADS ruling S3 (2026-11-23): a ramp-out never crosses a node of degree >= 3. It ends at the first such node inside it
@@ -2132,6 +2144,7 @@ struct LaneProfileSolver::Impl {
             nt.d_last_coarse = o.d_last_coarse; nt.d_last_loc = o.d_last_loc; nt.push_coarse = o.push_coarse; nt.push_loc = o.push_loc;
             nt.g_max = o.g_max; nt.fo_end = o.fo_end; nt.fp_end = o.fp_end; nt.fp_v = o.fp_v;
             nt.max_shift = o.max_shift;
+            nt.brk_deg = o.brk_deg; nt.brk_at_m = o.brk_at_m; nt.head0_deg = o.head0_deg;
             nt.ramp_o = o.ramp_o; nt.ramp_p = o.ramp_p;
             nt.cap_o = o.cap_o; nt.cap_p = o.cap_p;
             if (o.angle && !o.junction) angle = true;   // ROADS ruling P1: never for a junction interval

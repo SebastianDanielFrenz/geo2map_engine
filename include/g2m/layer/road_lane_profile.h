@@ -307,6 +307,10 @@ struct ComponentProfile {
         double g_max = 0, fo_end = 0, fp_end = 0, fp_v = 0;
         // census only (ROADS LANDING row): the largest |target| (overlap part + d_p part) over the nose_step_m samples
         double max_shift = 0;
+        // census only (ROADS landing design note): the centre's heading relative to the secondary's reference, atan((Fo + Fp)'),
+        // sampled every 0.25 m from the node to 2 m past the later ramp-out end; brk_deg the largest change over any 2 m, at brk_at_m
+        // (window start), and the relative heading at the node (head0_deg)
+        double brk_deg = 0, brk_at_m = 0, head0_deg = 0;
         // census only (ROADS ruling S2): where the overlap part's (ramp_o) and the d_p part's (ramp_p) ramp-out went when the data
         // reached the chain end: -1 the data stopped before the chain end (or no last leg), 0 not at the chain end, 1 placed on the
         // same way beyond the chain stop, 2 the way ends at the stop at a node of degree >= 3 (dropped, as before), 3 the way ends at

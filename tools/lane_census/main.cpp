@@ -1748,7 +1748,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                  fallback_components, std::chrono::duration<double>(Clock::now() - t_start).count());
     // ROADS 2026-11-25 (fork-landing finding): every rule-3 landing - its largest shift, the return length (node to where both ramp-outs
     // end), rate = shift / return length against the class rate, the clamped flag. Report only, no gate.
-    struct LandingRow { std::int64_t comp, node, way; std::string cls; bool fork; double shift, ret, rate, class_rate, need; bool clamped; double need_len, way_len; };
+    struct LandingRow { std::int64_t comp, node, way; std::string cls; bool fork; double shift, ret, rate, class_rate, need; bool clamped; double need_len, way_len; double fork_deg, brk_deg, brk_at, head0, dlast; };
     std::vector<LandingRow> landing_rows;
     const MergedProfiles mp = solve_components(solver, plan, lane_rules.surface_rules(), lane_rules.profile_rules());
     const auto way_length = [&](std::int64_t id) {
@@ -1778,13 +1778,15 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                 const std::string cls = it != merged->ways.end() && it->osm_id == nt.secondary_way ? tag_of(*it, "highway") : "?";
                 const double ret = std::max(nt.fo_end, nt.fp_end);
                 landing_rows.push_back({mp.components[i].id, nt.node_id, nt.secondary_way, cls, fork, nt.max_shift, ret, ret > 0 ? nt.max_shift / ret : 0.0,
-                                        nt.class_rate, nt.need_rate, nt.clamped, nt.class_rate > 0 ? nt.max_shift / nt.class_rate : 0.0, way_length(nt.secondary_way)});
+                                        nt.class_rate, nt.need_rate, nt.clamped, nt.class_rate > 0 ? nt.max_shift / nt.class_rate : 0.0, way_length(nt.secondary_way),
+                                        nt.cos_node_valid ? det::acos(std::clamp(nt.cos_node, -1.0, 1.0)) * 180.0 / 3.14159265358979323846 : -1.0,
+                                        nt.brk_deg, nt.brk_at_m, nt.head0_deg, nt.d_last_loc});
             }
         }
         for (const auto& r : landing_rows)
-            std::printf("LANDING %lld %lld %lld %s %s shift %.3f return %.2f rate %.4f class_rate %.4f need_rate %.4f clamped %d class_return %.1f way_length %.1f\n",
+            std::printf("LANDING %lld %lld %lld %s %s shift %.3f return %.2f rate %.4f class_rate %.4f need_rate %.4f clamped %d class_return %.1f way_length %.1f fork_deg %.2f head0_deg %.2f brk_deg %.2f brk_at %.2f d_last %.2f\n",
                         static_cast<long long>(r.comp), static_cast<long long>(r.node), static_cast<long long>(r.way), r.cls.c_str(), r.fork ? "fork" : "merge",
-                        r.shift, r.ret, r.rate, r.class_rate, r.need, r.clamped ? 1 : 0, r.need_len, r.way_len);
+                        r.shift, r.ret, r.rate, r.class_rate, r.need, r.clamped ? 1 : 0, r.need_len, r.way_len, r.fork_deg, r.head0, r.brk_deg, r.brk_at, r.dlast);
     }
 
 
@@ -2297,6 +2299,18 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
             if (r.way == 105260802)
                 std::printf("GSUM landing_case %lld node %lld shift %.3f class_return %.1f way_length %.1f\n", static_cast<long long>(r.way),
                             static_cast<long long>(r.node), r.shift, r.need_len, r.way_len);
+        {   // ROADS landing design note: fork angle and the resulting centre's largest 2 m heading change, by class (bins in degrees)
+            const auto bin = [](double v) { return v < 0 ? 4 : v <= 3 ? 0 : v <= 10 ? 1 : v <= 20 ? 2 : 3; };
+            std::map<std::string, std::array<std::array<std::size_t, 5>, 2>> h;
+            for (const auto& r : landing_rows) {
+                auto& e = h[(r.fork ? "fork." : "merge.") + r.cls];
+                ++e[0][bin(r.fork_deg)];
+                ++e[1][bin(r.brk_deg)];
+            }
+            for (const auto& [k, e] : h)
+                std::printf("GSUM landing_angle.%s fork_deg le3 %zu 3-10 %zu 10-20 %zu gt20 %zu invalid %zu | brk2m_deg le3 %zu 3-10 %zu 10-20 %zu gt20 %zu\n",
+                            k.c_str(), e[0][0], e[0][1], e[0][2], e[0][3], e[0][4], e[1][0], e[1][1], e[1][2], e[1][3]);
+        }
     }
     std::printf("GSUM served_entries_compared %zu\nGSUM served_inner_entries_compared %zu\nGSUM served_samples %zu\n", entries_compared, inner_compared, samples);
     std::printf("GSUM served_max_mm %.4f\nGSUM served_samples_over_0.5mm %zu\nGSUM served_inner_max_mm %.4f\nGSUM served_inner_samples_over_0.5mm %zu\n",
