@@ -134,7 +134,7 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
         const auto mm = [&](double poly_m) { return std::clamp<std::int64_t>(std::llround(poly_m * scale * 1000.0), 0, len_mm); };
         sw.split_mm = mm(gap0 + 0.5 * (gap1 - gap0));
         const std::int64_t g0 = mm(std::min(gap0, gap1)), g1 = mm(std::max(gap0, gap1));
-        SplitDisagreement dis; dis.way_id = way_id;
+        SplitDisagreement dis; dis.way_id = way_id; dis.gap_from_mm = g0; dis.gap_to_mm = g1;
         std::size_t ia = 0, ib = 0;
         while (ia < a->boundaries.size() || ib < b->boundaries.size()) {
             if (ia == a->boundaries.size() || ib == b->boundaries.size() || a->boundaries[ia].boundary != b->boundaries[ib].boundary)
@@ -157,7 +157,17 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
                 const std::int64_t f = std::max({x.from_mm, y.from_mm, g0}), t = std::min({x.to_mm, y.to_mm, g1});
                 if (t > f) differ += t - f;
             }
-            if (differ > 0) { ++dis.boundaries; dis.length_mm += differ; }
+            if (differ > 0) {
+                ++dis.boundaries; dis.length_mm += differ;
+                SplitBoundaryDetail d; d.boundary = bm.boundary; d.length_mm = differ;
+                const auto kinds_in_gap = [&](const std::vector<MarkingRun>& runs, std::vector<MarkingKind>& out_kinds) {
+                    for (const auto& r : runs)
+                        if (std::min(r.to_mm, g1) > std::max(r.from_mm, g0) && (out_kinds.empty() || out_kinds.back() != r.kind))
+                            out_kinds.push_back(r.kind);
+                };
+                kinds_in_gap(ra, d.start_kinds); kinds_in_gap(rb, d.end_kinds);
+                dis.detail.push_back(std::move(d));
+            }
             sw.boundaries.push_back(std::move(bm));
         }
         if (dis.length_mm > 0) out.split_disagreements.push_back(dis);

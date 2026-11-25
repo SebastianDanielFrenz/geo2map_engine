@@ -58,6 +58,9 @@
 //      components; its marking runs switch from the start side's classification to the end side's at the split; a disagreement is
 //      the length inside the anchor gap where the two sides classify a boundary differently; gate: 0)
 //      MKSPLITC highway ways metres   (by class)   MKSPLITX way highway boundaries metres   (the three worst ways)
+//      MKSPLITS shifted_edge_ways N max_m X kind_change_ways N metres Y   (a boundary whose two sides give the same kind sequence
+//      inside the anchor gap only shifts a run edge; any other boundary is a kind change)
+//      MKSPLITD way highway boundary metres gap_m shifted|kinds start_kinds/end_kinds   (every differing boundary)
 //   --geom-out also writes M way boundary from_m to_m kind (the views colour the boundary between the two stations)
 //   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length free_ov shared_pair (V2)
 //      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
@@ -1350,6 +1353,23 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             auto worst = served->split_disagreements;
             std::sort(worst.begin(), worst.end(), [](const SplitDisagreement& a, const SplitDisagreement& b) {
                 return a.length_mm != b.length_mm ? a.length_mm > b.length_mm : a.way_id < b.way_id; });
+            std::size_t shifted_ways = 0, change_ways = 0; std::int64_t shifted_max = 0, change_mm = 0;
+            const auto kinds = [](const std::vector<MarkingKind>& ks) {
+                std::string s; for (const auto k : ks) { if (!s.empty()) s += ','; s += marking_kind_name(k); } return s.empty() ? std::string("-") : s; };
+            for (const auto& d : served->split_disagreements) {
+                bool change = false;
+                for (const auto& b : d.detail) {
+                    if (b.shifted_edge()) shifted_max = std::max(shifted_max, b.length_mm); else { change = true; change_mm += b.length_mm; }
+                    const auto* w = way_at(d.way_id);
+                    std::printf("MKSPLITD %lld %s %u %.3f %.3f %s %s/%s\n", static_cast<long long>(d.way_id), w ? tag_of(*w, "highway").c_str() : "?",
+                                static_cast<unsigned>(b.boundary), static_cast<double>(b.length_mm) / 1000.0,
+                                static_cast<double>(d.gap_to_mm - d.gap_from_mm) / 1000.0, b.shifted_edge() ? "shifted" : "kinds",
+                                kinds(b.start_kinds).c_str(), kinds(b.end_kinds).c_str());
+                }
+                ++(change ? change_ways : shifted_ways);
+            }
+            std::printf("MKSPLITS shifted_edge_ways %zu max_m %.3f kind_change_ways %zu metres %.3f\n", shifted_ways,
+                        static_cast<double>(shifted_max) / 1000.0, change_ways, static_cast<double>(change_mm) / 1000.0);
             for (std::size_t i = 0; i < worst.size() && i < 3; ++i) {
                 const auto* w = way_at(worst[i].way_id);
                 std::printf("MKSPLITX %lld %s %u %.3f\n", static_cast<long long>(worst[i].way_id), w ? tag_of(*w, "highway").c_str() : "?",

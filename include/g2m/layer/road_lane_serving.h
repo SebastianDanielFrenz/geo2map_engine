@@ -54,10 +54,20 @@ struct ServedLaneWay {
 };
 // A way served from two components whose marking classifications differ inside the anchor gap (census row, ROADS ruling D2: 0
 // expected). length_mm sums the differing stretches over every boundary.
+// One boundary of a split disagreement: the kinds each side gives inside the anchor gap [gap_from_mm, gap_to_mm] (adjacent equal
+// kinds merged). Equal sequences mean the two sides only place a run edge at different stations (a shifted edge).
+struct SplitBoundaryDetail {
+    std::uint16_t boundary = 0;
+    std::int64_t length_mm = 0;                  // differing length on this boundary
+    std::vector<MarkingKind> start_kinds, end_kinds;
+    bool shifted_edge() const noexcept { return start_kinds == end_kinds; }
+};
 struct SplitDisagreement {
     std::int64_t way_id = 0;
     std::uint16_t boundaries = 0;   // boundaries with a difference
     std::int64_t length_mm = 0;
+    std::int64_t gap_from_mm = 0, gap_to_mm = 0;
+    std::vector<SplitBoundaryDetail> detail;   // one entry per differing boundary
 };
 struct ServedLaneSurfaces {
     std::vector<LaneComponentRecord> components;              // every component of the final partition, ascending id
