@@ -552,8 +552,13 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
     if (!out) return out.error();
     out->chord_bound_relaxed = relaxed;
     out->requested_min_radius_m = radius;
-    out->fitted_min_radius_m = fitted_radius;
-    out->curvature_exception = fitted_radius < radius;
+    // A join transition (hard corridor only) may bend below the class radius down to the 1 m floor (ROADS ruling 2026-11-25): the
+    // certified bound covers it, so every piece stays within 1 / fitted_min_radius_m (the roads.geom validator's invariant).
+    double certified = fitted_radius;
+    for (const auto& end : out->join_end)
+        if (end.transition_radius_m > 0) certified = std::min(certified, std::max(1.0, end.transition_radius_m));
+    out->fitted_min_radius_m = certified;
+    out->curvature_exception = certified < radius;
     out->anchors = {{wi->node_ids[stretch.start_ref], 0}, {wi->node_ids[stretch.end_ref], out->length_m}};
     return out;
 }

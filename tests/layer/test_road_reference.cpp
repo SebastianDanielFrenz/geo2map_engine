@@ -341,6 +341,15 @@ TEST_CASE("Frame join headings: a small join break below the class radius is kep
             CHECK(f20->join_end[1].transition_radius_m < limits.min_radius_m);
             CHECK(f21->join_end[0].transition_length_m > 0);
             CHECK(f21->join_end[0].transition_radius_m >= 1.0 - 1e-9);
+            // the certified bound covers the transition (R5 gate run: the roads.geom validator rejected the uncovered arc)
+            for (const auto* f : {&*f20, &*f21}) {
+                CHECK(f->curvature_exception);
+                CHECK(f->fitted_min_radius_m < f->requested_min_radius_m);
+                for (const auto& s : f->segments) {
+                    const auto& c = s.curve;
+                    CHECK(std::max(std::abs(c.curvature0), std::abs(c.curvature0 + c.curvature_rate * c.length)) <= 1 / f->fitted_min_radius_m + 1e-7);
+                }
+            }
         }
     }
 }
