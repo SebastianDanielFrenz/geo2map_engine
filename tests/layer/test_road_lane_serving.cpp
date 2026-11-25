@@ -219,6 +219,54 @@ TEST_CASE("SV2 a solved way's entries are its whole-way solve cut at the stretch
     CHECK(*again == *body);
 }
 
+TEST_CASE("E8 the consumer API on a kind-1 entry is the solver's served_boundaries, read from the record alone", "[layer][roads][lane_surface]") {
+    const auto g = fork_graph();
+    const auto tile = build(g, true); REQUIRE(tile);
+    const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+    const auto served = solve_lane_surfaces(*b, builtin_road_rules_de()); REQUIRE(served);
+    // the reference: the solver's own served_boundaries over the same plan
+    const auto& rr = builtin_road_rules_de();
+    const auto plan = plan_road_surfaces(*b, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    LaneProfileSolver solver(*b, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), builtin_lane_profile_rules_de(), plan);
+    std::size_t kind1 = 0, opened = 0;
+    double worst = 0, worst_api = 0, blind = 0;
+    for (std::size_t i = 0; i < tile->entries.size(); ++i) {
+        const auto& e = tile->entries[i];
+        const auto& rec = tile->lane_surfaces.entries[i];
+        if (!rec) continue;
+        const auto* sw = served->find(e.way_id); REQUIRE(sw);
+        REQUIRE(e.cross_section); REQUIRE(e.profile);
+        ++kind1;
+        if (!rec->open.empty()) ++opened;
+        double cut = 0;
+        for (std::size_t j = 0; j < i; ++j) if (tile->entries[j].way_id == e.way_id) cut += tile->entries[j].profile->reference.length_m;
+        const auto& xs = *e.cross_section;
+        const std::size_t n = xs.bands.size();
+        const auto ev = lane_surface_eval(*rec);
+        auto shut = ev; shut.open.clear();   // the recorded sabotage: open sides ignored
+        std::vector<double> got(n + 1), want(n + 1), closed(n + 1);
+        CAPTURE(e.way_id, cut);
+        for (double s = 0; s <= e.profile->reference.length_m; s += 0.25) {
+            REQUIRE(lane_surface_boundaries(xs, ev, s, got));
+            REQUIRE(solver.served_boundaries(e.way_id, &sw->profile, sw->closed, s + cut, want));
+            REQUIRE(lane_surface_boundaries(xs, shut, s, closed));
+            for (std::size_t k = 0; k <= n; ++k) {
+                worst = std::max(worst, std::abs(got[k] - want[k]));
+                blind = std::max(blind, std::abs(closed[k] - want[k]));
+            }
+            // the consumer API reads the same boundaries
+            const auto f = carve_footprint(xs, s, &ev);
+            worst_api = std::max({worst_api, std::abs(f.outer_left - got[0]), std::abs(f.outer_right - got[n])});
+        }
+    }
+    CAPTURE(worst, worst_api, blind);
+    CHECK(kind1 >= 4);
+    CHECK(opened >= 1);
+    CHECK(worst <= 0.0015);      // the mm grid of the record (stations, values, open ends)
+    CHECK(worst_api == 0.0);
+    CHECK(blind > 0.5);          // without the open sides the facing bands stand: the test sees them
+}
+
 TEST_CASE("E7 the same way from two tiles gives identical bytes: the ring walk fetches the component's far tile", "[layer][roads][lane_surface]") {
     const auto world = rejoin_graph();
     const TileKey t0{zone, 2, 0, 0}, t1{zone, 2, 1, 0}, t2{zone, 2, 2, 0};

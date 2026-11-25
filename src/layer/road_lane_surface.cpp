@@ -126,10 +126,12 @@ Result<void> validate_lane_surface_section(const LaneSurfaceSection& section, st
         if (auto r = check_parts(rec.offset, sh.length_mm, L); !r) return r;
         if (rec.width.size() != sh.bands) return bad("width band count");
         for (const auto& w : rec.width) if (auto r = check_parts(w, sh.length_mm, L); !r) return r;
+        if (rec.edge_band_mm < 0 || rec.edge_band_mm > L.max_length_mm || !on_grid(rec.edge_band_mm, L.station_step_mm)) return bad("edge band");
+        if (rec.open.empty() && rec.edge_band_mm != 0) return bad("edge band without an open interval");
         if (rec.open.size() > static_cast<std::size_t>(L.max_open)) return bad("open count");
         for (std::size_t i = 0; i < rec.open.size(); ++i) {
             const auto& o = rec.open[i];
-            if (o.from_mm < 0 || o.from_mm >= o.to_mm || o.to_mm > sh.length_mm) return bad("open interval");
+            if (o.from_mm < -rec.edge_band_mm || o.from_mm >= o.to_mm || o.to_mm > sh.length_mm + rec.edge_band_mm) return bad("open interval");
             if (!on_grid(o.from_mm, L.station_step_mm) || !on_grid(o.to_mm, L.station_step_mm)) return bad("open interval off the grid");
             if (o.nodes.empty() || o.nodes.size() > static_cast<std::size_t>(L.max_open_nodes)) return bad("open nodes");
             for (std::size_t j = 1; j < o.nodes.size(); ++j) if (o.nodes[j] <= o.nodes[j - 1]) return bad("open node order");
@@ -180,11 +182,12 @@ Result<std::vector<std::uint8_t>> encode_lane_surface_section(const LaneSurfaceS
         w.u8(1);
         w.varint(e->components.size());
         for (const auto c : e->components) w.svarint(c);
+        w.varint(static_cast<std::uint64_t>(e->edge_band_mm));
         write_parts(w, e->offset);
         for (const auto& band : e->width) write_parts(w, band);
         w.varint(e->open.size());
         for (const auto& o : e->open) {
-            w.u8(o.left ? 1 : 0); w.varint(static_cast<std::uint64_t>(o.from_mm)); w.varint(static_cast<std::uint64_t>(o.to_mm - o.from_mm));
+            w.u8(o.left ? 1 : 0); w.svarint(o.from_mm); w.varint(static_cast<std::uint64_t>(o.to_mm - o.from_mm));
             w.varint(o.nodes.size()); for (const auto n : o.nodes) w.svarint(n);
         }
         w.varint(e->boundaries.size());
@@ -223,13 +226,17 @@ Result<LaneSurfaceSection> decode_lane_surface_section(std::span<const std::uint
         if (!r.ok() || nc == 0 || nc > static_cast<std::uint64_t>(L.max_record_components)) return bad("record component count");
         for (std::uint64_t i = 0; i < nc; ++i) rec.components.push_back(r.svarint());
         if (!r.ok()) return bad("record components");
+        const auto edge = r.varint(); if (!r.ok() || edge > static_cast<std::uint64_t>(L.max_length_mm)) return bad("edge band");
+        rec.edge_band_mm = static_cast<std::int64_t>(edge);
         if (!read_parts(r, rec.offset, L)) return bad("offset parts");
         rec.width.resize(shapes[e].bands);
         for (auto& band : rec.width) if (!read_parts(r, band, L)) return bad("width parts");
         const auto open = r.varint(); if (!r.ok() || open > static_cast<std::uint64_t>(L.max_open)) return bad("open count");
         for (std::uint64_t i = 0; i < open; ++i) {
             LaneOpenRecord o; const auto side = r.u8(); if (!r.ok() || side > 1) return bad("open side");
-            o.left = side == 1; o.from_mm = static_cast<std::int64_t>(r.varint()); o.to_mm = o.from_mm + static_cast<std::int64_t>(r.varint());
+            o.left = side == 1; o.from_mm = r.svarint();
+            const auto span = r.varint(); if (!r.ok() || span > static_cast<std::uint64_t>(L.max_length_mm)) return bad("open interval");
+            o.to_mm = o.from_mm + static_cast<std::int64_t>(span);
             const auto nodes = r.varint(); if (!r.ok() || nodes > static_cast<std::uint64_t>(L.max_open_nodes)) return bad("open nodes");
             for (std::uint64_t j = 0; j < nodes; ++j) o.nodes.push_back(r.svarint());
             rec.open.push_back(std::move(o));
@@ -270,6 +277,69 @@ KnotFunction lane_part_function(const LanePartRecord& part) {
         f.knots.push_back({static_cast<double>(k.s_mm) / 1000.0, static_cast<double>(k.v_mm) / 1000.0,
                            part.kind == KnotKind::Hermite ? static_cast<double>(k.d_nm_per_m) / 1e9 : 0.0});
     return f;
+}
+LaneSurfaceEval lane_surface_eval(const LaneSurfaceRecord& record) {
+    LaneSurfaceEval e;
+    for (const auto& p : record.offset) e.offset.push_back(lane_part_function(p));
+    for (const auto& band : record.width) {
+        auto& fs = e.width.emplace_back();
+        for (const auto& p : band) fs.push_back(lane_part_function(p));
+    }
+    for (const auto& o : record.open) e.open.push_back({o.left, static_cast<double>(o.from_mm) / 1000.0, static_cast<double>(o.to_mm) / 1000.0});
+    e.edge_band_m = static_cast<double>(record.edge_band_mm) / 1000.0;
+    return e;
+}
+// The same arithmetic as WayProfile::boundaries_at (the free widths plus the width parts, the anchor placed at the offset) and
+// LaneProfileSolver::served_boundaries (the facing non-counted bands scaled by the smooth step of the distance to the nearest open
+// interval of that side over the edge band), read from the record.
+bool lane_surface_boundaries(const RoadCrossSection& xs, const LaneSurfaceEval& lane, double s, std::span<double> out) noexcept {
+    const std::size_t n = xs.bands.size();
+    if (out.size() != n + 1 || n == 0 || xs.anchor.band >= n || lane.width.size() != n) return false;
+    const auto width = [&](std::size_t band) {
+        double w = static_cast<double>(xs.bands[band].width_mm) / 1000.0;
+        for (const auto& f : lane.width[band]) w += f.at(s);
+        return std::max(0.0, w);
+    };
+    const std::size_t a = xs.anchor.band;
+    const double wa = width(a);
+    double t = 0.0;
+    for (const auto& f : lane.offset) t += f.at(s);
+    double left = t;
+    if (xs.anchor.edge == AnchorEdge::Centre) left = t + wa / 2.0;
+    else if (xs.anchor.edge == AnchorEdge::Right) left = t + wa;
+    out[a] = left;
+    out[a + 1] = left - wa;
+    for (std::size_t i = a; i-- > 0;) out[i] = out[i + 1] + width(i);
+    for (std::size_t i = a + 1; i < n; ++i) out[i + 1] = out[i] - width(i);
+    if (lane.open.empty()) return true;
+    bool has_driving = false;
+    std::size_t first = 0, last = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& bd = xs.bands[i];
+        if (!bd.counted || bd.kind == LaneKind::Parking) continue;
+        if (!has_driving) first = i;
+        last = i; has_driving = true;
+    }
+    if (!has_driving) return true;
+    const double edge = lane.edge_band_m;
+    double ml = 1.0, mr = 1.0;
+    for (const auto& o : lane.open) {
+        const double dist = s < o.from_m ? o.from_m - s : (s > o.to_m ? s - o.to_m : 0.0);
+        double m = 1.0;
+        if (dist <= 0.0) m = 0.0;
+        else if (edge > 0.0 && dist < edge) { const double x = dist / edge; m = x * x * (3.0 - 2.0 * x); }
+        double& side = o.left ? ml : mr;
+        side = std::min(side, m);
+    }
+    if (ml < 1.0) {
+        double po = out[first];
+        for (std::size_t k = first; k-- > 0;) { const double o = out[k]; out[k] = out[k + 1] + ml * (o - po); po = o; }
+    }
+    if (mr < 1.0) {
+        double po = out[last + 1];
+        for (std::size_t k = last + 2; k < out.size(); ++k) { const double o = out[k]; out[k] = out[k - 1] + mr * (o - po); po = o; }
+    }
+    return true;
 }
 LanePartRecord lane_part_record(const ProfilePart& part, const LaneSurfaceLimits& L) {
     LanePartRecord r; r.kind = part.f.kind; r.rule = part.rule; r.taper = part.taper; r.node_id = part.node_id;

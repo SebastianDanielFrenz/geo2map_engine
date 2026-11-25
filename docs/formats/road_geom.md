@@ -250,10 +250,13 @@ Layout:
     - `varint component_count`, then that many `svarint` component ids, in way
       direction (the component holding the way's start side first), never
       sorted by id;
+    - `varint edge_band_mm`: the way class's `taper.edge_band_m` (R5 D3): outside an open
+      interval the facing non-counted bands ramp back in over this length; 0 when the record
+      has no open interval;
     - the offset parts;
     - the width parts of each band of the entry's section-3 cross-section;
     - `varint open_count`, then per open interval: `u8 side` (1 left),
-      `varint from_mm`, `varint length_mm`, `varint node_count`, `svarint`
+      `svarint from_mm`, `varint length_mm`, `varint node_count`, `svarint`
       nodes;
     - `varint boundary_count`, then per interior boundary: `u16 boundary`,
       `varint run_count`, then per run `varint length_mm`, `u8 MarkingKind`.
@@ -282,7 +285,9 @@ Validation (hard errors, `tests/layer/test_road_lane_surface.cpp` LS3, LS6, LS7)
 - Bands: a record has exactly one width function per band, and only an entry
   with a cross-section and a profile may carry one.
 - Open intervals:
-  - at most `max_open` (64), each with 0 <= from < to <= length, ends on the grid;
+  - at most `max_open` (64), each with -edge_band <= from < to <= length + edge_band, ends on the grid: an
+    interval of the way up to one edge band beyond the entry still ramps the entry's facing bands, so it is kept;
+  - edge band in [0, `max_length_mm`], on the grid, and 0 when the record has no open interval;
   - 1..`max_open_nodes` (16) nodes per interval, ascending and unique;
   - ascending by (side, from) and non-overlapping per side.
 - Boundaries:
@@ -298,6 +303,19 @@ Validation (hard errors, `tests/layer/test_road_lane_surface.cpp` LS3, LS6, LS7)
 
 `lane_part_function` evaluates a stored part as the solver's `KnotFunction`, and
 `lane_part_record` converts a solved part.
+
+Consumer evaluation (R5 D3): `lane_surface_eval(record)` builds the record in metres once
+(`LaneSurfaceEval`, allocates); `lane_surface_boundaries(xs, eval, s, out)` (allocation-free) gives
+the entry's band boundaries at station s: section 3's free widths plus the width parts, the anchor
+band placed at the summed offset parts (the arithmetic of `WayProfile::boundaries_at`), then on each
+side with an open interval the non-counted bands outside the outermost counted non-parking band
+scaled by m = smoothstep(distance to the nearest interval of that side / edge band), m = 0 inside
+one (`LaneProfileSolver::served_boundaries`). The consumer API (`carriageway_edges`,
+`driving_lane_edges`, `carve_footprint`, `driving_lanes_at`) takes the evaluator as an optional last
+argument; without it (kind 0, encoding 10) it reads `boundaries_at` as before. Test
+`test_road_lane_serving.cpp` E8: on every kind-1 entry of the fork graph, every 0.25 m, the record
+reproduces the solver within 1.5 mm (the mm grid) and `carve_footprint` equals it exactly; with the
+open intervals dropped (the recorded sabotage) the facing bands stand and differ by more than 0.5 m.
 
 ### A way in two solved components (ROADS ruling D2, 2026-11-25)
 

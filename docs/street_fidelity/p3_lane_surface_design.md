@@ -859,6 +859,13 @@ Evolution of the entry, not a new product:
   fails here), E7b (two solved components: disjoint parts, summed profile, one run across the split, two tiles agree), E7c
   (solved + fallback); test_road_lane_surface.cpp component-count rejections. On synthetic graphs a component's parts are local
   to its junctions, so a far tile did not change tile 0's bytes in any variant tried; the walk is a guarantee by construction.
+- **R5 D3 step 1 (consumer evaluator):** a consumer must reproduce `served_boundaries` from the record alone. Two inputs were
+  missing from the D1 record: the class edge band (the facing bands' ramp length), and open intervals of the way lying just
+  beyond the entry, which still ramp it within one edge band. The record gains `edge_band_mm` (0 without an open interval) and
+  keeps open intervals clipped to [-edge, length + edge] (from now an `svarint`). `lane_surface_eval` / `lane_surface_boundaries`
+  (`road_lane_surface.h`) evaluate it; the consumer API takes the evaluator as an optional argument. Encoding 10 is unchanged
+  (goldens identical). Tests E8 (record vs solver <= 1.5 mm, API exact, sabotage open sides dropped > 0.5 m), LS3 window and
+  edge-band rejections, LS3b round trip of an interval before the entry.
 
 ### 2.8 Known R3 limitations (parked by ROADS, 2026-11-24)
 

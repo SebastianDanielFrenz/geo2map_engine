@@ -163,6 +163,14 @@ TEST_CASE("LS3 section 9 rejects every malformed record", "[layer][roads][lane_s
     rejects("open interval empty", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->open[0].to_mm = s.entries[0]->open[0].from_mm; });
     rejects("open intervals overlap", [](LaneSurfaceSection& s, std::int64_t len) { s.entries[0]->open[2].from_mm = 11000; (void)len; });
     rejects("open side order", [](LaneSurfaceSection& s, std::int64_t) { std::swap(s.entries[0]->open[0], s.entries[0]->open[1]); });
+    rejects("open interval before the entry without an edge band", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->open[0].from_mm = -1000; });
+    rejects("open interval beyond the entry without an edge band", [](LaneSurfaceSection& s, std::int64_t len) { s.entries[0]->open[2].to_mm = len + 1000; });
+    rejects("open interval beyond the edge band", [](LaneSurfaceSection& s, std::int64_t) {
+        s.entries[0]->edge_band_mm = 2000; s.entries[0]->open[0].from_mm = -3000; });
+    rejects("edge band without an open interval", [](LaneSurfaceSection& s, std::int64_t) {
+        s.entries[0]->open.clear(); s.entries[0]->edge_band_mm = 2000; });
+    rejects("negative edge band", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->edge_band_mm = -2000; });
+    rejects("edge band too long", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->edge_band_mm = builtin_lane_surface_limits_de().max_length_mm + 1000; });
     rejects("open without node", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->open[0].nodes.clear(); });
     rejects("record of a fallback component", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->components = {3}; });
     rejects("component not listed", [](LaneSurfaceSection& s, std::int64_t) { s.entries[0]->components = {8}; });
@@ -175,6 +183,22 @@ TEST_CASE("LS3 section 9 rejects every malformed record", "[layer][roads][lane_s
     rejects("entry count", [](LaneSurfaceSection& s, std::int64_t) { s.entries.pop_back(); });
     rejects("gore polygon", [](LaneSurfaceSection& s, std::int64_t) { s.gores[0].polygon.pop_back(); });
     rejects("gore order", [](LaneSurfaceSection& s, std::int64_t) { std::swap(s.gores[0], s.gores[1]); });
+}
+
+TEST_CASE("LS3b an open interval up to one edge band beyond the entry round trips", "[layer][roads][lane_surface]") {
+    auto tile = base_tile(); tile.encoding = kRoadGeomEncodingLaneSurfaces;
+    auto s = section_for(tile);
+    const auto len = lane_surface_shapes(tile)[0].length_mm;
+    s.entries[0]->edge_band_mm = 2000;
+    s.entries[0]->open[0].from_mm = -2000;          // a neighbouring entry's interval ramping into this one
+    s.entries[0]->open[2].to_mm = len + 1000;
+    tile.lane_surfaces = s;
+    const auto body = encode_road_geom(tile); REQUIRE(body);
+    const auto back = decode_road_geom(*body); REQUIRE(back);
+    CHECK(back->lane_surfaces == s);
+    const auto ev = lane_surface_eval(*back->lane_surfaces.entries[0]);
+    CHECK(ev.edge_band_m == 2.0);
+    CHECK(ev.open[0].from_m == -2.0);
 }
 
 TEST_CASE("LS4 encodings 10 and below carry no lane surfaces and are written as before", "[layer][roads][lane_surface]") {

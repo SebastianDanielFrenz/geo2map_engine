@@ -46,6 +46,8 @@ struct ServedLaneWay {
     std::vector<std::int64_t> components;     // the solved components, in way direction: the one nearer the way's start first
     WayProfile profile;                       // stations along the solver's whole-way fit
     std::vector<OpenInterval> open;           // LaneProfileSolver::served_open: reference stations, junction-only intervals dropped
+    std::vector<std::int64_t> closed;         // the junction nodes `open` was taken with (both components' with two), ascending
+    double edge_band_m = 0;                   // LaneProfileSolver::edge_band_m: the facing bands' ramp outside an open interval
     std::vector<BoundaryMarkings> boundaries; // ascending boundary; runs tile [0, round(profile.length_m)] in mm
     // Two components: the marking split in mm along the fit. Each component classifies the whole way; the start side's runs serve
     // [0, split_mm], the end side's [split_mm, length]. The split is the middle of the anchor gap, start.claim + (L - start.claim -

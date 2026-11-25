@@ -97,6 +97,7 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
             auto& p = pieces[lo];
             sw.components = {p.component}; sw.profile = *p.profile;
             sw.open = solver.served_open(way_id, p.closed);
+            sw.closed = p.closed; sw.edge_band_m = solver.edge_band_m(way_id);
             sw.boundaries = std::move(p.boundaries);
             out.ways.push_back(std::move(sw)); lo = hi; continue;
         }
@@ -125,6 +126,7 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
         closed.insert(closed.end(), b->closed.begin(), b->closed.end());
         std::sort(closed.begin(), closed.end()); closed.erase(std::unique(closed.begin(), closed.end()), closed.end());
         sw.open = solver.served_open(way_id, closed);
+        sw.closed = closed; sw.edge_band_m = solver.edge_band_m(way_id);
         // the marking split: the middle of the anchor gap
         const auto sp = std::lower_bound(plan.ways.begin(), plan.ways.end(), way_id, [](const SurfaceWay& w, std::int64_t id) { return w.way_id < id; });
         if (sp == plan.ways.end() || sp->way_id != way_id || !(sp->length_m > 0.0)) return bad("way " + std::to_string(way_id) + " not planned");
@@ -191,12 +193,16 @@ Result<LaneSurfaceRecord> lane_surface_record(const ServedLaneWay& way, double c
     for (const auto& band : way.profile.width) r.width.push_back(cut_parts(band, cut_m, length_m, L));
     const auto q = [](double metres, std::int64_t step) { return std::llround(metres * 1000.0 / static_cast<double>(step)) * step; };
     const std::int64_t len_mm = q(length_m, L.station_step_mm);
+    // the facing bands ramp in over the edge band outside an open interval, so an interval up to one edge band beyond the entry
+    // still shapes it: the window is [-edge, length + edge] (design 2.7, R5 D3)
+    const std::int64_t edge_mm = q(way.edge_band_m, L.station_step_mm);
+    r.edge_band_mm = way.open.empty() ? 0 : edge_mm;
     for (const auto& o : way.open) {
-        const double a = std::max(o.from_m - cut_m, 0.0), b = std::min(o.to_m - cut_m, length_m);
+        const double a = std::max(o.from_m - cut_m, -way.edge_band_m), b = std::min(o.to_m - cut_m, length_m + way.edge_band_m);
         if (!(b > a)) continue;
         LaneOpenRecord rec; rec.left = o.left;
-        rec.from_mm = std::clamp<std::int64_t>(q(a, L.station_step_mm), 0, len_mm);
-        rec.to_mm = std::clamp<std::int64_t>(q(b, L.station_step_mm), 0, len_mm);
+        rec.from_mm = std::clamp<std::int64_t>(q(a, L.station_step_mm), -r.edge_band_mm, len_mm + r.edge_band_mm);
+        rec.to_mm = std::clamp<std::int64_t>(q(b, L.station_step_mm), -r.edge_band_mm, len_mm + r.edge_band_mm);
         if (rec.to_mm <= rec.from_mm) continue;
         rec.nodes = o.nodes;
         // merge with the previous interval of the same side when the mm rounding makes them touch or overlap
