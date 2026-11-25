@@ -557,3 +557,31 @@ TEST_CASE("E7c one solved and one fallback component: the record lists the solve
         for (const auto& w : mp.profiles[i].ways) if (w.way_id == 10) { CHECK(w == sw->profile); ++compared; }
     CHECK(compared == 1);
 }
+
+TEST_CASE("SV3 an entry no open interval reaches stores no edge band, so its record validates (R5 gate run)", "[layer][roads][lane_surface]") {
+    ServedLaneWay sw;
+    sw.way_id = 7;
+    sw.components = {1};
+    sw.profile.way_id = 7;
+    sw.profile.length_m = 300;
+    sw.profile.width.resize(1);
+    sw.edge_band_m = 20;
+    sw.open.push_back(OpenInterval{true, 250, 280, {5}});
+    const auto& L = builtin_lane_surface_limits_de();
+    const auto check = [&](double cut, double len, bool reaches) {
+        const auto rec = lane_surface_record(sw, cut, len, L);
+        REQUIRE(rec);
+        CHECK(rec->open.empty() == !reaches);
+        CHECK((rec->edge_band_mm > 0) == reaches);
+        LaneSurfaceSection s;
+        s.entries.push_back(*rec);
+        s.components.push_back(LaneComponentRecord{});
+        s.components.back().id = 1;
+        const LaneSurfaceEntryShape shape{1, std::llround(len * 1000)};
+        const auto v = validate_lane_surface_section(s, std::span(&shape, 1), L);
+        CHECK(bool(v));
+        if (!v) UNSCOPED_INFO(v.error().message);
+    };
+    check(0, 100, false);     // [0, 100]: the interval lies more than one edge band beyond the window
+    check(100, 140, true);    // [100, 240]: the interval starts 10 m beyond the entry, inside the 20 m edge band
+}

@@ -861,7 +861,7 @@ Evolution of the entry, not a new product:
   to its junctions, so a far tile did not change tile 0's bytes in any variant tried; the walk is a guarantee by construction.
 - **R5 D3 step 1 (consumer evaluator):** a consumer must reproduce `served_boundaries` from the record alone. Two inputs were
   missing from the D1 record: the class edge band (the facing bands' ramp length), and open intervals of the way lying just
-  beyond the entry, which still ramp it within one edge band. The record gains `edge_band_mm` (0 without an open interval) and
+  beyond the entry, which still ramp it within one edge band. The record gains `edge_band_mm` (0 when no open interval reaches the entry's window [-edge, length + edge], so the validator's "edge band without an open interval" cannot occur) and
   keeps open intervals clipped to [-edge, length + edge] (from now an `svarint`). `lane_surface_boundaries`
   (`road_lane_surface.h`) evaluates it; the consumer API takes the record as an optional argument. Encoding 10 is unchanged
   (goldens identical). Tests E8 (record vs solver <= 1.5 mm, API exact, sabotage open sides dropped > 0.5 m), LS3 window and

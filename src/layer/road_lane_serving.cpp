@@ -265,6 +265,7 @@ Result<LaneSurfaceRecord> lane_surface_record(const ServedLaneWay& way, double c
     }
     std::sort(r.open.begin(), r.open.end(), [](const LaneOpenRecord& a, const LaneOpenRecord& b) {
         return a.left != b.left ? !a.left : a.from_mm < b.from_mm; });
+    if (r.open.empty()) r.edge_band_mm = 0;   // no open interval reaches this entry's window: the facing bands stand throughout
     const std::int64_t c0 = q(cut_m, L.station_step_mm);
     for (const auto& bm : way.boundaries) {
         LaneBoundaryRecord rec; rec.boundary = bm.boundary;
