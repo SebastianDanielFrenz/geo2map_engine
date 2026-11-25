@@ -95,7 +95,7 @@ A 503 without `Retry-After` and without `X-G2M-Degraded` gets
 "tiles_done":0,"tiles_total":0,"frozen":false,"last_error":""}]}
 ```
 
-The fields are those of `AcquisitionSourceStatus` (phase: `idle`, `starting`, `downloading`, `importing`, `frozen`, `failed`);
+The fields are those of `AcquisitionSourceStatus` (phase: `idle`, `starting`, `downloading`, `indexing`, `ready`, `frozen`, `failed`);
 `sources` ascending by `source_id`. A front end with no acquisition source answers `{"enabled":false,"sources":[]}`.
 Read-only: GET and HEAD only (405 otherwise), no authentication change, outside the base path 404. It is not a protocol
 request (the client library's `ITransport` does not carry it); a client reads it with a plain GET while tiles answer 503.

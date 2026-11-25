@@ -4,8 +4,10 @@
 //   key -> halo box (key + halo_m) -> extract(s): the smallest extract whose polygon contains the halo box; at a border
 //       the smallest extracts that together cover it -> dated file `<name>-<epoch>.osm.pbf` (never `-latest`), chunked
 //       range downloads with If-Match, size and published .md5 checked, SHA-256 pinned -> origin store (a file, never
-//       held in memory) -> extract_region_set + import_osm over EVERY level-2 tile that the same extract set serves
-//       -> raw tiles pinned in the source store, one ledger row per tile (data, or a tombstone for an empty tile).
+//       held in memory) -> stage 1: a derived on-disk index of the file (g2m/import/osm_index.h, built once per file,
+//       memory bounded whatever the file size) -> stage 2: the key and its ring (halo_m / tile size tiles around it that
+//       the same extract set serves) are built from the index -> raw tiles pinned in the source store, one ledger row per
+//       built tile (data, or a tombstone for an empty tile). A tile that was never requested has no row.
 //
 // One epoch for the whole world (plan 7.2): every extract is the same dated snapshot (the latest 1 January, or an
 // explicit epoch). A dated file that disappears or changes is "remote changed" and freezes the source (plan 5.5).
@@ -62,18 +64,20 @@ struct OsmAcquirerConfig {
     std::uint32_t layer_version = 1;
     std::string epoch;                 // "YYMMDD"; empty = osm_epoch_for(now at create)
     std::filesystem::path work_dir;    // where a download lives until it is moved into the origin store
-    unsigned import_jobs = 1;          // import_osm worker threads (the output does not depend on it)
+    unsigned import_jobs = 1;          // tile-build worker threads (the output does not depend on it)
     // The pins this world started with, by extract id (pin source ids are "osm:<extract id>"): a file whose SHA-256
     // differs freezes the source.
     std::map<std::string, SourcePin> expected_pins;
 };
 
 // What the client's progress line shows (plan 7.3): "Downloading map data for <extract>: bytes_done of bytes_total",
-// then "Building roads: tiles_done of tiles_total".
+// then "Indexing <extract>: <detail>" (detail = nodes | sorting nodes | ways | sorting ways | relations | sorting
+// relations), then (Ready) "Building roads: tiles_done of tiles_total" for the requested key and its ring.
 struct OsmStatus {
-    enum class Phase : std::uint8_t { Idle = 0, Downloading = 1, Importing = 2, Frozen = 3, Failed = 4 };
+    enum class Phase : std::uint8_t { Idle = 0, Downloading = 1, Indexing = 2, Frozen = 3, Failed = 4, Ready = 5 };
     Phase phase = Phase::Idle;
     std::string extract_id;
+    std::string detail;                // Indexing: the stage
     std::uint64_t bytes_done = 0, bytes_total = 0;
     std::uint64_t tiles_done = 0, tiles_total = 0;
     std::string message;               // Frozen: the reason; after a failure: the last error
@@ -86,8 +90,11 @@ public:
                                                        OsmAcquirerConfig config, std::int64_t now);
     ~OsmAcquirer();
 
-    // Imports the key (and every other tile served by the same extract set). Tombstone (NoData): no extract covers the
-    // key's halo anywhere, or the extract has no OSM data there.
+    // Builds the key and its ring (every tile within ceil(halo_m / tile size) tiles that the same extract set serves and
+    // that has no ledger row yet), downloading and indexing the extract(s) first when needed. Tombstone (NoData): no
+    // extract covers the key's halo anywhere, or the extract has no OSM data there. An index over the disk budget
+    // (index_disk_budget_bytes) deletes the least recently used other index; one alone over it fails (LimitExceeded)
+    // and leaves no partial index.
     Result<AcquireOutcome> acquire(const TileKey& key, std::int64_t now);
 
     // The extract ids acquire() would use for `key`, smallest first; empty if none covers it. No request.

@@ -12,7 +12,7 @@ namespace g2m {
 struct AcquisitionSourceStatus {
     std::string source_id;               // "osm", "mapterhorn"
     std::string layer;                   // the raw layer it fills
-    std::string phase = "idle";          // "idle", "starting", "downloading", "importing", "frozen", "failed"
+    std::string phase = "idle";          // "idle", "starting", "downloading", "indexing", "importing", "ready", "frozen", "failed"
     std::string detail;                  // the extract or archive being worked on, "" if none
     std::uint64_t queued = 0;            // keys waiting for this source
     std::uint64_t imported = 0;          // keys acquired with data since the server started

@@ -250,8 +250,9 @@ flowchart TD
   C -- yes, smallest --> S1[extract set = 1]
   C -- no, border --> S2[greedy cover of a 5x5 sample grid: the smallest extracts that together cover it]
   S1 & S2 --> D[per extract: dated file YYMMDD, .md5 first, chunked Range + If-Match, SHA-256 pin, origin file]
-  D --> I[extract_region_set + import_osm over EVERY tile of that extract set]
-  I --> L[ledger row per tile: data, or tombstone for an empty tile; raw tile pinned]
+  D --> X[stage 1: build_osm_index once per file, derived data in work_dir/osm_index/sha256]
+  X --> I[stage 2: the key and its ring from the index, clip_osm on S_tile]
+  I --> L[ledger row per built tile: data, or tombstone for an empty tile; raw tile pinned]
 ```
 
 - **One epoch for the world** (plan 7.2): `OsmAcquirerConfig::epoch` ("YYMMDD"), default the latest 1 January of the UTC
@@ -273,21 +274,32 @@ A key no extract covers gets a tombstone ("no extract of the index covers this k
   `AcquisitionStore::put_origin_file` moves the file into `origin_blobs/` (new: streaming hash, no in-memory copy;
   `origin_file_path` gives the blob). The SHA-256 is the pin identity (`osm:<extract id>`); a `downloaded:<id>:<epoch>` source
   event records URL, size, ETag, md5 and sha256, so a restart or a second key of the same extract downloads nothing.
-- **Import**: for the extract set, every level-2 tile of the key's zone that is served by exactly that set (Interior of the
-  one extract and not Interior of a smaller one; for a border set the tiles whose set equals it) and has no ledger row is
-  imported in ONE pass (`extract_region_set` over the stored file(s), exposed as `<id>-<epoch>.osm.pbf` by a hard link because
-  the PBF reader decides the format by the file name, then `import_osm` into memory). Per tile: a ledger row (`Data` with the
-  origin hashes of the files, or a `Tombstone` when the clip is empty) first, then the pinned raw tile - the crash order of
-  the store. `import_jobs` threads do not change the output (tested, 1 vs 4). A border tile is imported only after BOTH files
-  are present (acquire downloads both before it imports).
+- **Index** (stage 1, `docs/formats/osm_index.md`): every downloaded file gets a derived on-disk index in
+  `work_dir/osm_index/<sha256>/`, built once (one streaming pass, memory bounded by the `import_rss_budget_bytes`
+  family of limits whatever the file size) and reused by every later key of the extract, also after a restart; a damaged
+  index is deleted and rebuilt. Disk: `index_disk_budget_bytes` bounds all indexes together; before a build the least
+  recently used index that this acquire does not use is deleted until the estimate (5x the PBF) fits, and a build whose
+  result still exceeds the budget is deleted again (`LimitExceeded`, "above index_disk_budget_bytes"): never a partial
+  index, and the ledger keeps its rows because tiles are not derived from the index once written.
+- **Tiles** (stage 2): `acquire(key)` builds the key and its ring - every level-2 tile within ceil(`halo_m` / tile size)
+  = 2 tiles (25 tiles) that exactly this extract set serves (a border tile has its own set) and that has no ledger row -
+  from the index (`import_osm_from_index`: S_tile via clip_osm's own rules, then clip_osm; byte-identical to the
+  whole-extract import, gates in `[import][osm][index][tiles]`). The other tiles of the extract stay pending until a
+  client asks for them (any zone: the index cells are geographic); `osm.background_build` is 0. Per tile: a ledger row (`Data`
+  with the origin hashes of the files, or a `Tombstone` when the clip is empty) first, then the pinned raw tile - the crash
+  order of the store. `import_jobs` threads do not change the output. A border tile is built only after BOTH files are
+  present and indexed. `acquire(key)` therefore means "this key and its ring are written".
 - **Frozen**: a remote change during a download, or a file whose SHA-256 differs from `expected_pins` (the world's pin),
   freezes the source exactly as for Mapterhorn (source event `frozen`, persists across a restart, no request after it,
   known keys still answer `AlreadyPresent`).
-- **Status** (`OsmAcquirer::status()`, any thread, increment 8's progress line): phase Idle/Downloading/Importing/Frozen,
-  extract id, `bytes_done/bytes_total` of the file, `tiles_done/tiles_total` of the import, last error.
+- **Status** (`OsmAcquirer::status()`, any thread, increment 8's progress line): phase Idle/Downloading/Indexing/Ready/Frozen/
+  Failed, extract id, `detail` while indexing (`nodes`, `sorting nodes`, `ways`, `sorting ways`, `relations`, `sorting
+  relations`), `bytes_done/bytes_total` of the download, `tiles_done/tiles_total` of the key + ring being built, last error.
+  Wire phases: `downloading`, `indexing`, `ready` (building the ring and afterwards), `frozen`, `failed`, `idle`.
 
-Known limits: the whole-extract import holds the
-extract's region set in memory (as the offline tiler does), so peak memory scales with the extract.
+Memory: stage 1 and stage 2 hold no per-node structure, so peak memory does not scale with the extract (the previous
+whole-extract import needed 11.7 GB for Hessen; the measured index numbers are in the Hessen smoke note, increment 8.6).
+The whole-extract path (`extract_region_set` + `import_osm`) remains as the offline tiler and the test oracle.
 
 Tests (`[acquisition][osm]`, tests/acquire/test_osm_acquirer.cpp): a Geofabrik double serves the committed Frankfurt-Hoechst
 fixture PBF under dated URLs with Range, If-Match, ETag and `.md5`; index parsing, dated URLs and the epoch rule (boundary
@@ -345,8 +357,8 @@ flowchart LR
   recorded once; Refused (the key was served with other bytes) -> 500 and the served bytes stay what they were. Packs and
   hashes treat a gated tile like an unavailable one.
 - **Status query.** `Server::acquisition_status()` (also `AcquiringUpstream::acquisition_status()`, any thread) returns
-  `AcquisitionStatus{enabled, sources[]}`; each source has `phase` (`idle`, `starting`, `downloading`, `importing`,
-  `frozen`, `failed`), `detail` (extract or archive), `queued`, `imported`, `no_data`, `failed`, `bytes_done/total`,
+  `AcquisitionStatus{enabled, sources[]}`; each source has `phase` (`idle`, `starting`, `downloading`, `indexing`,
+  `ready`, `frozen`, `failed`), `detail` (extract or archive), `queued`, `imported`, `no_data`, `failed`, `bytes_done/total`,
   `tiles_done/total`, `frozen`, `last_error`. The OSM acquirer fills the byte and tile counters of its progress; Mapterhorn
   reports `downloading` while a key is being read (a key is a few MB of ranges).
 
@@ -356,8 +368,8 @@ flowchart LR
   needs a new `AcquiringUpstream` (a restart of the integrated server). The same page shows the player budget overlay
   of `acquisition.json` (a local overlay of the limits; `user_agent_contact` only there).
 - **Progress display.** While a tile request answers 503 with `Retry-After`, poll `Server::acquisition_status()` (about
-  once a second): "Downloading map data for <detail>: bytes_done of bytes_total" in phase `downloading`, "Building roads:
-  tiles_done of tiles_total" in phase `importing`, a retry notice for `failed` (with `last_error`), and "map data
+  once a second): "Downloading map data for <detail>: bytes_done of bytes_total" in phase `downloading`, "Indexing <detail>" in phase
+  `indexing`, "Building roads: tiles_done of tiles_total" in phase `ready`, a retry notice for `failed` (with `last_error`), and "map data
   changed upstream, no new areas" for `frozen`. `queued` is the number of keys waiting.
 - **Interest points.** Call `AcquiringUpstream::set_interest_points` with the players' positions (UTM) so the area under
   the player is acquired first.

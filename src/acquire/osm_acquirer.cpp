@@ -6,6 +6,8 @@
 #include "g2m/core/geom/ring_set.h"
 #include "g2m/core/hash.h"
 #include "g2m/import/osm.h"
+#include "g2m/import/osm_index.h"
+#include "g2m/import/osm_index_tiles.h"
 #include "g2m/import/sink.h"
 #include "g2m/layer/region.h"
 #include "g2m/layer/tile_container.h"
@@ -451,68 +453,95 @@ struct OsmAcquirer::Impl {
         return existing_download(index, now);
     }
 
-    // ---- import --------------------------------------------------------------------------------------------------
-    // True if the standard UTM zone of the tile's centre is the tile's own zone (the zone a client standing there asks).
-    bool in_own_band(const TileKey& tk) const {
-        const double half = static_cast<double>(tk.size_m()) / 2.0;
-        const auto ll = utm.reverse(tk.zone, static_cast<double>(tk.min_easting()) + half, static_cast<double>(tk.min_northing()) + half);
-        const auto z = geo::utm_standard_zone(ll.lat, ll.lon);
-        return z && z->zone == tk.zone.zone && z->hemisphere == tk.zone.hemisphere;
+    // ---- index (stage 1) and tiles (stage 2) ----------------------------------------------------------------------
+    std::filesystem::path index_root() const { return cfg.work_dir / "osm_index"; }
+
+    static std::uint64_t dir_bytes(const std::filesystem::path& d) {
+        std::uint64_t n = 0;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(d, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+            if (it->is_regular_file(ec)) n += static_cast<std::uint64_t>(it->file_size(ec));
+        return n;
     }
 
-    // The standard zones the extract set reaches (sampled over the bounding boxes every half degree), ascending.
-    std::vector<geo::UtmZone> zones_of(const std::vector<std::size_t>& set) const {
-        std::map<std::int64_t, geo::UtmZone> zones;
-        for (const std::size_t i : set) {
-            const auto& e = extracts[i];
-            for (double lat = e.min_lat; lat <= e.max_lat + 0.25; lat += 0.5)
-                for (double lon = e.min_lon; lon <= e.max_lon + 0.25; lon += 0.5) {
-                    const auto z = geo::utm_standard_zone(std::min(lat, e.max_lat), std::min(lon, e.max_lon));
-                    if (z) zones.emplace(zone_code(*z), *z);
-                }
+    // The opened index of one downloaded file: reused when it exists and validates, else built (stage 1). `in_use` holds
+    // the hashes of the files of this acquire: their indexes are never evicted. Disk: over index_disk_budget_bytes the
+    // least recently used other index goes first; an index that cannot fit alone is refused before and verified after
+    // the build, and never left behind.
+    Result<std::shared_ptr<const import::OsmIndex>> ensure_index(const std::string& extract_id, const Downloaded& d, const std::set<std::string>& in_use) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::create_directories(index_root(), ec);
+        const fs::path dir = index_root() / hex_of(d.hash);
+        if (fs::exists(dir / "index.json", ec)) {
+            auto opened = import::OsmIndex::open(dir, false);
+            if (opened) {
+                fs::last_write_time(dir / "index.json", fs::file_time_type::clock::now(), ec);   // most recently used
+                return *opened;
+            }
+            fs::remove_all(dir, ec);   // damaged: derived data, rebuilt
         }
-        std::vector<geo::UtmZone> out;
-        for (const auto& [code, z] : zones) out.push_back(z);
-        return out;
+        const std::uint64_t pbf_bytes = static_cast<std::uint64_t>(fs::file_size(d.path, ec));
+        const std::uint64_t budget = lim.index_disk_budget_bytes > 0 ? static_cast<std::uint64_t>(lim.index_disk_budget_bytes) : 0;
+        if (budget != 0) {
+            struct Entry { fs::path dir; fs::file_time_type used; std::uint64_t bytes; };
+            std::vector<Entry> others;
+            std::uint64_t others_bytes = 0;
+            for (auto it = fs::directory_iterator(index_root(), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+                if (!it->is_directory(ec) || it->path() == dir || it->path().extension() == ".building") continue;
+                const auto used = fs::last_write_time(it->path() / "index.json", ec);
+                Entry e{it->path(), ec ? fs::file_time_type::min() : used, dir_bytes(it->path())};
+                ec.clear();
+                others_bytes += e.bytes;
+                others.push_back(std::move(e));
+            }
+            std::sort(others.begin(), others.end(), [](const Entry& x, const Entry& y) { return x.used != y.used ? x.used < y.used : x.dir < y.dir; });
+            const std::uint64_t need = 5 * pbf_bytes;   // the measured index is ~5.5x its PBF (docs/formats/osm_index.md)
+            for (const Entry& e : others) {
+                if (others_bytes + need <= budget) break;
+                if (in_use.count(e.dir.filename().string())) continue;
+                fs::remove_all(e.dir, ec);
+                others_bytes -= e.bytes;
+            }
+            if (others_bytes + need > budget)
+                return make_error(ErrorCode::LimitExceeded, "osm: the index of " + extract_id + " needs about " + std::to_string(need) + " bytes, above index_disk_budget_bytes " +
+                                                                std::to_string(budget) + " (others in use hold " + std::to_string(others_bytes) + ")");
+        }
+        import::OsmIndexOptions io;
+        if (lim.index_spill_buffer_bytes > 0) io.spill_buffer_bytes = static_cast<std::uint64_t>(lim.index_spill_buffer_bytes);
+        if (lim.index_node_cache_bytes > 0) io.node_cache_bytes = static_cast<std::uint64_t>(lim.index_node_cache_bytes);
+        if (lim.index_sort_chunk_bytes > 0) io.sort_chunk_bytes = static_cast<std::uint64_t>(lim.index_sort_chunk_bytes);
+        io.progress = [&](const std::string& stage, std::uint64_t) { set_status([&](OsmStatus& st) { st.detail = stage; }); };
+        set_status([&](OsmStatus& st) { st.phase = OsmStatus::Phase::Indexing; st.extract_id = extract_id; st.detail = "nodes"; });
+        auto built = import::build_osm_index(d.path.string(), dir, io);
+        if (!built) return built.error();
+        if (budget != 0 && dir_bytes(dir) > budget) {
+            const std::uint64_t got = dir_bytes(dir);
+            fs::remove_all(dir, ec);
+            return make_error(ErrorCode::LimitExceeded, "osm: the index of " + extract_id + " is " + std::to_string(got) + " bytes, above index_disk_budget_bytes " + std::to_string(budget) +
+                                                            "; it was deleted");
+        }
+        return import::OsmIndex::open(dir, false);
     }
 
-    // Every tile of the key's zone served by exactly the extract set `set` (indices ascending) that has no ledger row.
-    // `own_band_only`: a zone other than the requested key's (the tiles of the extract that lie in that zone's own
-    // standard band, so a zone never imports the extended strip of its neighbour). `forced` is added whatever the rest.
-    Result<std::vector<TileKey>> group_tiles(const std::vector<std::size_t>& set, const geo::UtmZone& zone, bool own_band_only,
-                                             const std::optional<TileKey>& forced) {
-        std::set<std::uint64_t> seen;
+    // The tiles acquire() builds: the key and its ring (Chebyshev distance <= ceil(halo_m / tile size)) that exactly this
+    // extract set serves and that have no ledger row yet, ascending packed key.
+    Result<std::vector<TileKey>> ring_group(const std::vector<std::size_t>& set, const TileKey& key) {
         std::vector<TileKey> out;
-        const std::uint32_t halo = static_cast<std::uint32_t>(cfg.source.halo_m);
-        for (const std::size_t i : set) {
-            const auto near = geom::tiles_near(rings_for(i, zone), zone, 2, halo);
-            for (const auto& [tk, rel] : near) {
-                if (!seen.insert(tk.packed()).second) continue;
-                if (set.size() == 1 && rel != geom::TileRelation::Interior) continue;   // a border tile has its own set
-                if (own_band_only && !in_own_band(tk)) continue;
-                if (choose_set(tk) != set) continue;
+        const std::int32_t ring = static_cast<std::int32_t>((cfg.source.halo_m + key.size_m() - 1) / key.size_m());
+        for (std::int32_t dy = -ring; dy <= ring; ++dy)
+            for (std::int32_t dx = -ring; dx <= ring; ++dx) {
+                TileKey tk = key;
+                tk.x = key.x + dx;
+                tk.y = key.y + dy;
+                if (dx == 0 && dy == 0) { out.push_back(tk); continue; }
+                if (!tk.valid() || choose_set(tk) != set) continue;
                 auto led = store.find_ledger(cfg.source.id, tk.packed());
                 if (!led) return led.error();
-                if (*led) continue;
-                out.push_back(tk);
+                if (!*led) out.push_back(tk);
             }
-        }
-        if (forced && std::find(out.begin(), out.end(), *forced) == out.end()) out.push_back(*forced);
-        std::sort(out.begin(), out.end(), [](const TileKey& a, const TileKey& b) { return a.packed() < b.packed(); });
-        out.erase(std::unique(out.begin(), out.end()), out.end());
+        std::sort(out.begin(), out.end(), [](const TileKey& l, const TileKey& r) { return l.packed() < r.packed(); });
         return out;
-    }
-
-    static std::vector<CoverageRun> runs_of(const std::vector<TileKey>& keys) {
-        std::vector<TileKey> k = keys;
-        std::sort(k.begin(), k.end(), [](const TileKey& a, const TileKey& b) { return a.y != b.y ? a.y < b.y : a.x < b.x; });
-        std::vector<CoverageRun> runs;
-        for (const auto& t : k) {
-            if (!runs.empty() && runs.back().y == t.y && runs.back().x1 + 1 == t.x) { runs.back().x1 = t.x; continue; }
-            if (!runs.empty() && runs.back().y == t.y && runs.back().x1 >= t.x) continue;
-            runs.push_back(CoverageRun{t.y, t.x, t.x});
-        }
-        return runs;
     }
 
     Result<AcquireOutcome> acquire(const TileKey& key, std::int64_t now) {
@@ -559,96 +588,78 @@ struct OsmAcquirer::Impl {
             files.push_back(std::move(*d));
         }
 
-        // Zones: the key's own zone first (its group always contains the key), then every other standard zone the
-        // extract set reaches, so every tile an extract covers gets a ledger row whatever its zone.
-        struct ZonePlan { geo::UtmZone zone; std::vector<TileKey> group; };
-        std::vector<ZonePlan> plan;
-        {
-            auto g = group_tiles(set, key.zone, false, key);
-            if (!g) { cleanup(); return g.error(); }
-            plan.push_back({key.zone, std::move(*g)});
-            for (const auto& z : zones_of(set)) {
-                if (z == key.zone) continue;
-                auto og = group_tiles(set, z, true, std::nullopt);
-                if (!og) { cleanup(); return og.error(); }
-                if (!og->empty()) plan.push_back({z, std::move(*og)});
-            }
-        }
-        std::uint64_t total_tiles = 0;
-        for (const auto& zp : plan) total_tiles += zp.group.size();
-
-        std::vector<std::string> paths;
-        Sha256 combined;
-        std::string pbf_name;
-        for (std::size_t n = 0; n < files.size(); ++n) {
-            paths.push_back(files[n].path.string());
-            pbf_name += (n ? "+" : "") + extracts[set[n]].id + "-" + epoch + ".osm.pbf";
-            combined.update(files[n].hash.data(), files[n].hash.size());
-        }
-        const OriginHash pbf_hash = files.size() == 1 ? files[0].hash : combined.finish();
         std::vector<OriginHash> origins;
         for (const auto& f : files) origins.push_back(f.hash);
         std::sort(origins.begin(), origins.end());
         origins.erase(std::unique(origins.begin(), origins.end()), origins.end());
+        std::string pbf_name;
+        for (std::size_t n = 0; n < files.size(); ++n) pbf_name += (n ? "+" : "") + extracts[set[n]].id + "-" + epoch + ".osm.pbf";
 
-        set_status([&](OsmStatus& st) {
-            st.phase = OsmStatus::Phase::Importing;
-            st.extract_id = extracts[set[0]].id;
-            st.tiles_total = total_tiles;
-            st.tiles_done = 0;
-        });
-        std::uint64_t done = 0;
-        bool self_has_data = false;
-        for (const auto& zp : plan) {
-            // The region: this zone's tiles, imported by the existing OSM importer over the real files.
-            ResolvedRegion region;
-            region.name = "osm_acquire";
-            region.scheme = geo::utm_scheme_name(zp.zone);
-            region.level = 2;
-            region.halo_m = static_cast<std::uint32_t>(cfg.source.halo_m);
-            region.tiles = runs_of(zp.group);
-            region.tile_count = zp.group.size();
-            region.pbf_name = pbf_name;
-            region.pbf_sha256 = pbf_hash;
-            import::MemorySink sink;
-            {
-                auto rset = import::extract_region_set(paths, region);
-                if (!rset) { cleanup(); set_status([&](OsmStatus& st) { st.phase = OsmStatus::Phase::Idle; st.message = rset.error().message; }); return rset.error(); }
-                import::OsmImportOptions opt;
-                opt.jobs = cfg.import_jobs;
-                auto rep = import::import_osm(region, *rset, sink, cfg.scope, opt);
-                if (!rep) { cleanup(); set_status([&](OsmStatus& st) { st.phase = OsmStatus::Phase::Idle; st.message = rep.error().message; }); return rep.error(); }
-            }
-            std::map<std::uint64_t, const import::MemorySink::Entry*> produced;
-            const auto entries = sink.entries();
-            for (const auto& [id, entry] : entries)
-                if (id.first == cfg.layer) produced[id.second.packed()] = &entry;
-            for (const TileKey& tk : zp.group) {
-                LedgerRequest req;
-                req.source_id = cfg.source.id;
-                req.raw_key = tk.packed();
-                req.pin_id = files[0].pin.id;
-                req.created_at = now;
-                const auto it = produced.find(tk.packed());
-                if (it == produced.end()) {
-                    req.kind = AcquisitionKind::Tombstone;
-                    req.reason = "the extract has no OSM data in this tile (" + pbf_name + ")";
-                    auto r = store.append_ledger(req, {});
-                    if (!r) { cleanup(); return r.error(); }
-                } else {
-                    req.kind = AcquisitionKind::Data;
-                    auto r = store.append_ledger(req, origins);
-                    if (!r) { cleanup(); return r.error(); }
-                    auto put = raw.put(TileAddress{cfg.scope, cfg.layer, tk}, it->second->header, it->second->body, true);
-                    if (!put) { cleanup(); return put.error(); }
-                    if (tk == key) self_has_data = true;
+        // Stage 1: one derived index per file (built once, reused by every later key of the extract).
+        std::vector<std::shared_ptr<const import::OsmIndex>> indices;
+        {
+            std::set<std::string> in_use;
+            for (const auto& f : files) in_use.insert(hex_of(f.hash));
+            for (std::size_t n = 0; n < files.size(); ++n) {
+                auto ix = ensure_index(extracts[set[n]].id, files[n], in_use);
+                if (!ix) {
+                    cleanup();
+                    set_status([&](OsmStatus& st) { st.phase = OsmStatus::Phase::Idle; st.message = ix.error().message; });
+                    return ix.error();
                 }
-                ++done;
-                set_status([&](OsmStatus& st) { st.tiles_done = done; });
+                indices.push_back(*ix);
             }
         }
+
+        // Stage 2: the key and its ring from the index.
+        auto group = ring_group(set, key);
+        if (!group) { cleanup(); return group.error(); }
+        set_status([&](OsmStatus& st) {
+            st.phase = OsmStatus::Phase::Ready;
+            st.extract_id = extracts[set[0]].id;
+            st.detail.clear();
+            st.tiles_total = group->size();
+            st.tiles_done = 0;
+        });
+        import::MemorySink sink;
+        {
+            import::OsmIndexImportOptions opt;
+            opt.jobs = cfg.import_jobs;
+            if (lim.index_node_cache_bytes > 0) opt.node_cache_bytes = static_cast<std::uint64_t>(lim.index_node_cache_bytes);
+            auto rep = import::import_osm_from_index(indices, *group, sink, opt);
+            if (!rep) { cleanup(); set_status([&](OsmStatus& st) { st.phase = OsmStatus::Phase::Idle; st.message = rep.error().message; }); return rep.error(); }
+        }
+        std::map<std::uint64_t, const import::MemorySink::Entry*> produced;
+        const auto entries = sink.entries();
+        for (const auto& [id, entry] : entries)
+            if (id.first == cfg.layer) produced[id.second.packed()] = &entry;
+        std::uint64_t done = 0;
+        bool self_has_data = false;
+        for (const TileKey& tk : *group) {
+            LedgerRequest req;
+            req.source_id = cfg.source.id;
+            req.raw_key = tk.packed();
+            req.pin_id = files[0].pin.id;
+            req.created_at = now;
+            const auto it = produced.find(tk.packed());
+            if (it == produced.end()) {
+                req.kind = AcquisitionKind::Tombstone;
+                req.reason = "the extract has no OSM data in this tile (" + pbf_name + ")";
+                auto r = store.append_ledger(req, {});
+                if (!r) { cleanup(); return r.error(); }
+            } else {
+                req.kind = AcquisitionKind::Data;
+                auto r = store.append_ledger(req, origins);
+                if (!r) { cleanup(); return r.error(); }
+                auto put = raw.put(TileAddress{cfg.scope, cfg.layer, tk}, it->second->header, it->second->body, true);
+                if (!put) { cleanup(); return put.error(); }
+                if (tk == key) self_has_data = true;
+            }
+            ++done;
+            set_status([&](OsmStatus& st) { st.tiles_done = done; });
+        }
         cleanup();
-        set_status([&](OsmStatus& st) { st.phase = OsmStatus::Phase::Idle; });
+        set_status([&](OsmStatus& st) { st.phase = OsmStatus::Phase::Ready; st.message.clear(); });
         return self_has_data ? AcquireOutcome::Imported : AcquireOutcome::NoData;
     }
 };

@@ -23,11 +23,12 @@ public:
         switch (s.phase) {
             case OsmStatus::Phase::Idle: p.phase = "idle"; break;
             case OsmStatus::Phase::Downloading: p.phase = "downloading"; break;
-            case OsmStatus::Phase::Importing: p.phase = "importing"; break;
+            case OsmStatus::Phase::Indexing: p.phase = "indexing"; break;
+            case OsmStatus::Phase::Ready: p.phase = "ready"; break;
             case OsmStatus::Phase::Frozen: p.phase = "frozen"; break;
             case OsmStatus::Phase::Failed: p.phase = "failed"; break;
         }
-        p.detail = s.extract_id;
+        p.detail = s.detail.empty() ? s.extract_id : s.extract_id + ": " + s.detail;
         p.bytes_done = s.bytes_done;
         p.bytes_total = s.bytes_total;
         p.tiles_done = s.tiles_done;

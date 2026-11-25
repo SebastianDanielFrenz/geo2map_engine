@@ -265,7 +265,7 @@ TEST_CASE("osm: MD5 matches the RFC 1321 vectors", "[acquisition][osm]") {
     CHECK(md5_hex(m.finish()) == md5_hex(Md5::of(s)));
 }
 
-TEST_CASE("osm: a key imports its whole extract once; tiles equal a direct import; one dated file, range reads with If-Match", "[acquisition][osm]") {
+TEST_CASE("osm: a key builds itself and its ring; tiles equal a direct import; one dated file, range reads with If-Match; a later key reuses the index", "[acquisition][osm]") {
     Rig rig("main");
     auto a = rig.acquirer();
     REQUIRE(a->extracts_for(kKey) == std::vector<std::string>{"hessen_test"});
@@ -302,8 +302,10 @@ TEST_CASE("osm: a key imports its whole extract once; tiles equal a direct impor
         if (o.hash == sha) { found = true; CHECK(o.size == rig.pbf.size()); CHECK(o.pinned); }
     CHECK(found);
 
-    // every tile of the key's extract set got a ledger row (data or tombstone); the key itself carries data equal to a direct import
-    CHECK(rig.ledger_rows() > 50);
+    // the key and its ring (halo 2000 m = 2 tiles of 1024 m: 25 tiles) got a ledger row (data or tombstone); the key itself
+    // carries data equal to a direct import; the index of the file stays in the work directory
+    CHECK(rig.ledger_rows() == 25);
+    CHECK(std::filesystem::exists(rig.cfg.work_dir / "osm_index"));
     bool has = false;
     const auto want = direct_body(kKey, &has);
     REQUIRE(has);
@@ -330,6 +332,20 @@ TEST_CASE("osm: a key imports its whole extract once; tiles equal a direct impor
     CHECK(*a->acquire(TileKey{kZone, 2, 462, 5429}, 3000) == AcquireOutcome::AlreadyPresent);
     CHECK(*a->acquire(kKey, 3001) == AcquireOutcome::AlreadyPresent);
     CHECK(rig.fake.total() == before);
+    // a key of the same extract beyond the ring: built from the index, no new request (the file is in the origin store)
+    const TileKey beyond{kZone, 2, 470, 5430};
+    const auto rows_before = rig.ledger_rows();
+    auto b = a->acquire(beyond, 3003);
+    REQUIRE(b.ok());
+    CHECK(rig.fake.total() == before);
+    CHECK(rig.ledger_rows() > rows_before);
+    {
+        bool has_direct = false;
+        const auto want_b = direct_body(beyond, &has_direct);
+        const auto got_b = rig.stored_body(beyond);
+        CHECK(got_b.has_value() == has_direct);
+        if (has_direct && got_b) CHECK(*got_b == want_b);
+    }
     // a key far outside every extract: a tombstone, no request
     const TileKey far{kZone, 2, 100, 5430};
     REQUIRE(a->extracts_for(far).empty());
@@ -454,7 +470,7 @@ TEST_CASE("osm: a file that differs from the world's pin freezes the source", "[
     CHECK(*b->acquire(kKey, 2000) == AcquireOutcome::Imported);
 }
 
-TEST_CASE("osm: status shows the download, then the import, then idle", "[acquisition][osm]") {
+TEST_CASE("osm: status shows the download, then the indexing stages, then ready", "[acquisition][osm]") {
     Rig rig("status");
     auto a = rig.acquirer();
     std::vector<OsmStatus> seen;
@@ -479,8 +495,8 @@ TEST_CASE("osm: status shows the download, then the import, then idle", "[acquis
     }
     CHECK(total_known);
     const auto end = a->status();
-    CHECK(end.phase == OsmStatus::Phase::Idle);
-    CHECK(end.tiles_total > 50);
+    CHECK(end.phase == OsmStatus::Phase::Ready);
+    CHECK(end.tiles_total == 25);
     CHECK(end.tiles_done == end.tiles_total);
 }
 
@@ -507,7 +523,7 @@ TEST_CASE("osm: 1 and 4 import threads store identical tiles", "[acquisition][os
     };
     const auto one = dump(1);
     const auto four = dump(4);
-    CHECK(one.size() > 50);
+    CHECK(one.size() == 25);
     CHECK(one == four);
 }
 
@@ -548,7 +564,7 @@ TEST_CASE("osm: through AcquiringUpstream - 503 first, then the tile, status cou
     CHECK(rig.fake.count("-latest") == 0);
 }
 
-TEST_CASE("osm: an extract that straddles a zone boundary gets a ledger row for every tile of both zones from one acquire", "[acquisition][osm][zones]") {
+TEST_CASE("osm: an extract that straddles a zone boundary serves keys of both zones from one index", "[acquisition][osm][zones]") {
     // A box from Hoechst (zone 32, 8.6 deg E) to 12.2 deg E: the 12 deg E zone boundary is inside it.
     Rig rig("zones", {{"wide", 465000, 740000, 5555000, 5565000}});
     auto a = rig.acquirer();
@@ -557,48 +573,98 @@ TEST_CASE("osm: an extract that straddles a zone boundary gets a ledger row for 
     INFO(std::string(r.ok() ? "" : r.error().message));
     REQUIRE(r.ok());
     CHECK(*r == AcquireOutcome::Imported);
+    CHECK(rig.ledger_rows() == 25);   // the key's ring only, in the key's own zone
     const std::size_t requests_after_first = rig.fake.seen.size();
 
-    // Zone 33 tiles whose centre is east of 12 deg E, inside the polygon, away from its edge.
+    // Zone 33 tiles inside the polygon: each is built on request from the SAME index (cells are geographic), no new request,
+    // a tombstone because the fixture has data only at Hoechst.
     const geo::Utm utm;
     const geo::UtmZone z33{33, geo::Hemisphere::North};
-    int inside = 0, in_extended_strip = 0;
-    for (double lon = 12.02; lon < 12.18; lon += 0.04) {
+    const auto key33 = [&](double lon) {
         const auto f = utm.forward(z33, 50.12, lon);
-        const TileKey k{z33, 2, static_cast<int>(std::floor(f.easting / 1024.0)), static_cast<int>(std::floor(f.northing / 1024.0))};
+        return TileKey{z33, 2, static_cast<int>(std::floor(f.easting / 1024.0)), static_cast<int>(std::floor(f.northing / 1024.0))};
+    };
+    for (double lon = 12.02; lon < 12.18; lon += 0.04) {
+        const TileKey k = key33(lon);
         auto led = rig.store->find_ledger("osm", k.packed());
         REQUIRE(led.ok());
-        INFO("zone 33 tile x " << k.x << " y " << k.y << " lon " << lon);
-        CHECK(led->has_value());                      // every tile the extract covers in zone 33 has a row
-        if (led->has_value()) CHECK((*led)->kind == AcquisitionKind::Tombstone);   // the fixture has data only at Hoechst
-        ++inside;
+        if (!led->has_value()) {
+            auto o = a->acquire(k, 3000);
+            INFO("zone 33 tile x " << k.x << " y " << k.y << " lon " << lon);
+            REQUIRE(o.ok());
+            CHECK(*o == AcquireOutcome::NoData);
+        }
+        auto after = rig.store->find_ledger("osm", k.packed());
+        REQUIRE(after.ok());
+        REQUIRE(after->has_value());
+        CHECK((*after)->kind == AcquisitionKind::Tombstone);
     }
-    CHECK(inside == 5);
-    // The extended strip of zone 33 (centres west of 12 deg E, still zone 32's) is not imported by this acquire.
-    {
-        const auto f = utm.forward(z33, 50.12, 11.5);
-        const TileKey k{z33, 2, static_cast<int>(std::floor(f.easting / 1024.0)), static_cast<int>(std::floor(f.northing / 1024.0))};
-        auto led = rig.store->find_ledger("osm", k.packed());
-        REQUIRE(led.ok());
-        CHECK_FALSE(led->has_value());
-        ++in_extended_strip;
-    }
-    CHECK(in_extended_strip == 1);
-    // A zone 33 tile outside the polygon has no row either.
-    {
-        const auto f = utm.forward(z33, 50.12, 12.6);
-        const TileKey k{z33, 2, static_cast<int>(std::floor(f.easting / 1024.0)), static_cast<int>(std::floor(f.northing / 1024.0))};
-        auto led = rig.store->find_ledger("osm", k.packed());
-        REQUIRE(led.ok());
-        CHECK_FALSE(led->has_value());
-    }
-    // Asking for such a tile now is AlreadyPresent: no new request, nothing imported again.
-    const auto f = utm.forward(z33, 50.12, 12.10);
-    const TileKey k33{z33, 2, static_cast<int>(std::floor(f.easting / 1024.0)), static_cast<int>(std::floor(f.northing / 1024.0))};
-    auto again = a->acquire(k33, 3000);
-    REQUIRE(again.ok());
-    CHECK(*again == AcquireOutcome::AlreadyPresent);
     CHECK(rig.fake.seen.size() == requests_after_first);
+    // A zone 33 tile outside the polygon: a tombstone without a request.
+    {
+        const TileKey k = key33(12.6);
+        REQUIRE(a->extracts_for(k).empty());
+        auto o = a->acquire(k, 3100);
+        REQUIRE(o.ok());
+        CHECK(*o == AcquireOutcome::NoData);
+        CHECK(rig.fake.seen.size() == requests_after_first);
+    }
+}
+
+TEST_CASE("osm: the index disk budget deletes the least recently used index; one alone over the budget is refused and leaves nothing", "[acquisition][osm][budget]") {
+    // two extracts with different bytes: hessen_test (the fixture) and other_test (the fixture with another header byte pattern is not
+    // needed - the second file is the second fixture PBF)
+    const auto other_path = std::filesystem::path(G2M_SOURCE_DIR) / "testdata" / "fixtures" / "osm" / "hoechst_a66.osm.pbf";
+    Rig rig("budget", {{"first_test", 465000, 485000, 5550000, 5570000}, {"second_test", 365000, 385000, 5550000, 5570000}}, 65536, false);
+    rig.serve("first_test", rig.pbf);
+    rig.serve("second_test", read_text(other_path));
+    const auto root = rig.cfg.work_dir / "osm_index";
+    const auto count_indexes = [&] {
+        std::size_t n = 0;
+        std::error_code ec;
+        if (std::filesystem::exists(root, ec))
+            for (const auto& e : std::filesystem::directory_iterator(root))
+                if (e.is_directory() && e.path().extension() != ".building") ++n;
+        return n;
+    };
+    // a budget that holds one index (about 13x a tiny PBF; 5.5x on a real extract) but not two
+    rig.cfg.limits.sources["osm"].index_disk_budget_bytes = static_cast<std::int64_t>(14 * rig.pbf.size());
+    auto a = rig.acquirer();
+    auto r1 = a->acquire(kKey, 2000);
+    INFO(std::string(r1.ok() ? "" : r1.error().message));
+    REQUIRE(r1.ok());
+    CHECK(*r1 == AcquireOutcome::Imported);
+    CHECK(count_indexes() == 1);
+    const TileKey second{kZone, 2, 363, 5430};   // 372 km east of nothing: inside second_test (365..385 km easting)
+    REQUIRE(a->extracts_for(second) == std::vector<std::string>{"second_test"});
+    auto r2 = a->acquire(second, 3000);
+    INFO(std::string(r2.ok() ? "" : r2.error().message));
+    REQUIRE(r2.ok());
+    CHECK(count_indexes() == 1);   // the first extract's index was deleted to make room
+    // its tiles stay served from the ledger; a new key of the first extract rebuilds its index (and deletes the second's)
+    REQUIRE(a->acquire(TileKey{kZone, 2, 470, 5430}, 3100).ok());
+    CHECK(count_indexes() == 1);
+
+    // a single index above the budget: refused, no partial index
+    Rig tiny("budget_tiny");
+    tiny.cfg.limits.sources["osm"].index_disk_budget_bytes = 1000;
+    auto t = tiny.acquirer();
+    auto tr = t->acquire(kKey, 2000);
+    REQUIRE_FALSE(tr.ok());
+    CHECK(tr.error().code == ErrorCode::LimitExceeded);
+    CHECK(tr.error().message.find("index_disk_budget_bytes") != std::string::npos);
+    std::error_code ec;
+    CHECK((!std::filesystem::exists(tiny.cfg.work_dir / "osm_index", ec) || std::filesystem::is_empty(tiny.cfg.work_dir / "osm_index", ec)));
+    CHECK(tiny.ledger_rows() == 0);
+    // above the estimate but below the real size: built, measured, deleted
+    Rig post("budget_post");
+    post.cfg.limits.sources["osm"].index_disk_budget_bytes = static_cast<std::int64_t>(8 * post.pbf.size());
+    auto pa = post.acquirer();
+    auto pr = pa->acquire(kKey, 2000);
+    REQUIRE_FALSE(pr.ok());
+    CHECK(pr.error().message.find("it was deleted") != std::string::npos);
+    CHECK((!std::filesystem::exists(post.cfg.work_dir / "osm_index", ec) || std::filesystem::is_empty(post.cfg.work_dir / "osm_index", ec)));
+    CHECK(post.ledger_rows() == 0);
 }
 
 TEST_CASE("osm: a key inside a polygon's hole is not served by that extract; a key outside the hole still is", "[acquisition][osm][holes]") {
