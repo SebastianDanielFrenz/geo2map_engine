@@ -305,6 +305,8 @@ struct ComponentProfile {
         // census only (ROADS J2): the largest free overlap -g_free over the valid nose_step_m samples with g_free < 0, the chain
         // distance where the overlap part's ramp-out ends and where the d_p part's ends, that part's last data value
         double g_max = 0, fo_end = 0, fp_end = 0, fp_v = 0;
+        // census only (ROADS LANDING row): the largest |target| (overlap part + d_p part) over the nose_step_m samples
+        double max_shift = 0;
         // census only (ROADS ruling S2): where the overlap part's (ramp_o) and the d_p part's (ramp_p) ramp-out went when the data
         // reached the chain end: -1 the data stopped before the chain end (or no last leg), 0 not at the chain end, 1 placed on the
         // same way beyond the chain stop, 2 the way ends at the stop at a node of degree >= 3 (dropped, as before), 3 the way ends at

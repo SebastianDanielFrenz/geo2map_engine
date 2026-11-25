@@ -1733,9 +1733,59 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     const LaneProfileSolver solver(*builder, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), builtin_lane_profile_rules_de(), plan);
     const LaneSurfaceLimits& L = lane_rules.surface_limits();
     std::size_t fallback_components = 0, solved_components = 0;
-    for (const auto& c : served->components) (c.fallback == ProfileFallback::None ? solved_components : fallback_components)++;
+    // plan item 6 gate "fallback components = census": the region's fallback components by reason, coverage-edge ones (ROADS 2b) apart
+    std::map<std::string, std::size_t> fallback_by_reason;
+    for (const auto& c : served->components) {
+        (c.fallback == ProfileFallback::None ? solved_components : fallback_components)++;
+        if (c.fallback == ProfileFallback::None) continue;
+        const auto pc = std::lower_bound(plan.components.begin(), plan.components.end(), c.id, [](const SurfaceComponent& s, std::int64_t id) { return s.id < id; });
+        const bool edge = pc != plan.components.end() && pc->id == c.id && pc->outside_coverage;
+        std::string key = std::string(edge ? "coverage_edge." : "inner.") + profile_fallback_name(c.fallback);
+        if (pc != plan.components.end() && pc->id == c.id && pc->fallback != SurfaceFallback::None) key += std::string(".") + surface_fallback_name(pc->fallback);
+        ++fallback_by_reason[key];
+    }
     std::fprintf(stderr, "region: %zu ways, %zu solved / %zu fallback components, %.1f s\n", merged->ways.size(), solved_components,
                  fallback_components, std::chrono::duration<double>(Clock::now() - t_start).count());
+    // ROADS 2026-11-25 (fork-landing finding): every rule-3 landing - its largest shift, the return length (node to where both ramp-outs
+    // end), rate = shift / return length against the class rate, the clamped flag. Report only, no gate.
+    struct LandingRow { std::int64_t comp, node, way; std::string cls; bool fork; double shift, ret, rate, class_rate, need; bool clamped; double need_len, way_len; };
+    std::vector<LandingRow> landing_rows;
+    const MergedProfiles mp = solve_components(solver, plan, lane_rules.surface_rules(), lane_rules.profile_rules());
+    const auto way_length = [&](std::int64_t id) {
+        const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const auto& w, std::int64_t v) { return w.osm_id < v; });
+        if (it == merged->ways.end() || it->osm_id != id) return -1.0;
+        double len = 0, px = 0, py = 0;
+        bool first = true;
+        for (const auto n : it->node_ids) {
+            const auto nt = std::lower_bound(merged->nodes.begin(), merged->nodes.end(), n, [](const auto& x, std::int64_t v) { return x.osm_id < v; });
+            if (nt == merged->nodes.end() || nt->osm_id != n) continue;
+            const double x = static_cast<double>(nt->position.x) / 1000.0, y = static_cast<double>(nt->position.y) / 1000.0;
+            if (!first) len += std::hypot(x - px, y - py);
+            px = x; py = y; first = false;
+        }
+        return len;
+    };
+    {
+        for (std::size_t i = 0; i < mp.components.size(); ++i) {
+            const auto& cp = mp.profiles[i];
+            if (cp.fallback != ProfileFallback::None) continue;
+            for (const auto& nt : cp.notes) {
+                if (nt.junction) continue;
+                bool fork = false, found = false;
+                for (const auto& l : cp.landings) if (l.node_id == nt.node_id && l.secondary_way == nt.secondary_way) { fork = l.fork; found = true; }
+                if (!found) continue;
+                const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), nt.secondary_way, [](const auto& w, std::int64_t v) { return w.osm_id < v; });
+                const std::string cls = it != merged->ways.end() && it->osm_id == nt.secondary_way ? tag_of(*it, "highway") : "?";
+                const double ret = std::max(nt.fo_end, nt.fp_end);
+                landing_rows.push_back({mp.components[i].id, nt.node_id, nt.secondary_way, cls, fork, nt.max_shift, ret, ret > 0 ? nt.max_shift / ret : 0.0,
+                                        nt.class_rate, nt.need_rate, nt.clamped, nt.class_rate > 0 ? nt.max_shift / nt.class_rate : 0.0, way_length(nt.secondary_way)});
+            }
+        }
+        for (const auto& r : landing_rows)
+            std::printf("LANDING %lld %lld %lld %s %s shift %.3f return %.2f rate %.4f class_rate %.4f need_rate %.4f clamped %d class_return %.1f way_length %.1f\n",
+                        static_cast<long long>(r.comp), static_cast<long long>(r.node), static_cast<long long>(r.way), r.cls.c_str(), r.fork ? "fork" : "merge",
+                        r.shift, r.ret, r.rate, r.class_rate, r.need, r.clamped ? 1 : 0, r.need_len, r.way_len);
+    }
 
 
     struct Col {
@@ -1796,6 +1846,10 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     std::vector<std::string> clip_lines;
     std::size_t free_ends = 0;
     std::set<std::int64_t> tile_fallback_components;
+    // ROADS 2026-11-25 fallback gate (a): every component record a tile's lane-surface pass wrote, its reason by id (a conflict between
+    // two tiles is counted), compared with the region solve at the end
+    std::map<std::int64_t, ProfileFallback> tile_reason;
+    std::size_t tile_reason_conflict = 0, tile_comp_records = 0;
     for (std::int32_t ty = k0.y; ty <= k1.y; ++ty) {
         std::vector<Ticket<RoadGeomTile>> offs, ons;
         for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) {
@@ -1833,7 +1887,13 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
             }
             for (const auto& j : off->junctions) { ++tc.jbuilt_off; if (j.decline != JunctionDecline::None) ++tc.jdecl_off; }
             for (const auto& j : on->junctions) { ++tc.jbuilt_on; if (j.decline != JunctionDecline::None) ++tc.jdecl_on; }
-            for (const auto& c : on->lane_surfaces.components) if (c.fallback != ProfileFallback::None) tile_fallback_components.insert(c.id);
+            for (const auto& c : on->lane_surfaces.components) {
+                if (c.fallback != ProfileFallback::None) tile_fallback_components.insert(c.id);
+                if (!in) continue;   // an edge tile's ring reaches past the region solve (the inner-tile rule of the other gates)
+                ++tile_comp_records;
+                const auto [it, fresh] = tile_reason.emplace(c.id, c.fallback);
+                if (!fresh && it->second != c.fallback) ++tile_reason_conflict;
+            }
             std::map<Key, std::size_t> off_index;   // the encoding-10 entry of each (way, stretch)
             for (std::size_t e = 0; e < off->entries.size(); ++e)
                 off_index[Key{off->entries[e].way_id, off->entries[e].stretch.start_ref, off->entries[e].stretch.end_ref}] = e;
@@ -2144,6 +2204,100 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     std::printf("GSUM record_cross_tile_checks %zu\nGSUM record_cross_tile_mismatch %zu\n", record_checks, record_mismatch);
     std::printf("GSUM region_solved_components %zu\nGSUM region_fallback_components %zu\nGSUM tile_fallback_components_seen %zu\n",
                 solved_components, fallback_components, tile_fallback_components.size());
+    for (const auto& [why, n] : fallback_by_reason) std::printf("GSUM region_fallback.%s %zu\n", why.c_str(), n);
+    bool fallback_gate_ok = true;
+    // ROADS 2026-11-25 fallback gate. (a) two counts per reason must agree: the region's lane-surface pass (solve_lane_surfaces) against
+    // the deriver's per-tile pass (every component a tile recorded, by id), and against the census's own solve_components run.
+    // (b) every inner (not coverage-edge) fallback has a named reason. (c) the inner ones by reason and class, the 3 largest by extent.
+    {
+        std::size_t tile_vs_region = 0, tile_missing = 0, census_vs_region = 0;
+        std::map<std::string, std::pair<std::size_t, std::size_t>> by_reason;   // reason -> (tile count, region count over the same ids)
+        for (const auto& [id, fb] : tile_reason) {
+            const auto* rc = served->component(id);
+            if (!rc) { ++tile_missing; continue; }
+            if (rc->fallback != fb) ++tile_vs_region;
+            if (fb != ProfileFallback::None) ++by_reason[profile_fallback_name(fb)].first;
+            if (rc->fallback != ProfileFallback::None) ++by_reason[profile_fallback_name(rc->fallback)].second;
+        }
+        for (std::size_t i = 0; i < mp.components.size(); ++i) {
+            const auto* rc = served->component(mp.components[i].id);
+            if (!rc || rc->fallback != mp.profiles[i].fallback) ++census_vs_region;
+        }
+        std::printf("GSUM fallback_gate_a tile_records %zu tile_components %zu tile_conflicts %zu tile_vs_region_diff %zu tile_not_in_region %zu "
+                    "census_vs_region_diff %zu (gate: all 0)\n", tile_comp_records, tile_reason.size(), tile_reason_conflict, tile_vs_region, tile_missing,
+                    census_vs_region);
+        for (const auto& [why, n] : by_reason) std::printf("GSUM fallback_gate_a.%s tile %zu region %zu\n", why.c_str(), n.first, n.second);
+        struct Inner { std::size_t n = 0; std::map<std::string, std::size_t> cls; std::vector<std::pair<double, std::int64_t>> big; };
+        std::map<std::string, Inner> inner;
+        std::size_t unnamed = 0;
+        for (std::size_t i = 0; i < mp.components.size(); ++i) {
+            const auto& c = mp.components[i];
+            const auto fb = mp.profiles[i].fallback;
+            if (fb == ProfileFallback::None || c.outside_coverage) continue;
+            const char* pn = profile_fallback_name(fb);
+            std::string key = pn ? pn : "";
+            if (key.empty() || key == "?" || key == "other") { ++unnamed; key = "UNNAMED"; }
+            if (fb == ProfileFallback::Plan) {
+                // three causes share the enum value Plan: the plan's own fallback (its SurfaceFallback), an ordering cycle in the
+                // interval order without a sweep (order_cycle), and the merge cap (still conflicting after max_merge_rounds)
+                if (c.fallback != SurfaceFallback::None) {
+                    const char* sn = surface_fallback_name(c.fallback);
+                    key += std::string(".") + (sn ? sn : "UNNAMED");
+                } else if (mp.profiles[i].order_cycle) key += ".order_cycle";
+                else if (mp.unresolved > 0) key += ".merge_cap";
+                else { key += ".UNNAMED"; ++unnamed; }
+            }
+            auto& e = inner[key];
+            ++e.n;
+            for (const auto id : c.ways) {
+                const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const auto& w, std::int64_t v) { return w.osm_id < v; });
+                ++e.cls[it != merged->ways.end() && it->osm_id == id ? tag_of(*it, "highway") : std::string("?")];
+            }
+            e.big.push_back({c.extent_m, c.id});
+        }
+        fallback_gate_ok = tile_reason_conflict == 0 && tile_vs_region == 0 && tile_missing == 0 && census_vs_region == 0 && unnamed == 0;
+        std::printf("GSUM fallback_gate_b inner_unnamed %zu (gate 0) merge_unresolved %zu merge_rounds %d\n", unnamed, mp.unresolved, mp.rounds);
+        for (auto& [why, e] : inner) {
+            std::sort(e.big.begin(), e.big.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+            std::string cls, top;
+            for (const auto& [k, n] : e.cls) cls += (cls.empty() ? "" : ",") + k + ":" + std::to_string(n);
+            for (std::size_t i = 0; i < e.big.size() && i < 3; ++i) {
+                char b[64];
+                std::snprintf(b, sizeof b, "%s%lld(%.0fm)", i ? "," : "", static_cast<long long>(e.big[i].second), e.big[i].first);
+                top += b;
+            }
+            std::printf("GSUM fallback_inner.%s components %zu ways_by_class %s largest %s\n", why.c_str(), e.n, cls.c_str(), top.c_str());
+        }
+    }
+    {
+        struct Agg { std::size_t n = 0, over = 0, over2 = 0, clamped = 0, fits = 0; };
+        std::map<std::string, Agg> agg;
+        for (const auto& r : landing_rows) {
+            auto& a = agg[std::string(r.fork ? "fork." : "merge.") + r.cls];
+            ++a.n;
+            if (r.class_rate > 0 && r.rate > r.class_rate) ++a.over;
+            if (r.class_rate > 0 && r.rate > 2.0 * r.class_rate) ++a.over2;
+            if (r.clamped) ++a.clamped;
+            if (r.way_len >= 0 && r.need_len <= r.way_len) ++a.fits;   // a class-rate return fits on the secondary way itself
+        }
+        for (const auto& [k, a] : agg)
+            std::printf("GSUM landing.%s count %zu over_class_rate %zu over_2x %zu clamped %zu class_return_fits_way %zu\n", k.c_str(), a.n, a.over,
+                        a.over2, a.clamped, a.fits);
+        std::vector<const LandingRow*> worst;
+        for (const auto& r : landing_rows) if (r.fork && r.class_rate > 0) worst.push_back(&r);
+        std::sort(worst.begin(), worst.end(), [](const LandingRow* a, const LandingRow* b) {
+            const double x = a->rate / a->class_rate, y = b->rate / b->class_rate;
+            return x != y ? x > y : a->way < b->way;
+        });
+        for (std::size_t i = 0; i < worst.size() && i < 5; ++i)
+            std::printf("GSUM landing_worst_fork %lld %s node %lld shift %.3f return %.2f rate %.4f x_class %.2f need_rate %.4f clamped %d class_return %.1f way_length %.1f\n",
+                        static_cast<long long>(worst[i]->way), worst[i]->cls.c_str(), static_cast<long long>(worst[i]->node), worst[i]->shift, worst[i]->ret,
+                        worst[i]->rate, worst[i]->rate / worst[i]->class_rate, worst[i]->need, worst[i]->clamped ? 1 : 0, worst[i]->need_len, worst[i]->way_len);
+        for (const auto& r : landing_rows)
+            if (r.way == 105260802)
+                std::printf("GSUM landing_case %lld node %lld shift %.3f class_return %.1f way_length %.1f\n", static_cast<long long>(r.way),
+                            static_cast<long long>(r.node), r.shift, r.need_len, r.way_len);
+    }
     std::printf("GSUM served_entries_compared %zu\nGSUM served_inner_entries_compared %zu\nGSUM served_samples %zu\n", entries_compared, inner_compared, samples);
     std::printf("GSUM served_max_mm %.4f\nGSUM served_samples_over_0.5mm %zu\nGSUM served_inner_max_mm %.4f\nGSUM served_inner_samples_over_0.5mm %zu\n",
                 max_mm, samples_over, inner_max_mm, inner_over);
@@ -2177,7 +2331,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     // hard gates (ROADS 2026-11-25): tile independence of the reference line, the free ends' dropped / kept / clipped rule
     const bool gates_ok = cross_diff == 0 && ref_inner_diff == 0 && inner_n_over == 0 && free_class_disagree == 0 && dropped_centre_diff == 0 && kept_surface_diff <= static_cast<double>(L.value_step_mm) &&
                           clipped_open_diff <= static_cast<double>(L.value_step_mm) && clipped_solved_diff == 0 && owned_piece_diff == 0 &&
-                          piece_disagree == 0 && clip_step_over == 0;
+                          piece_disagree == 0 && clip_step_over == 0 && fallback_gate_ok;
     std::printf("GSUM hard_gates %s\n", gates_ok ? "pass" : "FAIL");
     return gates_ok ? 0 : 2;
 }

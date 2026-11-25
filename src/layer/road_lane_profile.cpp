@@ -1235,6 +1235,7 @@ struct LaneProfileSolver::Impl {
         double d_last_coarse = -1, d_last_loc = -1;   // census: the last g_free < 0 nose_step_m sample and the located d_last'
         double push_coarse = 0, push_loc = 0;          // census: the overlap part at those two stations (the ramp-out start)
         double g_max = 0, fo_end = 0, fp_end = 0, fp_v = 0;   // census (ROADS J2), see IntervalNote
+        double max_shift = 0;                                 // census (LANDING row), see IntervalNote
         int ramp_o = -1, ramp_p = -1;                         // census (ROADS S2), see IntervalNote
         int cap_o = 0, cap_p = 0;                             // census (ROADS S3), see IntervalNote
         std::vector<ComponentProfile::SharedStretch> stretches;
@@ -1433,6 +1434,7 @@ struct LaneProfileSolver::Impl {
             if (dd == 0.0 && out.node_target) o = sigma * w0 * c0 - p;
             if (!ds.empty()) out.need_rate = std::max(out.need_rate, std::abs((o + p) - (last_o + last_p)) / (dd - ds.back()));
             ds.push_back(dd); vo.push_back(o); vp.push_back(p);
+            out.max_shift = std::max(out.max_shift, std::abs(o + p));
             last_o = o; last_p = p;
         }
         if (n_free > 0) out.g_free_mean /= n_free;
@@ -2129,6 +2131,7 @@ struct LaneProfileSolver::Impl {
             nt.g_free0 = o.g_free0; nt.open_m = o.open_m; nt.open_rate = o.open_rate; nt.g_free_mean = o.g_free_mean;
             nt.d_last_coarse = o.d_last_coarse; nt.d_last_loc = o.d_last_loc; nt.push_coarse = o.push_coarse; nt.push_loc = o.push_loc;
             nt.g_max = o.g_max; nt.fo_end = o.fo_end; nt.fp_end = o.fp_end; nt.fp_v = o.fp_v;
+            nt.max_shift = o.max_shift;
             nt.ramp_o = o.ramp_o; nt.ramp_p = o.ramp_p;
             nt.cap_o = o.cap_o; nt.cap_p = o.cap_p;
             if (o.angle && !o.junction) angle = true;   // ROADS ruling P1: never for a junction interval
