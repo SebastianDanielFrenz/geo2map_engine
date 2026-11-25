@@ -105,7 +105,9 @@ TEST_CASE("ledger: append is atomic, pins origins, is idempotent and never re-im
     REQUIRE(e->has_value());
     CHECK((*e)->origins.size() == 2);
     CHECK(std::is_sorted((*e)->origins.begin(), (*e)->origins.end()));
-    for (const auto& i : *st->list_origin()) CHECK(i.pinned);
+    auto origins = st->list_origin();   // not a temporary in the range-for: the vector would die before the loop (ASan: stack-use-after-scope)
+    REQUIRE(origins.ok());
+    for (const auto& i : *origins) CHECK(i.pinned);
 
     // identical repeat (origins in another order): nothing new
     const OriginHash again[] = {h1, h2};

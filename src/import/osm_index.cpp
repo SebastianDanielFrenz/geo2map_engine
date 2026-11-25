@@ -25,6 +25,22 @@ namespace g2m::import {
 namespace {
 
 namespace fs = std::filesystem;
+
+// The text of the exception being handled. Windows clang-cl ASan moves a catch parameter away from the slot the MSVC EH runtime
+// writes (CLAUDE.md "Windows ASan caveat"), so an `e.what()` in a handler crashes in the asan leg only; this one function is
+// excluded from the instrumentation and the handlers catch by type (`...`).
+#if defined(__clang__)
+__attribute__((no_sanitize("address")))
+#endif
+std::string current_exception_text() {
+    try {
+        throw;
+    } catch (const std::exception& e) {
+        return e.what();
+    } catch (...) {
+        return "unknown exception";
+    }
+}
 using namespace g2m::decode::osm;
 
 static_assert(std::endian::native == std::endian::little, "the index files are little endian and written by memcpy");
@@ -616,8 +632,8 @@ Result<void> stage_nodes(const std::string& pbf, const fs::path& dir, const OsmI
         NodePass pass(by_id, tag_dat, tag_dir, opt);
         try {
             read_pbf(pbf, pass, nullptr, PbfEntities::Nodes);
-        } catch (const std::exception& e) {
-            return make_error(ErrorCode::Io, std::string("osm index: reading the PBF: ") + e.what());
+        } catch (...) {
+            return make_error(ErrorCode::Io, std::string("osm index: reading the PBF: ") + current_exception_text());
         }
         if (!pass.sorted()) return make_error(ErrorCode::Malformed, "osm index: PBF not sorted");
         if (!pass.error().empty()) return make_error(ErrorCode::Io, "osm index: " + pass.error());
@@ -750,8 +766,8 @@ Result<void> stage_ways(const std::string& pbf, const fs::path& dir, const OsmIn
         WayPass pass(nodes, cache, dat, wdir, tmp, long_tbl, opt);
         try {
             read_pbf(pbf, pass, nullptr, PbfEntities::Ways);
-        } catch (const std::exception& e) {
-            return make_error(ErrorCode::Io, std::string("osm index: reading the PBF (ways): ") + e.what());
+        } catch (...) {
+            return make_error(ErrorCode::Io, std::string("osm index: reading the PBF (ways): ") + current_exception_text());
         }
         if (!pass.sorted()) return make_error(ErrorCode::Malformed, "osm index: PBF not sorted (ways)");
         if (!pass.error().empty()) return make_error(ErrorCode::Io, "osm index: " + pass.error());
@@ -864,8 +880,8 @@ Result<void> stage_relations(const std::string& pbf, const fs::path& dir, const 
         RelPass pass(dat, rdir, tmp, opt);
         try {
             read_pbf(pbf, pass, nullptr, PbfEntities::Relations);
-        } catch (const std::exception& e) {
-            return make_error(ErrorCode::Io, std::string("osm index: reading the PBF (relations): ") + e.what());
+        } catch (...) {
+            return make_error(ErrorCode::Io, std::string("osm index: reading the PBF (relations): ") + current_exception_text());
         }
         if (!pass.sorted()) return make_error(ErrorCode::Malformed, "osm index: PBF not sorted (relations)");
         if (!pass.error().empty()) return make_error(ErrorCode::Malformed, "osm index: " + pass.error());
