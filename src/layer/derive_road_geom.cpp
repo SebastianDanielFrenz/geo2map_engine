@@ -111,7 +111,7 @@ Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& grap
         if (missing) { *complete = false; return refs; }
         if (!progress) return refs;
     }
-    return make_error(ErrorCode::LimitExceeded, std::string("roads.geom: ") + what + " closure did not converge");
+    return dependency_cap_error("roads.geom", "closure rounds", std::string(what) + " closure did not converge");
 }
 Result<std::vector<InputTileRef>> component_dependencies(const RoadGraphTile& graph, geo::UtmZone zone, std::span<const InputTile> inputs,
     std::span<const InputTileRef> stage_one_context, bool* complete) {
@@ -245,7 +245,7 @@ Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const
     std::vector<InputTileRef> context_refs, crossing_refs;
     auto expected = all_dependencies(*graph, request.target.zone, request.inputs, options_.lane_surfaces, &complete, &context_refs, &crossing_refs);
     if (!expected) return expected.error();
-    if (!complete) return make_error(ErrorCode::InvalidArgument, "roads.geom: incomplete dependency set");
+    if (!complete) return dependency_cap_error("roads.geom", "discovery stages", "incomplete dependency set");   // served: the stage budget ran out
     expected->push_back({std::string(kRoadGraphLayer), request.target}); std::sort(expected->begin(), expected->end());
     if (request.inputs.size() != expected->size()) return make_error(ErrorCode::InvalidArgument, "roads.geom: incomplete dependency set");
     std::set<InputTileRef> seen; std::vector<HeightTile> heights; std::vector<RoadGraphTile> context_tiles, crossing_tiles;
@@ -254,7 +254,7 @@ Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const
     for (const auto& input : request.inputs) {
         if (!std::binary_search(expected->begin(), expected->end(), input.ref) || !seen.insert(input.ref).second)
             return make_error(ErrorCode::Malformed, "roads.geom: unexpected or duplicate dependency");
-        if (input.body.size() > kMaxBodyRawSize - bytes) return make_error(ErrorCode::LimitExceeded, "roads.geom: input byte budget"); bytes += input.body.size();
+        if (input.body.size() > kMaxBodyRawSize - bytes) return dependency_cap_error("roads.geom", "input bytes", "input byte budget"); bytes += input.body.size();
         // A context graph tile outside the release's coverage is explicitly absent: no way is known there.
         if (input.ref.layer == kRoadGraphLayer && input.ref.key != request.target && !input.header) { absent_graph.push_back(input.ref.key); continue; }
         // Stage 12-1: an elev.base tile the release's coverage excludes is explicitly absent. The sampler reports it as missing,
