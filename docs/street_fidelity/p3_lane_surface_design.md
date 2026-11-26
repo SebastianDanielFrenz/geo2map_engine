@@ -673,8 +673,10 @@ stays encoding 10 until R5.
   the outermost counted lane). A row matches a side pattern (one kind, `lane` = through or change_end, `any`) and a forbid
   pattern; rows are tried in order and the first match wins; a symmetric row also matches mirrored. Rows: forbid both ->
   solid; left only -> solid_broken; right only -> broken_solid; lane/open -> none; lane/gore -> solid; lane/change_end ->
-  block; opposite/opposite -> centre; through/through -> broken; lane/outer -> solid. Centre, lane line and edge carry an
-  `if_unmarked: none`.
+  block; opposite/opposite -> centre; through/through -> broken; lane/outer -> solid. Centre, lane line, edge and gore edge
+  carry an `if_unmarked: none` (the gore edge since the ROADS C2 (ii) ruling, 2026-11-26, [assumed]: the row's source is a
+  marked-road rule; an unmarked road has no gore edge line. Home box: 199 of the 806 landings with gore samples changed,
+  census A/B row `MKUNMARK`).
 - Coverage: the loader enumerates every side pair the classifier can produce and rejects a table that leaves one
   uncovered, naming the pair (`marking_valid_pairs`).
 - `lane_change_end` within the class group's `block_marking_m` (motorway/trunk 300 m, primary to tertiary 100 m, other

@@ -181,7 +181,7 @@ TEST_CASE("M3 marking table: one key per row decides by that row", "[layer][mark
         {S(K::LaneThrough, true), S(K::LaneChangeEnd), 1, MarkingKind::SolidBroken, MarkingKind::SolidBroken},
         {S(K::LaneChangeEnd), S(K::LaneThrough, true), 2, MarkingKind::BrokenSolid, MarkingKind::BrokenSolid},
         {S(K::Open), S(K::LaneThrough), 3, MarkingKind::None, MarkingKind::None},
-        {S(K::LaneChangeEnd), S(K::Gore), 4, MarkingKind::Solid, MarkingKind::Solid},
+        {S(K::LaneChangeEnd), S(K::Gore), 4, MarkingKind::Solid, MarkingKind::None},   // ROADS C2 (ii): no gore edge line when unmarked
         {S(K::LaneChangeEnd), S(K::LaneThrough), 5, MarkingKind::Block, MarkingKind::Block},
         {S(K::LaneOpposite), S(K::LaneOpposite), 6, MarkingKind::Centre, MarkingKind::None},
         {S(K::LaneThrough), S(K::LaneThrough), 7, MarkingKind::Broken, MarkingKind::None},

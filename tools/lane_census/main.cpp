@@ -67,6 +67,11 @@
 //      with the per-way gore / open lists against each component's own lists; start_side / end_side = the changed metres on
 //      [0, split] / [split, L] of a two-component way, or the whole way of a one-component way under start_side)
 //      MKSHAREW way highway components split_m boundary from_m to_m old_kinds/new_kinds   (every changed boundary, at most 200)
+//      MKUNMARK landings N with_gore N changed N ways_changed N metres X   (ROADS C2 (ii) ruling 2026-11-26, A/B: the served runs with the table's
+//      lane|gore row without if_unmarked against the shipped table; a landing changed when a changed interval overlaps one of its
+//      gore samples' facing stations on either way, +-1 m)
+//      MKUNMARKC class landings N changed N   (per secondary highway class, landings with gore samples)
+//      MKUNMARKL node secondary_way primary_way class fork primary P lane_markings S/P   (every changed landing, at most 200)
 //   --geom-out also writes M way boundary from_m to_m kind (the views colour the boundary between the two stations)
 //   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length free_ov shared_pair (V2)
 //      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
@@ -1401,6 +1406,85 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                 std::printf("MKSPLITX %lld %s %u %.3f\n", static_cast<long long>(worst[i].way_id), w ? tag_of(*w, "highway").c_str() : "?",
                             static_cast<unsigned>(worst[i].boundaries), static_cast<double>(worst[i].length_mm) / 1000.0);
             }
+        }
+    }
+    {   // ROADS C2 (ii) A/B: the lane|gore row without its if_unmarked (the table before the ruling) against the shipped table
+        MarkingTable old_tab = builtin_marking_table_de();
+        std::size_t gore_rows = 0;
+        for (auto& r : old_tab.rows)
+            if (r.left == MarkingSidePattern::Lane && r.right == MarkingSidePattern::Gore) { r.has_unmarked = false; ++gore_rows; }
+        LaneSurfaceRules nw; nw.lane_graph = &lg; nw.surface = &sr; nw.profile = &pr;
+        LaneSurfaceRules od = nw; od.markings = &old_tab;
+        const auto a = solve_lane_surfaces(*builder, rr, od);
+        const auto b = solve_lane_surfaces(*builder, rr, nw);
+        if (gore_rows != 1 || !a || !b || a->ways.size() != b->ways.size()) std::printf("MKUNMARK error\n");
+        else {
+            // changed intervals per way, mm
+            std::map<std::int64_t, std::vector<std::pair<std::int64_t, std::int64_t>>> chg;
+            std::int64_t tot = 0;
+            for (std::size_t i = 0; i < a->ways.size(); ++i) {
+                const auto& wa = a->ways[i];
+                const auto& wb = b->ways[i];
+                if (wa.boundaries == wb.boundaries) continue;
+                for (std::size_t k = 0; k < wa.boundaries.size() && k < wb.boundaries.size(); ++k) {
+                    const auto& ba = wa.boundaries[k];
+                    const auto& bb = wb.boundaries[k];
+                    if (ba == bb) continue;
+                    std::vector<std::int64_t> ev;
+                    for (const auto* bm : {&ba, &bb}) for (const auto& r : bm->runs) { ev.push_back(r.from_mm); ev.push_back(r.to_mm); }
+                    std::sort(ev.begin(), ev.end());
+                    ev.erase(std::unique(ev.begin(), ev.end()), ev.end());
+                    const auto kind_at = [](const BoundaryMarkings& bm, std::int64_t st) {
+                        for (const auto& r : bm.runs) if (st >= r.from_mm && st < r.to_mm) return static_cast<int>(r.kind);
+                        return -1;
+                    };
+                    for (std::size_t e = 0; e + 1 < ev.size(); ++e) {
+                        const std::int64_t m0 = ev[e], m1 = ev[e + 1];
+                        if (kind_at(ba, m0 + (m1 - m0) / 2) == kind_at(bb, m0 + (m1 - m0) / 2)) continue;
+                        tot += m1 - m0;
+                        chg[wa.way_id].push_back({m0, m1});
+                    }
+                }
+            }
+            const auto hit = [&](std::int64_t w, double st) {
+                const auto it = chg.find(w);
+                if (it == chg.end()) return false;
+                const auto mm = static_cast<std::int64_t>(std::llround(st * 1000.0));
+                for (const auto& [lo, hi] : it->second) if (mm >= lo - 1000 && mm <= hi + 1000) return true;
+                return false;
+            };
+            std::map<std::string, std::pair<std::size_t, std::size_t>> per_class;
+            std::size_t landings = 0, with_gore = 0, changed = 0, printed = 0;
+            for (std::size_t i = 0; i < mp.components.size(); ++i) {
+                const auto& cp = mp.profiles[i];
+                if (cp.fallback != ProfileFallback::None) continue;
+                for (const auto& l : cp.landings) {
+                    ++landings;
+                    if (l.gore_samples.empty()) continue;
+                    ++with_gore;
+                    bool c = false;
+                    for (const auto& g : l.gore_samples) {
+                        if (hit(g.secondary_way, g.secondary_s)) c = true;
+                        if (g.primary_valid && hit(g.primary_way, g.primary_s)) c = true;
+                    }
+                    const auto* w = way_at(l.secondary_way);
+                    const std::string cls = w ? tag_of(*w, "highway") : "?";
+                    auto& pc = per_class[cls];
+                    ++pc.first;
+                    if (!c) continue;
+                    ++changed; ++pc.second;
+                    if (printed++ < 200) {
+                        const auto* pw = way_at(l.primary_way);
+                        const auto lm = [](const RoadGraphWay* x) { const std::string v = x ? tag_of(*x, "lane_markings") : std::string(); return v.empty() ? std::string("-") : v; };
+                        std::printf("MKUNMARKL %lld %lld %lld %s %s primary %s lane_markings %s/%s\n", static_cast<long long>(l.node_id),
+                                    static_cast<long long>(l.secondary_way), static_cast<long long>(l.primary_way), cls.c_str(), l.fork ? "fork" : "merge",
+                                    pw ? tag_of(*pw, "highway").c_str() : "?", lm(w).c_str(), lm(pw).c_str());
+                    }
+                }
+            }
+            for (const auto& [cls, n] : per_class) std::printf("MKUNMARKC %s landings %zu changed %zu\n", cls.c_str(), n.first, n.second);
+            std::printf("MKUNMARK landings %zu with_gore %zu changed %zu ways_changed %zu metres %.3f\n", landings, with_gore, changed, chg.size(),
+                        static_cast<double>(tot) / 1000.0);
         }
     }
     {   // ROADS C2 A/B: served runs with the per-way lists against each component's own
