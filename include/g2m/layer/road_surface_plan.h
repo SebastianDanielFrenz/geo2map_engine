@@ -53,6 +53,7 @@ struct ChainLeg {
     std::uint32_t ref = 0;
     bool leaves = false;
     double from_m = 0, to_m = 0;
+    double ref_m = 0;   // the way station of node `ref` (filled by plan_road_surfaces; read by the open-interval builder)
 };
 
 // The shared interval of one secondary way end: from the node along the secondary chain and its partner primary chain to the nose.
@@ -154,6 +155,12 @@ struct SurfacePlan {
     std::size_t fork_merge_nodes = 0;  // grade-separated nodes with at least one secondary end
     std::vector<std::int64_t> outside_coverage_nodes;   // way-end nodes in an absent roads.graph tile (coverage edge), ascending
 };
+
+// N1 rule 3: rebuilds every plan way's open (facing) intervals from the live intervals (not no_partner, node not a fallback node):
+// each opens the facing side of both chains from the node to secondary_open_m / primary_open_m along its legs (ChainLeg::ref_m), and
+// intervals on one side of a way that overlap are merged, keeping every owning node. plan_road_surfaces builds the same intervals;
+// solve_lane_surfaces calls this after ROADS rule c changed primary_open_m.
+void rebuild_open_intervals(SurfacePlan& plan);
 
 // The shared interval of `secondary` at node `graph` (match_node_lanes' result there).
 SharedInterval measure_shared_interval(const RoadReferenceBuilder& builder, const NodeLaneGraph& graph, const LaneGraphEnd& secondary,

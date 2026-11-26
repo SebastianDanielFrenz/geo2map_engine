@@ -98,7 +98,8 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
     if (!rd.keys(*p, "profile", {"max_shift_per_m", "min_lane_mm", "max_lane_mm", "overlap_tol_mm", "continuity_tol_mm", "max_knots",
                                     "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm",
                                     "junction_open_rate", "max_merge_rounds", "order_converge_m", "order_max_sweeps",
-                                    "shift_max_m_per_m", "frame_corridor_m", "join_floor_break_deg"})) return fail();
+                                    "shift_max_m_per_m", "frame_corridor_m", "join_floor_break_deg",
+                                    "landing_target_tol_mm", "landing_residual_list_mm", "split_shifted_edge_max_mm"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
@@ -112,7 +113,10 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
         !real_entry(rd, *p, "order_converge_m", 0.0001, 10.0, r.order_converge_m) ||
         !int_entry(rd, *p, "order_max_sweeps", 1, 100, r.order_max_sweeps) ||
         !real_entry(rd, *p, "frame_corridor_m", 0.05, 3.0, r.frame_corridor_m) ||
-        !real_entry(rd, *p, "join_floor_break_deg", 0.0, 90.0, r.join_floor_break_deg))
+        !real_entry(rd, *p, "join_floor_break_deg", 0.0, 90.0, r.join_floor_break_deg) ||
+        !int_entry(rd, *p, "landing_target_tol_mm", 1, 5000, r.landing_target_tol_mm) ||
+        !int_entry(rd, *p, "landing_residual_list_mm", 1, 50000, r.landing_residual_list_mm) ||
+        !int_entry(rd, *p, "split_shifted_edge_max_mm", 1, 50000, r.split_shifted_edge_max_mm))
         return fail();
     if (r.min_lane_mm > r.max_lane_mm) { rd.fail("profile: min_lane_mm <= max_lane_mm required"); return fail(); }
     if (!shift_max_entry(rd, *p, r)) return fail();
@@ -1237,6 +1241,8 @@ struct LaneProfileSolver::Impl {
         double g_max = 0, fo_end = 0, fp_end = 0, fp_v = 0;   // census (ROADS J2), see IntervalNote
         double max_shift = 0;                                 // census (LANDING row), see IntervalNote
         double brk_deg = 0, brk_at_m = 0, head0_deg = 0;      // census (landing design note), see IntervalNote
+        double g1_dev_m = -1, g1_at_m = 0, g2_short_m = 0, g2_at_m = 0, g3_resid_m = 0;   // census (landing gates), see IntervalNote
+        double primary_need_m = -1, fa_max_m = -1, g2_sec_m = 0;   // rule c / census, see IntervalNote
         int ramp_o = -1, ramp_p = -1;                         // census (ROADS S2), see IntervalNote
         int cap_o = 0, cap_p = 0;                             // census (ROADS S3), see IntervalNote
         std::vector<ComponentProfile::SharedStretch> stretches;
@@ -1489,7 +1495,7 @@ struct LaneProfileSolver::Impl {
         // its worst sample (tie: the smaller station), never closer than the min step, until every segment fits or the knot cap is hit
         const double h = rules.shared_knot_min_step_m;
         const double tol = static_cast<double>(rules.shared_fit_tol_mm) / 1000.0;
-        std::vector<double> fx, fo, fp;
+        std::vector<double> fx, fo, fp, fa;   // fa: census only, the sample's station on the primary chain (-1: invalid)
         std::vector<std::pair<double, double>> block;   // the blocking runs in chain distance: g_free < 0, padded by h on each side
         const auto note_block = [&](double dd, const GapAt& ga) {
             if (!ga.valid || !(ga.g_free < 0)) return;
@@ -1509,7 +1515,7 @@ struct LaneProfileSolver::Impl {
                     if (!(dd == 0.0 && out.node_target) && ga.g_free < 0 && ga.g_cur < 0 && ga.cos_theta >= min_cos) o = -ga.g_cur / ga.cos_theta;
                 } else o = lo;
                 if (dd == 0.0 && out.node_target) o = sigma * w0 * c0 - p;
-                fx.push_back(dd); fo.push_back(o); fp.push_back(p);
+                fx.push_back(dd); fo.push_back(o); fp.push_back(p); fa.push_back(ga.valid ? ga.a_sol : -1.0);
                 lo = o; lp = p;
             }
             // ruling I5 (ii): the located open end is a target sample too
@@ -1522,7 +1528,7 @@ struct LaneProfileSolver::Impl {
                     p = ga.d_shift / std::max(ga.cos_theta, min_cos);
                     if (ga.g_free < 0 && ga.g_cur < 0 && ga.cos_theta >= min_cos) o = -ga.g_cur / ga.cos_theta;
                 } else o = lo;
-                fx.push_back(dd); fo.push_back(o); fp.push_back(p);
+                fx.push_back(dd); fo.push_back(o); fp.push_back(p); fa.push_back(ga.valid ? ga.a_sol : -1.0);
             }
         }
         // located: the overlap part's data stretch ends at d_last' (a data knot from the fine targets when it is no nose_step_m
@@ -1586,6 +1592,36 @@ struct LaneProfileSolver::Impl {
                 const double a = static_cast<double>(i) * kStep;
                 const double bq = std::abs(head(a + 2.0) - head(a));
                 if (bq > out.brk_deg) { out.brk_deg = bq; out.brk_at_m = a; }
+            }
+        }
+        {   // census only (ROADS landing-shape ruling 2026-11-25, gates g1-g3) over the landing [0, d_last']:
+            // g1 the largest |built centre (Fo + Fp) - per-station target (overlap part + d_p part)| on the fine target samples;
+            // g2 the largest stretch by which a sample lies past either facing side's open interval (secondary chain station
+            // against secondary_open_m, its primary station against primary_open_m) - there a facing part would still be served;
+            // g3 |Fo + Fp| at d_last', the residual to the way's own reference
+            const auto at = [&](double dd) { return (Fo.knots.empty() ? 0.0 : Fo.at(dd)) + (Fp.knots.empty() ? 0.0 : Fp.at(dd)); };
+            if (d_last >= 0) {
+                out.g1_dev_m = 0;
+                for (std::size_t j = 0; j < fx.size() && fx[j] <= d1 + 1e-9; ++j) {
+                    const double e = std::abs(at(fx[j]) - (fo[j] + fp[j]));
+                    if (e > out.g1_dev_m) { out.g1_dev_m = e; out.g1_at_m = fx[j]; }
+                    if (fx[j] <= 0.0) continue;
+                    const double s = std::max({fx[j] - si.secondary_open_m, fa[j] >= 0.0 ? fa[j] - si.primary_open_m : 0.0, 0.0});
+                    if (s > out.g2_short_m) { out.g2_short_m = s; out.g2_at_m = fx[j]; }
+                    out.g2_sec_m = std::max(out.g2_sec_m, fx[j] - si.secondary_open_m);
+                    if (fa[j] >= 0.0) out.fa_max_m = std::max(out.fa_max_m, fa[j]);
+                }
+                out.g3_resid_m = std::abs(at(d1));
+                // ROADS rule c: the primary-chain station of the secondary's point at d_last' (fx ascending; the sample itself when
+                // d_last' is one, else linear between the bracketing valid samples, else the last valid sample before it)
+                std::size_t lo = fx.size(), hi = fx.size();
+                for (std::size_t j = 0; j < fx.size(); ++j) {
+                    if (fa[j] < 0.0) continue;
+                    if (fx[j] <= d1 + 1e-9) lo = j;
+                    else { hi = j; break; }
+                }
+                if (lo < fx.size() && (std::abs(fx[lo] - d1) <= 1e-9 || hi == fx.size())) out.primary_need_m = fa[lo];
+                else if (lo < fx.size()) out.primary_need_m = fa[lo] + (fa[hi] - fa[lo]) * (d1 - fx[lo]) / (fx[hi] - fx[lo]);
             }
         }
         if (d_last >= 0) { out.d_lo = std::max(0.0, d_first - step); out.d_hi = d_last_loc; }
@@ -2145,6 +2181,8 @@ struct LaneProfileSolver::Impl {
             nt.g_max = o.g_max; nt.fo_end = o.fo_end; nt.fp_end = o.fp_end; nt.fp_v = o.fp_v;
             nt.max_shift = o.max_shift;
             nt.brk_deg = o.brk_deg; nt.brk_at_m = o.brk_at_m; nt.head0_deg = o.head0_deg;
+            nt.g1_dev_m = o.g1_dev_m; nt.g1_at_m = o.g1_at_m; nt.g2_short_m = o.g2_short_m; nt.g2_at_m = o.g2_at_m; nt.g3_resid_m = o.g3_resid_m;
+            nt.primary_need_m = o.primary_need_m; nt.fa_max_m = o.fa_max_m; nt.g2_sec_m = o.g2_sec_m;
             nt.ramp_o = o.ramp_o; nt.ramp_p = o.ramp_p;
             nt.cap_o = o.cap_o; nt.cap_p = o.cap_p;
             if (o.angle && !o.junction) angle = true;   // ROADS ruling P1: never for a junction interval

@@ -593,6 +593,66 @@ std::vector<std::vector<std::int64_t>> dependency_cycles(std::vector<std::pair<s
 }
 } // namespace
 
+namespace {
+// N1 rule 3 over the ways `way_of` resolves (way id -> SurfaceWay, nullptr: not planned): the facing stretch of both chains of every
+// live interval, from the node to its open length along the legs (ChainLeg::ref_m), sorted and merged per way side into its open list.
+template <class Live, class WayOf>
+void build_open(const std::vector<SharedInterval>& intervals, const Live& live, const WayOf& way_of) {
+    std::map<std::int64_t, std::vector<OpenInterval>> raw;   // per way id; each way is merged on its own, so the order is immaterial
+    for (const auto& si : intervals) {
+        if (!live(si) || (si.secondary_open_m <= 0 && si.primary_open_m <= 0)) continue;
+        for (int which = 0; which < 2; ++which) {
+            const auto& legs = which == 0 ? si.secondary_legs : si.primary_legs;
+            const double open = which == 0 ? si.secondary_open_m : si.primary_open_m;
+            // facing side in the walk frame: the secondary faces right when it lies left of the primary
+            const bool facing_walk_left = which == 0 ? !si.secondary_left : si.secondary_left;
+            for (const auto& leg : legs) {
+                if (leg.from_m >= open) break;
+                const SurfaceWay* w = way_of(leg.way_id);
+                if (!w) continue;
+                const double s0 = leg.ref_m, run = std::min(leg.to_m, open) - leg.from_m;
+                OpenInterval oi;
+                oi.left = leg.leaves ? facing_walk_left : !facing_walk_left;
+                oi.from_m = std::clamp(leg.leaves ? s0 : s0 - run, 0.0, w->length_m);
+                oi.to_m = std::clamp(leg.leaves ? s0 + run : s0, 0.0, w->length_m);
+                oi.nodes = {si.node_id};
+                raw[leg.way_id].push_back(std::move(oi));
+            }
+        }
+    }
+    for (auto& [id, v] : raw) {
+        SurfaceWay* w = way_of(id);
+        std::sort(v.begin(), v.end(), [](const OpenInterval& a, const OpenInterval& b) {
+            if (a.left != b.left) return !a.left;
+            if (a.from_m != b.from_m) return a.from_m < b.from_m;
+            if (a.to_m != b.to_m) return a.to_m < b.to_m;
+            return a.nodes < b.nodes;
+        });
+        for (auto& x : v) {
+            auto& out = w->open;
+            if (!out.empty() && out.back().left == x.left && x.from_m <= out.back().to_m) {
+                out.back().to_m = std::max(out.back().to_m, x.to_m);
+                out.back().nodes.insert(out.back().nodes.end(), x.nodes.begin(), x.nodes.end());
+                std::sort(out.back().nodes.begin(), out.back().nodes.end());
+                out.back().nodes.erase(std::unique(out.back().nodes.begin(), out.back().nodes.end()), out.back().nodes.end());
+            } else out.push_back(std::move(x));
+        }
+    }
+}
+} // namespace
+
+void rebuild_open_intervals(SurfacePlan& plan) {
+    std::vector<std::int64_t> fb;
+    for (const auto& f : plan.fallback_nodes) fb.push_back(f.node_id);
+    std::sort(fb.begin(), fb.end());
+    const auto live = [&](const SharedInterval& si) { return !si.no_partner && !std::binary_search(fb.begin(), fb.end(), si.node_id); };
+    for (auto& w : plan.ways) w.open.clear();
+    build_open(plan.intervals, live, [&](std::int64_t id) -> SurfaceWay* {
+        const auto it = std::lower_bound(plan.ways.begin(), plan.ways.end(), id, [](const SurfaceWay& w, std::int64_t v) { return w.way_id < v; });
+        return it != plan.ways.end() && it->way_id == id ? &*it : nullptr;
+    });
+}
+
 SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRules& rr, const LaneGraphRules& lg,
                                const SurfacePlanRules& rules, std::span<const TileKey> absent_graph_tiles) {
     SurfacePlan plan;
@@ -788,7 +848,7 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
         }
     }
     // N1 rule 3: the open (facing) sides. Every live interval with a nose or a rejoin opens the facing side of each chain from the
-    // node to its open length; intervals on one side of a way that overlap are merged, keeping every owning node.
+    // node to its open length; intervals on one side of a way that overlap are merged, keeping every owning node (build_open).
     {
         const auto ref_station = [&](std::size_t wi, std::uint32_t ref) {
             double s = 0;
@@ -802,47 +862,14 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
             }
             return s;
         };
-        std::vector<std::vector<OpenInterval>> raw(nways);
-        for (const auto& si : plan.intervals) {
-            if (!live(si) || (si.secondary_open_m <= 0 && si.primary_open_m <= 0)) continue;
-            for (int which = 0; which < 2; ++which) {
-                const auto& legs = which == 0 ? si.secondary_legs : si.primary_legs;
-                const double open = which == 0 ? si.secondary_open_m : si.primary_open_m;
-                // facing side in the walk frame: the secondary faces right when it lies left of the primary
-                const bool facing_walk_left = which == 0 ? !si.secondary_left : si.secondary_left;
-                for (const auto& leg : legs) {
-                    if (leg.from_m >= open) break;
-                    const std::size_t wi = way_index(leg.way_id);
-                    if (wi >= nways) continue;
-                    const double s0 = ref_station(wi, leg.ref), run = std::min(leg.to_m, open) - leg.from_m;
-                    OpenInterval oi;
-                    oi.left = leg.leaves ? facing_walk_left : !facing_walk_left;
-                    oi.from_m = std::clamp(leg.leaves ? s0 : s0 - run, 0.0, sw[wi].length_m);
-                    oi.to_m = std::clamp(leg.leaves ? s0 + run : s0, 0.0, sw[wi].length_m);
-                    oi.nodes = {si.node_id};
-                    raw[wi].push_back(std::move(oi));
-                }
-            }
-        }
-        for (std::size_t wi = 0; wi < nways; ++wi) {
-            auto& v = raw[wi];
-            if (v.empty()) continue;
-            std::sort(v.begin(), v.end(), [](const OpenInterval& a, const OpenInterval& b) {
-                if (a.left != b.left) return !a.left;
-                if (a.from_m != b.from_m) return a.from_m < b.from_m;
-                if (a.to_m != b.to_m) return a.to_m < b.to_m;
-                return a.nodes < b.nodes;
-            });
-            for (auto& x : v) {
-                auto& out = sw[wi].open;
-                if (!out.empty() && out.back().left == x.left && x.from_m <= out.back().to_m) {
-                    out.back().to_m = std::max(out.back().to_m, x.to_m);
-                    out.back().nodes.insert(out.back().nodes.end(), x.nodes.begin(), x.nodes.end());
-                    std::sort(out.back().nodes.begin(), out.back().nodes.end());
-                    out.back().nodes.erase(std::unique(out.back().nodes.begin(), out.back().nodes.end()), out.back().nodes.end());
-                } else out.push_back(std::move(x));
-            }
-        }
+        for (auto& si : plan.intervals)
+            for (auto* legs : {&si.secondary_legs, &si.primary_legs})
+                for (auto& leg : *legs)
+                    if (const std::size_t wi = way_index(leg.way_id); wi < nways) leg.ref_m = ref_station(wi, leg.ref);
+        build_open(plan.intervals, live, [&](std::int64_t id) -> SurfaceWay* {
+            const std::size_t wi = way_index(id);
+            return wi < nways ? &sw[wi] : nullptr;
+        });
     }
     for (auto& w : sw) {
         for (auto* c : {&w.start, &w.end}) c->claim_m = std::max(c->relax_m, c->nose_m) + c->taper_m;

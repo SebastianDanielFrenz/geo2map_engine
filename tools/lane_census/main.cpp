@@ -58,8 +58,10 @@
 //      components; its marking runs switch from the start side's classification to the end side's at the split; a disagreement is
 //      the length inside the anchor gap where the two sides classify a boundary differently; gate: 0)
 //      MKSPLITC highway ways metres   (by class)   MKSPLITX way highway boundaries metres   (the three worst ways)
-//      MKSPLITS shifted_edge_ways N max_m X kind_change_ways N metres Y   (a boundary whose two sides give the same kind sequence
-//      inside the anchor gap only shifts a run edge; any other boundary is a kind change)
+//      MKSPLITS shifted_edge_ways N max_m X kind_change_ways N metres Y   (ROADS split47 ruling 2026-11-25: a boundary whose two
+//      components give the same kind sequence over the WHOLE way, or the same after dropping an unmarked end run one of them has,
+//      only shifts a run edge (C1, a known limitation); any other boundary is a kind change (listed, C2))
+//      MKSPLITG shifted_max_m X limit_m Y pass|FAIL kind_change_ways N   (gate: X <= split_shifted_edge_max_mm of the lane-graph limits)
 //      MKSPLITD way highway boundary metres gap_m shifted|kinds start_kinds/end_kinds   (every differing boundary)
 //   --geom-out also writes M way boundary from_m to_m kind (the views colour the boundary between the two stations)
 //   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length free_ov shared_pair (V2)
@@ -1386,6 +1388,9 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             }
             std::printf("MKSPLITS shifted_edge_ways %zu max_m %.3f kind_change_ways %zu metres %.3f\n", shifted_ways,
                         static_cast<double>(shifted_max) / 1000.0, change_ways, static_cast<double>(change_mm) / 1000.0);
+            std::printf("MKSPLITG shifted_max_m %.3f limit_m %.3f %s kind_change_ways %zu\n", static_cast<double>(shifted_max) / 1000.0,
+                        static_cast<double>(pr.split_shifted_edge_max_mm) / 1000.0, shifted_max <= pr.split_shifted_edge_max_mm ? "pass" : "FAIL",
+                        change_ways);
             for (std::size_t i = 0; i < worst.size() && i < 3; ++i) {
                 const auto* w = way_at(worst[i].way_id);
                 std::printf("MKSPLITX %lld %s %u %.3f\n", static_cast<long long>(worst[i].way_id), w ? tag_of(*w, "highway").c_str() : "?",
@@ -1698,7 +1703,8 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     const LaneSurfaceRules lane_rules{};
     const auto served = solve_lane_surfaces(*builder, rr, lane_rules, absent_graph);
     if (!served) { std::cerr << "solve_lane_surfaces: " << served.error().message << '\n'; return 1; }
-    const auto plan = plan_road_surfaces(*builder, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), absent_graph);
+    auto plan = plan_road_surfaces(*builder, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), absent_graph);
+    apply_open_extensions(plan, served->open_extensions);   // ROADS rule c: the census solver reads the served open intervals
     // ROADS ruling 2026-11-25 (2b, condition 4): the components falling back at the coverage edge, their ways by class, the nodes,
     // and how far inside the coverage each such way reaches (tiles, Chebyshev, from its nearest tile to the nearest absent one)
     {
@@ -1756,8 +1762,10 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                  fallback_components, std::chrono::duration<double>(Clock::now() - t_start).count());
     // ROADS 2026-11-25 (fork-landing finding): every rule-3 landing - its largest shift, the return length (node to where both ramp-outs
     // end), rate = shift / return length against the class rate, the clamped flag. Report only, no gate.
-    struct LandingRow { std::int64_t comp, node, way; std::string cls; bool fork; double shift, ret, rate, class_rate, need; bool clamped; double need_len, way_len; double fork_deg, brk_deg, brk_at, head0, dlast; };
+    struct LandingRow { std::int64_t comp, node, way; std::string cls; bool fork; double shift, ret, rate, class_rate, need; bool clamped; double need_len, way_len; double fork_deg, brk_deg, brk_at, head0, dlast;
+                       double g1, g1_at, g2, g2_at, g3, g2_sec, fa_max; double clip_rem = 0; };
     std::vector<LandingRow> landing_rows;
+    bool landing_gates_ok = true;
     const MergedProfiles mp = solve_components(solver, plan, lane_rules.surface_rules(), lane_rules.profile_rules());
     const auto way_length = [&](std::int64_t id) {
         const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const auto& w, std::int64_t v) { return w.osm_id < v; });
@@ -1788,13 +1796,15 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                 landing_rows.push_back({mp.components[i].id, nt.node_id, nt.secondary_way, cls, fork, nt.max_shift, ret, ret > 0 ? nt.max_shift / ret : 0.0,
                                         nt.class_rate, nt.need_rate, nt.clamped, nt.class_rate > 0 ? nt.max_shift / nt.class_rate : 0.0, way_length(nt.secondary_way),
                                         nt.cos_node_valid ? det::acos(std::clamp(nt.cos_node, -1.0, 1.0)) * 180.0 / 3.14159265358979323846 : -1.0,
-                                        nt.brk_deg, nt.brk_at_m, nt.head0_deg, nt.d_last_loc});
+                                        nt.brk_deg, nt.brk_at_m, nt.head0_deg, nt.d_last_loc, nt.g1_dev_m, nt.g1_at_m, nt.g2_short_m, nt.g2_at_m,
+                                        nt.g3_resid_m, nt.g2_sec_m, nt.fa_max_m});
             }
         }
         for (const auto& r : landing_rows)
-            std::printf("LANDING %lld %lld %lld %s %s shift %.3f return %.2f rate %.4f class_rate %.4f need_rate %.4f clamped %d class_return %.1f way_length %.1f fork_deg %.2f head0_deg %.2f brk_deg %.2f brk_at %.2f d_last %.2f\n",
+            std::printf("LANDING %lld %lld %lld %s %s shift %.3f return %.2f rate %.4f class_rate %.4f need_rate %.4f clamped %d class_return %.1f way_length %.1f fork_deg %.2f head0_deg %.2f brk_deg %.2f brk_at %.2f d_last %.2f g1 %.4f at %.2f g2 %.3f at %.2f g3 %.3f\n",
                         static_cast<long long>(r.comp), static_cast<long long>(r.node), static_cast<long long>(r.way), r.cls.c_str(), r.fork ? "fork" : "merge",
-                        r.shift, r.ret, r.rate, r.class_rate, r.need, r.clamped ? 1 : 0, r.need_len, r.way_len, r.fork_deg, r.head0, r.brk_deg, r.brk_at, r.dlast);
+                        r.shift, r.ret, r.rate, r.class_rate, r.need, r.clamped ? 1 : 0, r.need_len, r.way_len, r.fork_deg, r.head0, r.brk_deg, r.brk_at, r.dlast, r.g1, r.g1_at, r.g2,
+                        r.g2_at, r.g3);
     }
 
 
@@ -2307,6 +2317,76 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
             if (r.way == 105260802)
                 std::printf("GSUM landing_case %lld node %lld shift %.3f class_return %.1f way_length %.1f\n", static_cast<long long>(r.way),
                             static_cast<long long>(r.node), r.shift, r.need_len, r.way_len);
+        {   // ROADS landing-shape ruling 2026-11-25: g1 (|built centre - lane-linked target| <= landing_target_tol_mm over [0, d_last'])
+            // and g2 (no facing part served in (0, d_last']) are hard gates; g3 lists the landings still landing_residual_list_mm or more
+            // off the way's own reference at d_last'. Thresholds from the lane-graph limits data
+            const double tol1 = static_cast<double>(lane_rules.profile_rules().landing_target_tol_mm) / 1000.0;
+            const double lim3 = static_cast<double>(lane_rules.profile_rules().landing_residual_list_mm) / 1000.0;
+            std::size_t n = 0, g1_fail = 0, g2_fail = 0, g3_n = 0, clip_n = 0;
+            double g1_max = 0, g2_max = 0;
+            std::vector<const LandingRow*> g3_list;
+            // ROADS rule c: the served surfaces extend the primary's open length (served->open_extensions); g2's primary side is
+            // judged against that length, its secondary side as solved. The extensions are listed (old, need, new, clipped)
+            const auto find_ext = [&](std::int64_t node, std::int64_t way) -> const ServedLaneSurfaces::OpenExtension* {
+                for (const auto& e : served->open_extensions) if (e.node_id == node && e.secondary_way == way) return &e;
+                return nullptr;
+            };
+            const auto primary_open = [&](std::int64_t node, std::int64_t way) {
+                double v = -1;
+                for (const auto& si : plan.intervals) if (si.node_id == node && si.secondary.way_id == way) v = std::max(v, si.primary_open_m);
+                return v;
+            };
+            {
+                std::size_t grown = 0, clipped = 0;
+                double grow_max = 0;
+                for (const auto& e : served->open_extensions) {
+                    if (e.new_m > e.old_m) ++grown;
+                    if (e.clipped) ++clipped;
+                    grow_max = std::max(grow_max, e.new_m - e.old_m);
+                    std::printf("OPENEXT node %lld secondary %lld old %.3f need %.3f new %.3f grow %.3f%s\n", static_cast<long long>(e.node_id),
+                                static_cast<long long>(e.secondary_way), e.old_m, e.need_m, e.new_m, e.new_m - e.old_m, e.clipped ? " clipped" : "");
+                }
+                std::printf("GSUM open_extensions listed %zu grown %zu grow_max_m %.3f clipped %zu\n", served->open_extensions.size(), grown,
+                            grow_max, clipped);
+            }
+            for (auto& r : landing_rows) {
+                if (r.g1 < 0) continue;
+                const auto* e = find_ext(r.node, r.way);
+                const double open = e ? e->new_m : primary_open(r.node, r.way);
+                const double pri = r.fa_max >= 0 && open >= 0 ? std::max(0.0, r.fa_max - open) : 0.0;
+                // the extension clipped at the primary chain's end: the primary-side remainder is listed, not a failure (ROADS rule c)
+                if (e && e->clipped) { r.clip_rem = pri; r.g2 = std::max(r.g2_sec, 0.0); }
+                else r.g2 = std::max({r.g2_sec, pri, 0.0});
+            }
+            for (const auto& r : landing_rows) {
+                if (r.g1 < 0) continue;   // no overlap stretch
+                ++n;
+                g1_max = std::max(g1_max, r.g1); g2_max = std::max(g2_max, r.g2);
+                if (r.g1 > tol1) {
+                    ++g1_fail;
+                    std::printf("GATE landing_g1 %lld node %lld %s dev %.4f at %.2f d_last %.2f\n", static_cast<long long>(r.way),
+                                static_cast<long long>(r.node), r.cls.c_str(), r.g1, r.g1_at, r.dlast);
+                }
+                if (r.g2 > 0.0) {
+                    ++g2_fail;
+                    std::printf("GATE landing_g2 %lld node %lld %s short %.3f at %.2f d_last %.2f\n", static_cast<long long>(r.way),
+                                static_cast<long long>(r.node), r.cls.c_str(), r.g2, r.g2_at, r.dlast);
+                }
+                if (r.g3 > lim3) { ++g3_n; g3_list.push_back(&r); }
+                if (r.clip_rem > 0.0) {
+                    ++clip_n;
+                    std::printf("GSUM landing_g2_clipped %lld node %lld %s remainder %.3f d_last %.2f\n", static_cast<long long>(r.way),
+                                static_cast<long long>(r.node), r.cls.c_str(), r.clip_rem, r.dlast);
+                }
+            }
+            std::sort(g3_list.begin(), g3_list.end(), [](const LandingRow* a, const LandingRow* b) { return a->g3 != b->g3 ? a->g3 > b->g3 : a->way < b->way; });
+            for (const auto* r : g3_list)
+                std::printf("GSUM landing_g3 %lld node %lld %s %s residual %.3f d_last %.2f\n", static_cast<long long>(r->way),
+                            static_cast<long long>(r->node), r->cls.c_str(), r->fork ? "fork" : "merge", r->g3, r->dlast);
+            std::printf("GSUM landing_gates landings %zu g1_fail %zu (gate 0, tol %.3f m) g1_max %.4f g2_fail %zu (gate 0) g2_max %.3f "
+                        "g3_listed %zu (residual > %.3f m) g2_clipped_listed %zu\n", n, g1_fail, tol1, g1_max, g2_fail, g2_max, g3_n, lim3, clip_n);
+            landing_gates_ok = g1_fail == 0 && g2_fail == 0;
+        }
         {   // ROADS landing design note: fork angle and the resulting centre's largest 2 m heading change, by class (bins in degrees)
             const auto bin = [](double v) { return v < 0 ? 4 : v <= 3 ? 0 : v <= 10 ? 1 : v <= 20 ? 2 : 3; };
             std::map<std::string, std::array<std::array<std::size_t, 5>, 2>> h;
@@ -2353,7 +2433,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     // hard gates (ROADS 2026-11-25): tile independence of the reference line, the free ends' dropped / kept / clipped rule
     const bool gates_ok = cross_diff == 0 && ref_inner_diff == 0 && inner_n_over == 0 && free_class_disagree == 0 && dropped_centre_diff == 0 && kept_surface_diff <= static_cast<double>(L.value_step_mm) &&
                           clipped_open_diff <= static_cast<double>(L.value_step_mm) && clipped_solved_diff == 0 && owned_piece_diff == 0 &&
-                          piece_disagree == 0 && clip_step_over == 0 && fallback_gate_ok;
+                          piece_disagree == 0 && clip_step_over == 0 && fallback_gate_ok && landing_gates_ok;
     std::printf("GSUM hard_gates %s\n", gates_ok ? "pass" : "FAIL");
     return gates_ok ? 0 : 2;
 }

@@ -68,7 +68,12 @@ struct SplitBoundaryDetail {
     std::uint16_t boundary = 0;
     std::int64_t length_mm = 0;                  // differing length on this boundary
     std::vector<MarkingKind> start_kinds, end_kinds;
-    bool shifted_edge() const noexcept { return start_kinds == end_kinds; }
+    // ROADS ruling 2026-11-25 (split47 C1): the gap-only sequences above cannot tell an edge that falls across the gap boundary from a
+    // kind conflict, so the class is taken over the WHOLE way: the two components' full run lists (adjacent equal kinds merged) give
+    // the same kind sequence, or the same after dropping an unmarked (none) run at a way end that only one component has (a landing's
+    // unmarked stretch of zero length in the other). Census only; nothing served reads it.
+    bool whole_way_shifted = false;
+    bool shifted_edge() const noexcept { return whole_way_shifted; }
 };
 struct SplitDisagreement {
     std::int64_t way_id = 0;
@@ -84,6 +89,15 @@ struct ServedLaneSurfaces {
     std::vector<GoreArea> gores;                              // of solved components, ascending (node, secondary way)
     std::size_t two_component_ways = 0;                       // served ways with two solved components
     std::vector<SplitDisagreement> split_disagreements;       // ascending way id
+    // ROADS rule c (2026-11-25): a landing whose secondary point at d_last' projects past the primary's open interval. The primary's
+    // open length is extended to that station (need_m), rounded up to the station step, clipped at the primary chain's end
+    // (clipped: the rest stays uncovered, listed). One entry per affected interval, ascending (node, secondary way).
+    struct OpenExtension {
+        std::int64_t node_id = 0, secondary_way = 0;
+        double old_m = 0, need_m = 0, new_m = 0;
+        bool clipped = false;
+    };
+    std::vector<OpenExtension> open_extensions;
     const ServedLaneWay* find(std::int64_t way_id) const noexcept;
     // every component of the way (solved or not), ascending id; empty: the way has no linked end
     std::vector<std::int64_t> components_of(std::int64_t way_id) const;
@@ -92,6 +106,11 @@ struct ServedLaneSurfaces {
 // plan_road_surfaces, LaneProfileSolver, solve_components (merge rounds) and the marking table over `builder`'s graph. A component
 // with a node outside that graph is truncated and takes the plan fallback, so the caller's graph must hold whole components (the
 // deriver's ring walk). `absent_graph_tiles`: plan_road_surfaces' coverage edge (the absent roads.graph tiles the caller knows).
+// ROADS rule c: sets each listed interval's primary open length to the extension's new_m and rebuilds the ways' open intervals
+// (rebuild_open_intervals). solve_lane_surfaces applies its own extensions to its plan with it; a caller holding a second plan of the
+// same graph (the census) applies served.open_extensions so its solver reads the same open intervals as the served record.
+void apply_open_extensions(SurfacePlan& plan, std::span<const ServedLaneSurfaces::OpenExtension> extensions);
+
 Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneSurfaceRules& rules = {},
                                                std::span<const TileKey> absent_graph_tiles = {});
 

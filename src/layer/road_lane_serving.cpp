@@ -53,15 +53,57 @@ const LaneComponentRecord* ServedLaneSurfaces::component(std::int64_t id) const 
     return it != components.end() && it->id == id ? &*it : nullptr;
 }
 
+void apply_open_extensions(SurfacePlan& plan, std::span<const ServedLaneSurfaces::OpenExtension> extensions) {
+    bool changed = false;
+    for (const auto& e : extensions)
+        for (auto& si : plan.intervals)
+            if (si.node_id == e.node_id && si.secondary.way_id == e.secondary_way && e.new_m > si.primary_open_m) {
+                si.primary_open_m = e.new_m;
+                changed = true;
+            }
+    if (changed) rebuild_open_intervals(plan);
+}
+
 Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneSurfaceRules& rules,
                                                std::span<const TileKey> absent_graph_tiles) {
     const auto& lg = rules.lane_graph_rules();
     const auto& sr = rules.surface_rules();
     const auto& pr = rules.profile_rules();
-    const auto plan = plan_road_surfaces(builder, road_rules, lg, sr, absent_graph_tiles);
+    auto plan = plan_road_surfaces(builder, road_rules, lg, sr, absent_graph_tiles);
     LaneProfileSolver solver(builder, road_rules, lg, sr, pr, plan);
     const MergedProfiles mp = solve_components(solver, plan, sr, pr);
     ServedLaneSurfaces out;
+    // ROADS rule c (2026-11-25): the solved landing's secondary point at d_last' projects onto the primary chain at primary_need_m; the
+    // primary's facing side must be open up to there (g2 on both sides). The secondary side, d_last', the shape and c(0) stay as solved:
+    // only the primary's open length grows, rounded up to the station step and clipped at the primary chain's end. The solver reads the
+    // plan by reference, so the markings and the serving below see the rebuilt open intervals; the placement above never read them.
+    {
+        const std::int64_t step = rules.surface_limits().station_step_mm;
+        std::map<std::pair<std::int64_t, std::int64_t>, double> need;   // (node, secondary way) -> primary station
+        for (std::size_t i = 0; i < mp.components.size(); ++i) {
+            if (mp.profiles[i].fallback != ProfileFallback::None) continue;
+            for (const auto& nt : mp.profiles[i].notes) {
+                if (nt.primary_need_m < 0) continue;
+                auto& v = need[{nt.node_id, nt.secondary_way}];
+                v = std::max(v, nt.primary_need_m);
+            }
+        }
+        for (const auto& si : plan.intervals) {
+            const auto it = need.find({si.node_id, si.secondary.way_id});
+            if (it == need.end()) continue;
+            std::int64_t r = lane_station_round_mm(it->second, step);
+            if (static_cast<double>(r) / 1000.0 < it->second) r += step;   // rounded up
+            const double want = static_cast<double>(r) / 1000.0;
+            if (!(want > si.primary_open_m)) continue;
+            ServedLaneSurfaces::OpenExtension e;
+            e.node_id = si.node_id; e.secondary_way = si.secondary.way_id;
+            e.old_m = si.primary_open_m; e.need_m = it->second;
+            e.clipped = want > si.primary_chain_m;
+            e.new_m = std::max(si.primary_open_m, std::min(want, si.primary_chain_m));
+            out.open_extensions.push_back(e);
+        }
+        apply_open_extensions(plan, out.open_extensions);
+    }
     // one piece per (solved component, way): merged per way below
     struct Piece {
         std::int64_t way_id = 0, component = 0;
@@ -187,6 +229,18 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
                             out_kinds.push_back(r.kind);
                 };
                 kinds_in_gap(ra, d.start_kinds); kinds_in_gap(rb, d.end_kinds);
+                const auto way_kinds = [](const std::vector<MarkingRun>& runs) {
+                    std::vector<MarkingKind> k;
+                    for (const auto& r : runs) if (r.to_mm > r.from_mm && (k.empty() || k.back() != r.kind)) k.push_back(r.kind);
+                    return k;
+                };
+                const auto ka = way_kinds(ra), kb = way_kinds(rb);
+                const auto drop_end_none = [](const std::vector<MarkingKind>& longer, const std::vector<MarkingKind>& shorter) {
+                    if (longer.size() != shorter.size() + 1) return false;
+                    if (longer.front() == MarkingKind::None && std::equal(longer.begin() + 1, longer.end(), shorter.begin())) return true;
+                    return longer.back() == MarkingKind::None && std::equal(longer.begin(), longer.end() - 1, shorter.begin());
+                };
+                d.whole_way_shifted = ka == kb || (!ka.empty() && drop_end_none(ka, kb)) || (!kb.empty() && drop_end_none(kb, ka));
                 dis.detail.push_back(std::move(d));
             }
             sw.boundaries.push_back(std::move(bm));

@@ -59,6 +59,12 @@ struct LaneProfileRules {
     std::int32_t order_max_sweeps = 0;
     double frame_corridor_m = 0;         // ROADS ruling X3t: the hard corridor of the lane-profile frame (ReferenceFitLimits::hard_corridor_m)
     double join_floor_break_deg = 0;     // ROADS ruling 2026-11-25: ReferenceFitLimits::join_floor_break_deg
+    // ROADS landing-shape ruling 2026-11-25, census gates only (nothing built reads them): g1 |built rule-3 centre - per-station
+    // lane-linked target| over [0, d_last'], and g3 the residual to the way's own reference at d_last' above which a landing is listed
+    std::int32_t landing_target_tol_mm = 0;
+    std::int32_t landing_residual_list_mm = 0;
+    // ROADS split47 ruling 2026-11-25 (C1), census gate only: the largest in-gap length of a shifted run edge of a two-component way
+    std::int32_t split_shifted_edge_max_mm = 0;
     ContentHash content_sha256{};
     friend bool operator==(const LaneProfileRules&, const LaneProfileRules&) = default;
 };
@@ -311,6 +317,16 @@ struct ComponentProfile {
         // sampled every 0.25 m from the node to 2 m past the later ramp-out end; brk_deg the largest change over any 2 m, at brk_at_m
         // (window start), and the relative heading at the node (head0_deg)
         double brk_deg = 0, brk_at_m = 0, head0_deg = 0;
+        // census only (ROADS landing-shape ruling 2026-11-25, gates g1-g3) over the landing [0, d_last'] (g1_dev_m -1: no overlap
+        // stretch): g1 the largest |built centre (overlap part + d_p part) - per-station lane-linked target| on the
+        // shared_knot_min_step_m samples, at g1_at_m; g2 the largest station past either facing side's open interval (a facing part
+        // still served there), at g2_at_m; g3 |built centre| at d_last', the residual to the way's own reference
+        double g1_dev_m = -1, g1_at_m = 0, g2_short_m = 0, g2_at_m = 0, g3_resid_m = 0;
+        // ROADS rule c (2026-11-25): primary_need_m the primary-chain station of the projection of the secondary's point at d_last'
+        // (linear between the fine samples; -1: no valid projection) - solve_lane_surfaces extends the primary's open interval to
+        // cover it; census: fa_max_m the largest primary station over the samples in (0, d_last'], g2_sec_m g2's secondary-side
+        // part alone (the census judges the primary side against the extended interval)
+        double primary_need_m = -1, fa_max_m = -1, g2_sec_m = 0;
         // census only (ROADS ruling S2): where the overlap part's (ramp_o) and the d_p part's (ramp_p) ramp-out went when the data
         // reached the chain end: -1 the data stopped before the chain end (or no last leg), 0 not at the chain end, 1 placed on the
         // same way beyond the chain stop, 2 the way ends at the stop at a node of degree >= 3 (dropped, as before), 3 the way ends at

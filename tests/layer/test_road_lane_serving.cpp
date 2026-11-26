@@ -12,6 +12,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <string>
 
 using namespace g2m;
@@ -931,4 +932,57 @@ TEST_CASE("E7e coverage edge: a node in an absent graph tile is no junction, wha
         CAPTURE(bad);
         CHECK(bad > 0);
     }
+}
+
+// SV5 (ROADS rule c, 2026-11-25): a oneway residential fork at 15 deg off a two-lane oneway primary, the secondary ending after 5 m at
+// a crossing road, so its chain stops with overlap still present (d_last' = the secondary's open end). The secondary's point at d_last'
+// then projects onto the primary past the plan's primary open end; rule c extends the primary's facing open interval to cover that
+// projection (rounded up to the station step, by at most 0.5 m here) and leaves the secondary side alone. Recorded sabotage
+// (2026-11-25): with the assignment `si.primary_open_m = e.new_m` in solve_lane_surfaces removed, the g2-equivalent check fails
+// (way 10's facing open interval ends at 5.000 m, the projection lies at 5.186 m).
+TEST_CASE("SV5 rule c: the primary's open interval covers the secondary's d_last' projection", "[layer][lane_surface]") {
+    const double r = 15 * 3.14159265358979323846 / 180.0;
+    const double x5 = 1000 + 5 * std::cos(r), y5 = 500 - 5 * std::sin(r);
+    RoadGraph g;
+    g.nodes = {{1, at(800, 500)}, {2, at(1000, 500)}, {3, at(1400, 500)}, {5, at(x5, y5)},
+               {6, at(x5 + 200 * std::sin(r), y5 + 200 * std::cos(r))}, {7, at(x5 - 200 * std::sin(r), y5 - 200 * std::cos(r))}};
+    const Tags t{{"highway", "residential"}, {"oneway", "yes"}, {"lanes", "1"}};
+    const Tags tp{{"highway", "residential"}, {"oneway", "yes"}, {"lanes", "2"}};
+    g = with_edges(std::move(g), {way(11, {1, 2}, tp), way(10, {2, 3}, tp), way(12, {2, 5}, t), way(14, {6, 5, 7}, Tags{{"highway", "residential"}})});
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto& sr = builtin_surface_plan_rules_de();
+    const auto& pr = builtin_lane_profile_rules_de();
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), sr);
+    const SharedInterval* si = nullptr;
+    for (const auto& x : plan.intervals) if (x.node_id == 2 && x.secondary.way_id == 12) si = &x;
+    REQUIRE(si);
+    const LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), sr, pr, plan);
+    const auto mp = solve_components(solver, plan, sr, pr);
+    double need = -1;
+    for (const auto& p : mp.profiles) {
+        REQUIRE(p.fallback == ProfileFallback::None);
+        for (const auto& n : p.notes) if (n.node_id == 2 && n.secondary_way == 12) need = std::max(need, n.primary_need_m);
+    }
+    CAPTURE(need, si->primary_open_m, si->secondary_open_m);
+    REQUIRE(need > si->primary_open_m);   // the projection lands past the plan's open end
+    const auto s = solve_lane_surfaces(*b, builtin_road_rules_de());
+    REQUIRE(s);
+    // g2-equivalent: the primary's facing open interval reaches the projection
+    const auto* w10 = s->find(10);
+    REQUIRE(w10);
+    double open_to = 0;
+    for (const auto& o : w10->open) if (o.from_m <= 0) open_to = std::max(open_to, o.to_m);
+    CAPTURE(open_to);
+    CHECK(open_to >= need);
+    REQUIRE(s->open_extensions.size() == 1);
+    const auto& e = s->open_extensions[0];
+    CHECK(e.node_id == 2);
+    CHECK(e.secondary_way == 12);
+    CHECK_FALSE(e.clipped);
+    CHECK(e.new_m - e.old_m <= 0.5 + 0.001);
+    // the secondary side is unchanged: way 12's open intervals equal the plan's secondary open length
+    const auto* w12 = s->find(12);
+    REQUIRE(w12);
+    for (const auto& o : w12->open) CHECK(o.to_m <= si->secondary_open_m + 1e-9);
 }
