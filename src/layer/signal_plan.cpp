@@ -192,7 +192,7 @@ Result<std::vector<SignalPlan>> build_signal_plans(const RoadGeomTile& tile, con
         ap.dir_x = forward ? ux : -ux; ap.dir_y = forward ? uy : -uy;
         std::vector<std::pair<double, double>> groups;
         ap.lanes = static_cast<std::uint32_t>(furniture_lane_groups(*entry.cross_section, entry.profile->reference.length_m, ap.station_m,
-            static_cast<LaneDirection>(std::get<2>(key)), groups));
+            static_cast<LaneDirection>(std::get<2>(key)), groups, lane_record_of(tile, std::get<1>(key))));
         ap.heads = std::move(a.heads);
         std::sort(ap.heads.begin(), ap.heads.end(), [](const SignalHead& l, const SignalHead& r) {
             return std::tie(l.left, l.x, l.y) < std::tie(r.left, r.x, r.y); });

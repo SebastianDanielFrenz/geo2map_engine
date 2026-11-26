@@ -1,4 +1,4 @@
-# g2m.roads.geom encoding 10 / version 1
+# g2m.roads.geom encoding 10 / version 1 (encoding 11: section 9)
 
 Level-2 baked geometry, explicitly selected. Complete original topology and
 midpoint ownership are retained. Every canonical graph stretch has exactly
@@ -209,6 +209,213 @@ ascending by entry and, within one entry, disjoint and ascending by station
 rejected by the writer. The profile of the entry over the deck is the masked
 fit (D54); a consumer builds the deck mesh and collider from that profile and
 leaves the terrain under it uncarved by the upper road (D58).
+
+## Section 9: lane surfaces (encoding 11, not yet written by the deriver)
+
+Encoding 11 (street fidelity P3 layer 5, phase R5, design
+`docs/street_fidelity/p3_lane_surface_design.md` 2.7, vault G2M-037) is encoding
+10 plus section 9. Sections 1-8 are byte-identical to encoding 10's. The decoder
+requires exactly sections 1 to 9 for encoding 11. Encoding 10 and older reject
+a tile with lane surfaces, and an encoding-10 decoder rejects 11. The deriver
+writes 11 only with `RoadGeomDeriverOptions::lane_surfaces` (off by default; with
+it off the deriver, its config text and every tile are as before, so the
+encoding-10 goldens are unchanged). With it on, the deriver also walks the
+lane-surface ring (`lane_surface_dependencies`, after the tunnel walk, 24 more
+discovery stages): every roads.graph tile within 2 x `component_max_extent_m` +
+`shared_max_m` (1500 + 400 m) of the tile ways' nodes, round after round until
+nothing new, so every tile holding a way sees that way's whole components and
+writes the same bytes for it.
+
+All values are integers: stations, values and lengths in mm, Hermite slopes in
+nm/m. The solver truncates its slopes to 1e-9 m/m, so the slopes are stored
+exactly.
+
+Every bound and quantisation step below comes from the `lane_surface` block of
+`data/road_rules/de_lane_graph.json` (plus the `profile` block's `max_knots`),
+loaded by `load_lane_surface_limits`; the numbers here are that file's values
+today. The writer, the validator and the decoder all take the limit set; the
+decoder rejects a count above a limit before reading it. A stored station, open
+end or run length must be a multiple of `station_step_mm`, a knot value of
+`value_step_mm`, a Hermite slope of `slope_step_nm_per_m` (all 1 today), and
+`lane_part_record` rounds to those steps.
+
+Reconstruction bound: a boundary read from the record (`lane_surface_boundaries`) differs from the
+solver's (`served_boundaries`) at station s by at most n x value_step_mm / 2 + station_step_mm / 2 x
+the sum of the involved parts' segment slopes at s. n is the number of non-empty parts the boundary
+is built from (the offset's, the anchor band's weighted by the anchor's side - 0 left, 1/2 centre, 1
+right, its complement for the boundary across it - and every band between it and the anchor); the
+slope of a part is the largest |dv/ds| of the segment holding s (2 dv/ds for a smooth step, the
+extremum of the slope polynomial for a Hermite cubic, 0 outside the knots), weighted the same way.
+Every term is read from the record and the limit set; no part knot shares a station with another
+part's, so the roundings do not cancel and cannot be quantised cumulatively without adding knots.
+The lane census gate (`g2m_lane_census --gates`) checks it every metre on every inner-tile entry.
+
+Layout:
+- `varint component_count`, then per component `svarint id` (a delta from the
+  previous id, starting at 0) and `u8 fallback` (`ProfileFallback`; 0 = none).
+- `varint entry_count`. It must equal section 1's entry count.
+- Per entry, `u8 kind`:
+  - 0: no record. Section 3's cross-section serves the entry (a fallback
+    component, or a way with no linked end).
+  - 1: a lane-profile record:
+    - `varint component_count`, then that many `svarint` component ids, in way
+      direction (the component holding the way's start side first), never
+      sorted by id;
+    - `varint edge_band_mm`: the way class's `taper.edge_band_m` (R5 D3): outside an open
+      interval the facing non-counted bands ramp back in over this length; 0 when the record
+      has no open interval;
+    - the offset parts;
+    - the width parts of each band of the entry's section-3 cross-section;
+    - `varint open_count`, then per open interval: `u8 side` (1 left),
+      `svarint from_mm`, `varint length_mm`, `varint node_count`, `svarint`
+      nodes;
+    - `varint boundary_count`, then per interior boundary: `u16 boundary`,
+      `varint run_count`, then per run `varint length_mm`, `u8 MarkingKind`.
+- Parts: `varint part_count`, then per part:
+  - `u8 flags`: bit 0 = Hermite (else step), bit 1 = secondary rule, bit 2 = taper;
+  - `svarint node`;
+  - `varint knot_count`;
+  - per knot: the station (the first knot `svarint s_mm`, every later one
+    `varint ds_mm`, a delta from the previous station), `svarint v_mm`, and
+    `svarint slope_nm_per_m` for a Hermite part only.
+- `varint gore_count`, then per gore: `svarint node`, `svarint secondary_way`,
+  `u8 hatched`, `varint widest_mm`, `varint vertex_count`, and the vertices as
+  `svarint` x/y deltas in world mm, starting at (0, 0).
+
+Validation (hard errors, `tests/layer/test_road_lane_surface.cpp` LS3, LS6, LS7):
+- Entry length at most `max_length_mm` (100 km).
+- Knots:
+  - 1..`max_knots` (128) per part, strictly ascending; every knot in [0, round(length)], except that the first may
+    lie before 0 and the last beyond round(length), each by at most `max_length_mm`: a kind-1 entry is the
+    whole-way solve cut at its stretch stations, and a part keeps the knots that bracket the cut, so the stored
+    function equals the solver's on the entry (a smooth-step or Hermite segment cannot be split exactly);
+  - |value| <= `max_value_mm` (100 m);
+  - on the quantisation grid;
+  - no slope on a step part.
+- Parts: at most `max_parts` (64) per function.
+- Bands: a record has exactly one width function per band, and only an entry
+  with a cross-section and a profile may carry one.
+- Open intervals:
+  - at most `max_open` (64), each with -edge_band <= from < to <= length + edge_band, ends on the grid: an
+    interval of the way up to one edge band beyond the entry still ramps the entry's facing bands, so it is kept;
+  - edge band in [0, `max_length_mm`], on the grid, and 0 when the record has no open interval;
+  - 1..`max_open_nodes` (16) nodes per interval, ascending and unique;
+  - ascending by (side, from) and non-overlapping per side.
+- Boundaries:
+  - at most `max_boundaries` (64), interior (1..bands-1), ascending and unique;
+  - 1..`max_runs` (1024) runs: length > 0 and on the grid, a valid kind, neighbours differ, lengths sum to the
+    entry's length in mm.
+- Components: a record lists 1..`max_record_components` (2) components, distinct,
+  each listed with fallback 0; the section's component list is ascending and
+  unique.
+- Gores: 3..`max_gore_points` (512) vertices, 0 <= widest <= `max_length_mm`, ascending and unique by (node,
+  secondary way).
+- The section has no trailing bytes.
+
+`lane_part_function` evaluates a stored part as the solver's `KnotFunction`, and
+`lane_part_record` converts a solved part.
+
+Consumer evaluation (R5 D3): `lane_surface_boundaries(xs, record, s, out)` (allocation-free; it
+reads each part through `lane_part_value`, bit-identical to `lane_part_function(part).at(s)`) gives
+the entry's band boundaries at station s: section 3's free widths plus the width parts, the anchor
+band placed at the summed offset parts (the arithmetic of `WayProfile::boundaries_at`), then on each
+side with an open interval the non-counted bands outside the outermost counted non-parking band
+scaled by m = smoothstep(distance to the nearest interval of that side / edge band), m = 0 inside
+one (`LaneProfileSolver::served_boundaries`). The consumer API (`carriageway_edges`,
+`driving_lane_edges`, `carve_footprint`, `driving_lanes_at`) takes the record as an optional last
+argument (`lane_record_of(tile, entry)`: the kind-1 record or null); without it (kind 0, encoding 10)
+it reads `boundaries_at` as before. Every tile consumer reads kind-1 entries through it: the
+junctions, the road surface, the furniture (lane groups, crossing and signal edges; the decode-time
+line-span check too), the signal plans, the road envelope, and the terrain carve, whose merged tile
+carries the record of the chosen copy of each entry (test E6b).
+
+Free ends (ROADS ruling 1): a solved way's first or last node that is not a linked node of any of
+its solved components (a fallback component's node, or no link) is governed by no solved rule, so
+the entry there keeps encoding 10's join ramp as exact Step parts tagged with that node
+(`keep_join_ramps`): an offset ramp d over a becomes the part (L - a, 0) -> (L, d) at the end and
+(0, d) -> (a, 0) at the start; a band taper the same on the width delta (from width - width). A Hold
+or Transition offset at a free end (ROADS ruling 2026-11-25 (3)) goes by the record's open intervals:
+wholly outside them the solved parts set the centre and it is dropped (the served centre is the
+solver's, to the bit); wholly inside one it is kept as one whole-entry Step part, (0, start) -> (L,
+start) for Hold and (0, start) -> (L, end) for Transition, so the surface there is encoding 10's; an
+offset partly inside is clipped to them (ROADS ruling B1: the solver governs where solved, encoding 10's
+shift where open, no re-fit): one part per merged open piece [f, t] of the entry, tagged with the node,
+whose value inside the piece is the encoding-10 shift - a Step part (f, start) -> (t, start) for Hold,
+a Hermite part with knots at f, t and L/2 when inside (the transition's value and slope there; it is
+quadratic on each half, so the cubic reproduces it) for Transition. A part holds its end values beyond
+its knots, so at a clip point inside the entry the part returns to 0 over one station step on the
+solved side; that step in served centre is what the census reports. The solver's parts are not touched
+(`KeptJoinRamps::clipped_offsets`, test SV4 with the unclipped whole-entry part as the recorded
+sabotage). The shift and the solver's offset are never added (ROADS ruling 2026-11-25 (1, C)): a
+piece, whole-entry or clipped, keeps the shift only where the solver's own offset is identically
+zero there, decided per piece from the record's integers (every knot value and slope of every offset
+part whose knots, or held end values, reach into the piece is 0); wherever it is not, the solver
+owns the centre and the shift is dropped for that piece (`KeptJoinRamps::pieces`,
+`solver_owned_pieces`; test SV4, the sum of the two as the recorded sabotage).
+A band count differing from the record's is counted and not translated. Test E6: the merge solved and the diverge a fallback (extent bound 250 m), way 10's band
+edges at its free end equal encoding 10's exactly (0.0 m); without the kept parts (the recorded
+sabotage) they differ by 1.87 m. Test
+`test_road_lane_serving.cpp` E8: on every kind-1 entry of the fork graph, every 0.25 m, the record
+reproduces the solver within 1.5 mm (the mm grid) and `carve_footprint` equals it exactly; with the
+open intervals dropped (the recorded sabotage) the facing bands stand and differ by more than 0.5 m.
+
+### A way in two solved components (ROADS ruling D2, 2026-11-25)
+
+An anchored way (length > start claim + end claim) has its two ends in two
+components (design 2.5). When both are solved, its record serves both:
+- **Parts and open intervals**: the union of both components' parts and open
+  intervals. After the merge rounds the two sides' parts live on disjoint
+  stations (the start side's support, the anchor gap, the end side's support
+  tile [0, L]), so the summed profile equals each component's solve on its own
+  side. Tested in `test_road_lane_serving.cpp` E7b.
+- **Markings**: each component classifies the whole way. The split lies at
+  start.claim + (L - start.claim - end.claim) / 2 (polyline metres scaled to the
+  fit length); the start side's runs serve [0, split], the end side's
+  [split, L], and a station exactly on the split belongs to the start side.
+  Where both sides give the same kind at the split, the run continues across it
+  as one run. Where they differ inside the anchor gap, the length is counted as a
+  split disagreement (census row `MKSPLIT`, by class `MKSPLITC`, worst ways
+  `MKSPLITX`; gate: 0).
+- **Gore and open sides are a property of the way** (ROADS C2 ruling,
+  2026-11-26). A landing is solved only in the component that owns its node,
+  and a node can be junction-only in one component and a landing in the other.
+  So each component's own view of a way would differ in its gore stretches
+  (marking table row 4, a solid gore edge) and in which open intervals it
+  counts (row 3, unmarked). Serving therefore first collects, per way, every
+  solved component's own gore stretches and the open intervals it counts at the
+  nodes it holds (a node lies in exactly one component), plus the nodes the
+  solved components hold (`way_edge_stretches`, sorted, duplicates removed).
+  Every component then classifies its ways' gore sides from the gore list, and
+  an open side as open when the open list has it, or, for an interval none of
+  whose nodes a solved component holds (a fallback component's node), by its
+  own rule as before. A component therefore no longer counts an open interval
+  at a node it does not hold, which the holder had closed as junction-only.
+  On the home box this took the split disagreements from 47 ways (35 unmarked
+  end runs, 12 short gore edges on minor roads) to 0. Served runs changed on 7
+  ways, 3.07 m in all, each piece at most 1.17 m, each from unmarked to solid on
+  the half served by the component that does not hold the node (census A/B row
+  `MKSHARE`; the switch `LaneSurfaceRules::share_way_edges` exists for that row
+  only). Test: `test_road_marking_table.cpp` M10.
+- **One solved, one fallback**: the record lists the solved component only; the
+  fallback end adds nothing and is served as before (E7c).
+- **Component ids** in the record are written in way direction. The bound
+  `max_record_components` (2) is limits data: a way has two ends and anchors
+  exist only at way ends.
+
+Decision record. Chosen: one record per entry listing both components, with the
+summed parts and a midpoint marking split. Alternatives:
+- *A single owning component per way* (the start or the larger side): one id per
+  record and no split, but the other side's parts are dropped, so the served
+  profile is wrong on one side of every anchored way. Rejected.
+- *Two records per entry*, one per component: each side exact on its own, but the
+  client must sum them and pick markings, doubling the decoder's work and the
+  section's size for the common case. Rejected.
+- *Merging the two components at serving time* into one solve: no split at all,
+  but it breaks the component bounds (extent, way count) the solver is sized
+  for, and a tile's bytes would depend on a larger context. Rejected by ROADS.
+The chosen form keeps every component's solve unchanged, needs one extra count
+byte per record, and keeps the marking choice local to the anchor gap, where the
+solver puts no parts.
 
 ## Junction, furniture and provenance validation (encoding 7)
 

@@ -1,0 +1,47 @@
+{
+  "format": "g2m.marking_table/1",
+  "country": "de",
+  "note": "Street fidelity P3 phase R4 (docs/street_fidelity/p3_lane_surface_design.md 2.6, vault G2M-037): the marking table, keyed on what lies on the two sides of one lane boundary at one station. Side kinds: lane_through, lane_change_end, lane_opposite, open, gore, outer; 'lane' matches lane_through and lane_change_end, 'any' every kind. forbid: whether a side's change tag forbids crossing this boundary (both, left_only, right_only, none, any). Rows are matched in order, first match wins; a symmetric row also matches with left and right swapped. if_unmarked: the marking where the way is unmarked (class markings_default false or lane_markings=no). The loader rejects a table that leaves a valid side pair uncovered. Patterns are stored for R5 (drawing); R4 does not read them. Every number and row carries a source; the prefixes: [D] the design document, [RMS, unverified] Richtlinien fuer die Markierung von Strassen as recalled, not checked against the text, [OSM wiki] the tag documentation, [assumed].",
+  "gore_hatch_min_m": { "value": 2.2, "source": "[assumed] ROADS ruling 3 (R4): a gore is hatched when its widest point is at least this wide. Set from four gores checked on DOP20 (home region): A1 A66 fork 2.999 m and a 5.314 m slip-road split are hatched; 1.476 m and 0.749 m (urban junction lane splits) are not; the midpoint of 1.476 and 2.999 (2.24 m) rounded down to 0.1 m" },
+  "rows": [
+    { "left": "any", "right": "any", "forbid": "both", "marking": "solid", "symmetric": false,
+      "source": "[D] design 2.6 last row: change=no / not_left / not_right overrides every other row (ROADS ruling 2, R4: also the block marking); [OSM wiki] change:lanes" },
+    { "left": "any", "right": "any", "forbid": "left_only", "marking": "solid_broken", "symmetric": false,
+      "source": "[D] design 2.6 last row: the left lane may not cross, the right lane may - solid on the left, broken on the right; [OSM wiki] change:lanes" },
+    { "left": "any", "right": "any", "forbid": "right_only", "marking": "broken_solid", "symmetric": false,
+      "source": "[D] design 2.6 last row, mirrored; [OSM wiki] change:lanes" },
+    { "left": "lane", "right": "open", "forbid": "any", "marking": "none", "symmetric": true,
+      "source": "[D] design 2.6 row 4 and 2.3: an open side (shared pavement before the lines diverge) has no edge" },
+    { "left": "lane", "right": "gore", "forbid": "any", "marking": "solid", "symmetric": true, "if_unmarked": "none",
+      "source": "[D] design 2.6 row 5: solid edge, the area between goes into the gore list; [RMS, unverified] Sperrflaeche; if_unmarked none [assumed] (ROADS C2 ruling 2026-11-26): the row's source is a marked-road rule; an unmarked road has no gore edge line" },
+    { "left": "lane", "right": "lane_change_end", "forbid": "any", "marking": "block", "symmetric": true,
+      "source": "[D] design 2.6 row 2, defect A2: a lane that ends, begins or links to the other arm gets the wide broken block marking" },
+    { "left": "lane_opposite", "right": "lane_opposite", "forbid": "any", "marking": "centre", "symmetric": false, "if_unmarked": "none",
+      "source": "[D] design 2.6 row 3: the class centre line (existing rules: lane_markings and markings_default as encoding 10)" },
+    { "left": "lane_through", "right": "lane_through", "forbid": "any", "marking": "broken", "symmetric": false, "if_unmarked": "none",
+      "source": "[D] design 2.6 row 1: broken lane line, class pattern; none where the way is unmarked (markings_default from de.json)" },
+    { "left": "lane", "right": "outer", "forbid": "any", "marking": "solid", "symmetric": true, "if_unmarked": "none",
+      "source": "[D] design 2.6 row 6: solid edge line toward a shoulder, verge or nothing; none where the way is unmarked" }
+  ],
+  "class_groups": [
+    { "highways": ["motorway", "motorway_link", "trunk", "trunk_link"],
+      "block_marking_m": { "value": 300, "source": "[assumed] a German motorway acceleration / deceleration lane with its taper is about 250-300 m long and block-marked over its length; a lane change within this distance of its node is block-marked" },
+      "lane_line": { "dash_mm": 6000, "gap_mm": 12000, "width_mm": 150, "source": "[RMS, unverified] motorway lane line 6 m / 12 m, 0.15 m" },
+      "block":     { "dash_mm": 6000, "gap_mm": 6000,  "width_mm": 300, "source": "[RMS, unverified] motorway block marking (Breitstrich) 6 m / 6 m, 0.30 m" },
+      "centre":    { "dash_mm": 6000, "gap_mm": 12000, "width_mm": 150, "source": "[RMS, unverified] as the lane line (a dual carriageway has no centre line)" },
+      "edge":      { "dash_mm": 0,    "gap_mm": 0,     "width_mm": 300, "source": "[RMS, unverified] motorway edge line 0.30 m, solid (dash 0)" } },
+    { "highways": ["primary", "primary_link", "secondary", "secondary_link", "tertiary", "tertiary_link"],
+      "block_marking_m": { "value": 100, "source": "[assumed] turn and added lanes on rural and urban main roads are shorter; about the length of a German turning lane with its taper" },
+      "lane_line": { "dash_mm": 3000, "gap_mm": 6000, "width_mm": 120, "source": "[RMS, unverified] other roads 3 m / 6 m, 0.12 m" },
+      "block":     { "dash_mm": 3000, "gap_mm": 3000, "width_mm": 250, "source": "[RMS, unverified] block marking on other roads 3 m / 3 m, 0.25 m" },
+      "centre":    { "dash_mm": 3000, "gap_mm": 6000, "width_mm": 120, "source": "[RMS, unverified] centre line as the lane line" },
+      "edge":      { "dash_mm": 0,    "gap_mm": 0,    "width_mm": 120, "source": "[RMS, unverified] edge line 0.12 m, solid" } }
+  ],
+  "default_group": {
+    "block_marking_m": { "value": 50, "source": "[assumed] minor roads: lane changes are short; any class not listed in class_groups" },
+    "lane_line": { "dash_mm": 3000, "gap_mm": 6000, "width_mm": 120, "source": "[RMS, unverified] other roads 3 m / 6 m, 0.12 m" },
+    "block":     { "dash_mm": 3000, "gap_mm": 3000, "width_mm": 250, "source": "[RMS, unverified] block marking on other roads 3 m / 3 m, 0.25 m" },
+    "centre":    { "dash_mm": 3000, "gap_mm": 6000, "width_mm": 120, "source": "[RMS, unverified] centre line as the lane line" },
+    "edge":      { "dash_mm": 0,    "gap_mm": 0,    "width_mm": 120, "source": "[RMS, unverified] edge line 0.12 m, solid" }
+  }
+}

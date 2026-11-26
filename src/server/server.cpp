@@ -280,7 +280,7 @@ struct Server::Impl {
                         for (const auto& ref : *extra) {
                             if (std::find_if(inputs.begin(), inputs.end(), [&](const auto& in) { return in.ref == ref; }) != inputs.end()) continue;
                             if (inputs.size() == kMaxInputHashes) {
-                                out.kind = Resolved::Kind::Error; out.message = "deriver " + name + ": dependency count limit";
+                                out.kind = Resolved::Kind::Error; out.message = dependency_cap_error("deriver " + name, "input hashes", "dependency count limit").message;
                                 return out;
                             }
                             InputTile in; in.ref = ref;

@@ -467,6 +467,8 @@ Result<CarveModel> CarveModel::build(std::span<const CarveGeomInput> inputs_in, 
         merged_index.emplace(key, m.kept.entries.size());
         const RoadGeomTile& t = *inputs[src.first].tile;
         m.kept.entries.push_back(t.entries[src.second]);
+        const LaneSurfaceRecord* lane = lane_record_of(t, src.second);
+        m.kept.lane_surfaces.entries.push_back(lane ? std::optional<LaneSurfaceRecord>(*lane) : std::nullopt);
         highway.push_back(way_highway(t.source.graph, t.entries[src.second].way_id));
         m.rank.push_back(way_rank(t.source.graph, t.entries[src.second].way_id));
         deck_spans.emplace_back();
@@ -592,7 +594,7 @@ Result<CarveModel> CarveModel::build(std::span<const CarveGeomInput> inputs_in, 
                     auto& plane = s == d0 ? st.deck_hi : st.deck_lo;
                     plane = {true, pose->x, pose->y, sign * det::cos(pose->heading), sign * det::sin(pose->heading)};
                 }
-            const CarveFootprint f = carve_footprint(*entry.cross_section, s);
+            const CarveFootprint f = carve_footprint(*entry.cross_section, s, lane_record_of(m.kept, e));
             st.outer_left = f.outer_left; st.outer_right = f.outer_right;
             if (!line.stations.empty() && prev_global + 1 == g) line.stations.back().connects_next = true;
             line.stations.push_back(st);
@@ -613,7 +615,7 @@ Result<CarveModel> CarveModel::build(std::span<const CarveGeomInput> inputs_in, 
                 if (!pose) return make_error(ErrorCode::Malformed, "carve: reference station " + pose.error().message);
                 Station st; st.s = s; st.x = pose->x; st.y = pose->y;
                 st.global_first = s == d0; st.global_last = s == d1;
-                const CarveFootprint f = carve_footprint(*entry.cross_section, s);
+                const CarveFootprint f = carve_footprint(*entry.cross_section, s, lane_record_of(m.kept, e));
                 st.outer_left = f.outer_left; st.outer_right = f.outer_right;
                 if (!deck.stations.empty() && prev + 1 == g) deck.stations.back().connects_next = true;
                 deck.stations.push_back(st);
@@ -685,9 +687,10 @@ Result<CarveModel> CarveModel::build(std::span<const CarveGeomInput> inputs_in, 
             const double s_trim = std::clamp(a.at_end ? a.length_m - a.trim_m : a.trim_m, 0.0, L);
             const auto [s_lo, s_hi] = station_bracket(ref, s_trim);
             const double b_class = static_cast<double>(params.blend_for_class_mm(highway[a.entry_index])) / 1000.0;
-            const CarveFootprint f = carve_footprint(*entry.cross_section, s_trim);
-            const CarveFootprint f_lo = carve_footprint(*entry.cross_section, s_lo);
-            const CarveFootprint f_hi = carve_footprint(*entry.cross_section, s_hi);
+            const LaneSurfaceRecord* lane = lane_record_of(m.kept, a.entry_index);
+            const CarveFootprint f = carve_footprint(*entry.cross_section, s_trim, lane);
+            const CarveFootprint f_lo = carve_footprint(*entry.cross_section, s_lo, lane);
+            const CarveFootprint f_hi = carve_footprint(*entry.cross_section, s_hi, lane);
             for (const bool left : {false, true}) {
                 const auto pt = lateral_point(ref, s_trim, left ? f.outer_left : f.outer_right);
                 if (!pt) continue;
@@ -822,7 +825,7 @@ CarveSample CarveModel::evaluate(double x, double y) const noexcept {
             // A core is the band of the nearest segment at an unclamped foot; the wedges beyond the vertices on the outer
             // side of a bend belong to the blends, whose band rectangles meet the core there exactly (D40).
             if (!p.outside && !p.clamped && p.s >= line.trim_start && p.s <= line.length - line.trim_end) {
-                const CarveFootprint f = carve_footprint(*m.core.entries[line.entry].cross_section, p.s);
+                const CarveFootprint f = carve_footprint(*m.core.entries[line.entry].cross_section, p.s, lane_record_of(m.core, line.entry));
                 if (p.t >= f.outer_right && p.t <= f.outer_left) {
                     const double z = road_surface_height_m(m.core, line.entry, p.s, p.t, m.surface);
                     // G2M-032: where cores overlap, the road whose paved surface (carriageway, shoulders, sidewalks) holds the point
@@ -878,7 +881,7 @@ CarveSample CarveModel::evaluate(double x, double y) const noexcept {
                 const double len = det::sqrt(len2);
                 const double along = (u - uc) * len, lat = (dx * vy - dy * vx) / len;
                 const double s_foot = a.s + uc * ds;
-                const CarveFootprint f = carve_footprint(xs, s_foot);
+                const CarveFootprint f = carve_footprint(xs, s_foot, lane_record_of(m.core, line.entry));
                 const double tl = std::clamp(lat, f.outer_right, f.outer_left);
                 const double dl = lat - tl;
                 const double d2 = along * along + dl * dl;
@@ -955,7 +958,7 @@ CarveSample CarveModel::evaluate(double x, double y) const noexcept {
             const Line& line = m.lines[el.index];
             const Projection p = project(line, m.segs.data() + el.seg_begin, el.seg_end - el.seg_begin, x, y);
             if (!p.valid || p.outside) continue;
-            const CarveFootprint f = carve_footprint(*m.core.entries[line.entry].cross_section, p.s);
+            const CarveFootprint f = carve_footprint(*m.core.entries[line.entry].cross_section, p.s, lane_record_of(m.core, line.entry));
             if (p.t < f.paved_right - m.deck_margin || p.t > f.paved_left + m.deck_margin) continue;
             const double top = road_surface_height_m(m.core, line.entry, p.s, std::clamp(p.t, f.paved_right, f.paved_left), m.surface);
             const double edge = std::min(p.s - line.deck_from, line.deck_to - p.s);
@@ -1011,7 +1014,7 @@ CarveClass CarveModel::classify(double x, double y, const CarveSample& c) const 
             if (line.entry != c.element) continue;
             const Projection p = project(line, m.segs.data() + el.seg_begin, el.seg_end - el.seg_begin, x, y);
             if (!p.valid || p.outside || p.clamped || p.s < line.trim_start || p.s > line.length - line.trim_end) continue;
-            const CarveFootprint f = carve_footprint(*m.core.entries[line.entry].cross_section, p.s);
+            const CarveFootprint f = carve_footprint(*m.core.entries[line.entry].cross_section, p.s, lane_record_of(m.core, line.entry));
             if (p.t < f.outer_right || p.t > f.outer_left) continue;
             if (p.t >= f.roadbed_right && p.t <= f.roadbed_left) road(line.entry, TerrainRole::RoadBed, false);
             else if (p.t >= f.paved_right && p.t <= f.paved_left) road(line.entry, TerrainRole::Sidewalk, true);
@@ -1031,7 +1034,7 @@ CarveClass CarveModel::classify(double x, double y, const CarveSample& c) const 
         const Line& line = m.lines[el.index];
         const Projection p = project(line, m.segs.data() + el.seg_begin, el.seg_end - el.seg_begin, x, y);
         if (!p.valid || p.outside) continue;
-        const CarveFootprint f = carve_footprint(*m.core.entries[line.entry].cross_section, p.s);
+        const CarveFootprint f = carve_footprint(*m.core.entries[line.entry].cross_section, p.s, lane_record_of(m.core, line.entry));
         if (p.t < f.paved_right - m.deck_margin || p.t > f.paved_left + m.deck_margin) continue;
         out.role = TerrainRole::BridgeDeck;
         break;

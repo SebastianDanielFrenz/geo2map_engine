@@ -68,6 +68,18 @@ inline bool header_has_rejected_input(const TileHeader& header, const InputTileR
     return std::find(header.inputs.begin(), header.inputs.end(), m) != header.inputs.end();
 }
 
+// The dependency caps (docs/pipeline/roads.md, "Dependency caps"): every cap hit is the same error - code LimitExceeded,
+// message "<who>: dependency cap (<cap>): <detail>" - so a client or a census can tell a capped tile from any other
+// failure by one test (is_dependency_cap_error). A hit is a deterministic tile error, never a fallback. The caps: discovery
+// stages (IDeriver::kMaxDiscoveryStages), input hashes (kMaxInputHashes), input bytes (kMaxBodyRawSize), closure rounds.
+inline constexpr const char* kDependencyCapMarker = ": dependency cap (";
+inline Error dependency_cap_error(const std::string& who, const char* cap, const std::string& detail) {
+    return make_error(ErrorCode::LimitExceeded, who + kDependencyCapMarker + cap + "): " + detail);
+}
+inline bool is_dependency_cap_error(const Error& e) {
+    return e.code == ErrorCode::LimitExceeded && e.message.find(kDependencyCapMarker) != std::string::npos;
+}
+
 struct DeriveRequest {
     TileKey target;
     std::uint64_t world_seed = 0;

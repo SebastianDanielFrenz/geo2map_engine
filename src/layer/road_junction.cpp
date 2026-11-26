@@ -38,6 +38,7 @@ struct Dart {
     std::size_t twin = kNone;                                     // internal: the dart of the other end
     const RoadReferenceLine* ref = nullptr;
     const RoadCrossSection* xs = nullptr;
+    const LaneSurfaceRecord* lane = nullptr;                       // the entry's section-9 record (kind 1), else nullptr
     bool bridge = false;
     double length = 0;
     std::vector<double> sigma;                                    // sample stations, ascending, sigma.front() == 0
@@ -84,7 +85,7 @@ double edge_t(const CarveFootprint& f, int layer, int side, bool at_end) {
 
 bool place(const Dart& g, double sigma, int layer, int side, PointMm& out) {
     const double s = std::clamp(g.at_end ? g.length - sigma : sigma, 0.0, g.length);
-    const CarveFootprint f = carve_footprint(*g.xs, s);
+    const CarveFootprint f = carve_footprint(*g.xs, s, g.lane);
     const auto p = lateral_point(*g.ref, s, edge_t(f, layer, side, g.at_end));
     if (!p) return false;
     out = to_mm(*p);
@@ -434,7 +435,7 @@ bool edge_direction(const Dart& g, int layer, int side, double sigma, double& ux
 // |t(layer) - t(layer - 1)| of one side of `g` at station sigma: how far the layer's edge lies outside the inner one.
 double layer_offset_m(const Dart& g, int layer, int side, double sigma) {
     const double s = std::clamp(g.at_end ? g.length - sigma : sigma, 0.0, g.length);
-    const CarveFootprint f = carve_footprint(*g.xs, s);
+    const CarveFootprint f = carve_footprint(*g.xs, s, g.lane);
     return std::abs(edge_t(f, layer, side, g.at_end) - edge_t(f, layer - 1, side, g.at_end));
 }
 
@@ -721,7 +722,7 @@ RoadJunction build_from(const RoadGeomTile& tile, const std::vector<NodeInput>& 
     const auto init = [&](Dart& g, const Item& it, bool is_internal) {
         const RoadGeomEntry& e = tile.entries[it.r.entry];
         g.entry = it.r.entry; g.at_end = it.r.at_end; g.key = it.key; g.node = it.node; g.internal = is_internal;
-        g.ref = &e.profile->reference; g.xs = &*e.cross_section; g.bridge = e.profile->attributes.bridge;
+        g.ref = &e.profile->reference; g.xs = &*e.cross_section; g.lane = lane_record_of(tile, it.r.entry); g.bridge = e.profile->attributes.bridge;
         g.length = e.profile->reference.length_m;
         return sample_dart(g, rules);
     };
@@ -1242,7 +1243,7 @@ ApproachValue approach_value(const JunctionSurface& surface, const RoadGeomTile&
     // The raise of a table junction acts over the carriageway only (the rule of road_surface_height_m for features).
     const bool ramp = a.has_ramp;
     const double ramp_z = ramp ? feature_height_contribution_m(a.ramp, s) : 0.0;
-    const CarveFootprint f = carve_footprint(*tile.entries[a.entry_index].cross_section, s);
+    const CarveFootprint f = carve_footprint(*tile.entries[a.entry_index].cross_section, s, lane_record_of(tile, a.entry_index));
     const auto height = [&](double tt) {
         double z = road_surface_height_m(tile, a.entry_index, s, tt, params) + extension;
         if (ramp && tt >= f.carriageway_right && tt <= f.carriageway_left) z += ramp_z;
@@ -1261,7 +1262,7 @@ ApproachValue approach_value(const JunctionSurface& surface, const RoadGeomTile&
 // the carriageway edges and the crown pivot (the crown is linear or a rounded roof, so its extremes lie there).
 double trim_relief_m(const RoadGeomTile& tile, const JunctionSurfaceApproach& a, const RoadSurfaceParams& params) {
     const double s = std::clamp(a.at_end ? a.length_m - a.trim_m : a.trim_m, 0.0, a.length_m);
-    const CarveFootprint f = carve_footprint(*tile.entries[a.entry_index].cross_section, s);
+    const CarveFootprint f = carve_footprint(*tile.entries[a.entry_index].cross_section, s, lane_record_of(tile, a.entry_index));
     const double raise = a.has_ramp ? feature_height_contribution_m(a.ramp, s) : 0.0;
     const auto z_at = [&](double t) {
         double z = road_surface_height_m(tile, a.entry_index, s, t, params);
@@ -1291,6 +1292,7 @@ std::optional<JunctionSurface> make_junction_surface(const RoadGeomTile& tile, c
         if (!e.profile || !e.cross_section) return std::nullopt;
         Dart g;
         g.entry = a.entry_index; g.at_end = a.at_end; g.ref = &e.profile->reference; g.xs = &*e.cross_section;
+        g.lane = lane_record_of(tile, a.entry_index);
         g.length = e.profile->reference.length_m;
         JunctionSurfaceApproach out;
         out.entry_index = a.entry_index; out.at_end = a.at_end; out.length_m = g.length; out.trim_m = a.trim_m;

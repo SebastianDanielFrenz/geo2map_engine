@@ -1,6 +1,8 @@
 // tools/osm_tag_probe/main.cpp - g2m_osm_tag_probe CLI (street-level fidelity
 // plan phase P0). Resolves a region against a PBF, scans the PBF for the tag
-// families the plan cares about and writes a markdown and a JSON report.
+// families the plan cares about and writes a markdown and a JSON report. The
+// markdown ends with the street-environment census (census.h, section 5); the
+// JSON carries sections 1-4 only.
 //
 //   g2m_osm_tag_probe --pbf FILE --region REGIONS.json#NAME --out-md FILE --out-json FILE
 //
@@ -86,12 +88,13 @@ int main(int argc, char** argv) {
 
     const auto t1 = std::chrono::steady_clock::now();
     g2m::tag_probe::Accumulator acc;
-    const auto stats = g2m::tag_probe::scan_pbf(pbf, *resolved, acc);
+    g2m::tag_probe::Census census;
+    const auto stats = g2m::tag_probe::scan_pbf(pbf, *resolved, acc, &census);
     if (!stats) { std::cerr << "g2m_osm_tag_probe: scan: " << stats.error().message << "\n"; return 1; }
     const double scan_s = seconds_since(t1);
 
     const g2m::tag_probe::ReportMeta meta = g2m::tag_probe::make_meta(*resolved, *stats);
-    if (!write_text(out_md, acc.to_markdown(meta))) { std::cerr << "g2m_osm_tag_probe: cannot write " << out_md << "\n"; return 1; }
+    if (!write_text(out_md, acc.to_markdown(meta) + census.to_markdown())) { std::cerr << "g2m_osm_tag_probe: cannot write " << out_md << "\n"; return 1; }
     if (!write_text(out_json, acc.to_json(meta))) { std::cerr << "g2m_osm_tag_probe: cannot write " << out_json << "\n"; return 1; }
 
     std::cerr << "g2m_osm_tag_probe: region '" << resolved->name << "' resolved in " << resolve_s << " s, scanned in "

@@ -222,4 +222,14 @@ TEST_CASE("roads.geom discovers the far end of an incident bridge in a second st
     const auto stage1_only = run(west, false);
     REQUIRE_FALSE(stage1_only.result);
     CHECK(stage1_only.result.error().message.find("incomplete dependency set") != std::string::npos);
+    CHECK(is_dependency_cap_error(stage1_only.result.error()));   // the one dependency-cap error (R6 list, ROADS 2026-11-26)
+}
+
+TEST_CASE("Dependency caps share one error: LimitExceeded with the cap marker", "[layer][road_geom]") {
+    const auto e = dependency_cap_error("roads.geom", "closure rounds", "tunnel closure did not converge");
+    CHECK(e.code == ErrorCode::LimitExceeded);
+    CHECK(e.message == "roads.geom: dependency cap (closure rounds): tunnel closure did not converge");
+    CHECK(is_dependency_cap_error(e));
+    CHECK_FALSE(is_dependency_cap_error(make_error(ErrorCode::InvalidArgument, e.message)));   // the code is part of the identity
+    CHECK_FALSE(is_dependency_cap_error(make_error(ErrorCode::LimitExceeded, "roads.geom: input byte budget")));
 }

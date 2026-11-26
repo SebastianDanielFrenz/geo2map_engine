@@ -1,7 +1,12 @@
 #include "g2m/layer/road_reference.h"
+#include "g2m/layer/road_lane_profile.h"
+#include "g2m/layer/road_rules.h"
 #include "g2m/core/hash.h"
 #include <catch2/catch_test_macros.hpp>
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <limits>
 using namespace g2m;
 namespace {
 RoadGraph graph(std::vector<geom::PointMm> points, bool closed = false) {
@@ -116,4 +121,235 @@ TEST_CASE("Curvature exceptions preserve corridors and expose the relaxed bound"
     limits.max_length_m = 1; CHECK_FALSE(fit_road_reference(g, 10, limits));
     limits.max_length_m = 100000; limits.max_segments = 1; CHECK_FALSE(fit_road_reference(g, 10, limits));
     limits.min_radius_m = -1; CHECK_FALSE(fit_road_reference(g, 10, limits));
+}
+
+namespace {
+// Two-sided Hausdorff distance (m) between a fitted line and the OSM polyline: every 0.1 m of each, measured against the other
+// as a polyline (the curve through its own 0.1 m samples), so neither side is read only at its vertices.
+double hausdorff_to_polyline(const RoadReferenceLine& line, const std::vector<geom::PointMm>& osm_mm) {
+    std::vector<std::pair<double, double>> osm, fit;
+    for (const auto& p : osm_mm) osm.push_back({p.x / 1000.0, p.y / 1000.0});
+    for (double s = 0;; s += 0.1) {
+        const auto q = line.at(std::min(s, line.length_m)); if (q) fit.push_back({q->x, q->y});
+        if (s >= line.length_m) break;
+    }
+    const auto to = [](double x, double y, const std::vector<std::pair<double, double>>& poly) {
+        double best = std::numeric_limits<double>::infinity();
+        for (std::size_t i = 0; i + 1 < poly.size(); ++i) {
+            const double ax = poly[i].first, ay = poly[i].second, dx = poly[i + 1].first - ax, dy = poly[i + 1].second - ay;
+            const double n = dx * dx + dy * dy, t = n > 0 ? std::clamp(((x - ax) * dx + (y - ay) * dy) / n, 0.0, 1.0) : 0.0;
+            best = std::min(best, std::hypot(x - (ax + t * dx), y - (ay + t * dy)));
+        }
+        return best;
+    };
+    const auto walk = [&](const std::vector<std::pair<double, double>>& from, const std::vector<std::pair<double, double>>& other) {
+        double h = 0;
+        for (std::size_t i = 0; i + 1 < from.size(); ++i) {
+            const double dx = from[i + 1].first - from[i].first, dy = from[i + 1].second - from[i].second;
+            const int n = std::max(1, static_cast<int>(std::ceil(std::hypot(dx, dy) / 0.1)));
+            for (int k = 0; k <= n; ++k) h = std::max(h, to(from[i].first + dx * k / n, from[i].second + dy * k / n, other));
+        }
+        return h;
+    };
+    return std::max(walk(fit, osm), walk(osm, fit));
+}
+ReferenceFitLimits frame_limits() { return lane_profile_fit_limits(builtin_road_rules_de(), builtin_lane_profile_rules_de()); }
+bool has_arc(const RoadReferenceLine& line) {
+    return std::any_of(line.segments.begin(), line.segments.end(), [](const auto& s) { return s.piece_index == 1; });
+}
+}
+// ROADS ruling X3t (2026-11-24; owner: the OSM line is the position reference, way 25458920): the lane-profile frame stays within
+// frame_corridor_m (0.5 m, de_lane_graph.json) of the OSM polyline for every class, measured as a two-sided Hausdorff distance.
+// Fixtures (class service, served tolerance 3 m): a straight way, a gentle and a sharp V at an interior vertex, an S-bend - for the
+// last three the served fit leaves the corridor (the premise; 3.79 / 0.93 / 0.75 m, frame 0.017 / 0.464 / 0.001 m); a 100 deg
+// corner on a 0.3 m segment no rounded corner can hold (fails, never relaxed); and the junction case (next test).
+// ROADS ruling X3ts: OSM vertices may be smoothed (within half the corridor), the bound is then checked against the raw OSM segments.
+// Recorded sabotages (2026-11-25): chord bound 6 x frame_corridor_m in fit_stretch -> S-bend h 0.750 (2 checks) and the junction
+// test h1 2.506 fail; the corridor violation returning LimitExceeded instead of the rounded fallback -> the gentle V fit fails.
+TEST_CASE("X3t frame: the lane-profile fit stays within the hard corridor of the OSM line", "[layer][road_reference][lane_profile]") {
+    const double corridor = builtin_lane_profile_rules_de().frame_corridor_m;
+    REQUIRE(corridor == 0.5);
+    const auto frame = frame_limits();
+    CHECK(frame.hard_corridor_m == corridor);
+    auto served = frame; served.hard_corridor_m = 0;
+    // premise: the served fit leaves the corridor (not for the straight line)
+    struct Case { const char* name; std::vector<geom::PointMm> pts; bool rounded; bool premise; };
+    const std::vector<Case> cases{
+        {"straight", {{0, 0}, {200000, 0}, {400000, 0}}, false, false},
+        {"gentle V", {{0, 0}, {200000, 0}, {400000, 30000}}, true, true},
+        {"sharp V", {{0, 0}, {100000, 0}, {150000, 86603}}, true, true},
+        {"S-bend", {{0, 0}, {200000, 0}, {400000, 6000}, {600000, 6000}}, true, true}};
+    for (const auto& c : cases) {
+        const auto g = graph(c.pts);
+        const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+        const auto base = b->fit(10, served); REQUIRE(base);
+        const auto hard = b->fit(10, frame);
+        INFO(c.name);
+        REQUIRE(hard);
+        const double h_base = hausdorff_to_polyline(*base, c.pts), h = hausdorff_to_polyline(*hard, c.pts);
+        CAPTURE(h_base, h);
+        if (c.premise) CHECK(h_base > corridor);
+        CHECK(h <= corridor + 1e-9);          // the frame holds it
+        CHECK(has_arc(*hard) == c.rounded);   // the path taken: clothoid, or the rounded fallback
+        CHECK_FALSE(hard->chord_bound_relaxed);
+    }
+    // a corner the minimum-radius (1 m) rounded corner cannot cut within the corridor fails, never relaxed (96.4 deg is the limit)
+    const auto hairpin = graph({{0, 0}, {100000, 0}, {100052, 295}, {127490, 53653}});   // 100 deg on a 0.3 m segment
+    const auto bh = RoadReferenceBuilder::make(hairpin); REQUIRE(bh);
+    CHECK_FALSE(bh->fit(10, frame));
+    CHECK(bh->fit(10, served));
+}
+// ROADS ruling X3t node rule: at an interior junction the AA1 heading stays only when the stretch holds the corridor with it; else
+// the stretch breaks there (the served end heading, a corner) and takes the ordinary fit.
+// Way 12 runs 2 -> 5 -> 7 -> 4, way 14 leaves at node 5. Recorded sabotage (2026-11-25): the junction attempt accepted without the
+// corridor check (fit_with(bound, false)) keeps the bisector heading and rounds vertex 7 -> the no-arc check fails.
+TEST_CASE("X3t frame: an interior junction whose smoothed heading leaves the corridor breaks", "[layer][road_reference][lane_profile]") {
+    const double corridor = builtin_lane_profile_rules_de().frame_corridor_m;
+    RoadGraph g;
+    const std::vector<std::pair<std::int64_t, geom::PointMm>> nodes{
+        {2, {0, 0}}, {4, {295106, -67302}}, {5, {100000, 0}}, {7, {200000, -36400}}, {9, {150000, 80000}}};
+    for (const auto& [id, p] : nodes) g.nodes.push_back({id, p});
+    g.ways.push_back({12, 1, {2, 5, 7, 4}, {{"highway", "service"}}});
+    g.ways.push_back({14, 1, {5, 9}, {{"highway", "service"}}});
+    for (std::uint32_t i = 0; i < 3; ++i) g.edges.push_back({12, i, g.ways[0].node_ids[i], g.ways[0].node_ids[i + 1]});
+    g.edges.push_back({14, 0, 5, 9});
+    const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+    const auto frame = frame_limits();
+    auto aa1_only = frame; aa1_only.hard_corridor_m = 0;
+    const auto sts = b->stretches(12); REQUIRE(sts); REQUIRE(sts->size() == 2);
+    const std::vector<geom::PointMm> leg1{{0, 0}, {100000, 0}}, leg2{{100000, 0}, {200000, -36400}, {295106, -67302}};
+    // the premise: with AA1 alone the second stretch leaves the corridor
+    const auto smooth2 = b->fit_stretch(12, (*sts)[1], aa1_only); REQUIRE(smooth2);
+    CHECK(hausdorff_to_polyline(*smooth2, leg2) > corridor);
+    const auto line = b->fit(12, frame); REQUIRE(line);
+    const auto s1 = b->fit_stretch(12, (*sts)[0], frame), s2 = b->fit_stretch(12, (*sts)[1], frame);
+    REQUIRE(s1); REQUIRE(s2);
+    const double h1 = hausdorff_to_polyline(*s1, leg1), h2 = hausdorff_to_polyline(*s2, leg2);
+    CAPTURE(h1, h2);
+    CHECK(h1 <= corridor + 1e-9);
+    CHECK(h2 <= corridor + 1e-9);
+    // broken at node 5: the stretch starts on its own segment heading and the 2 deg bend at vertex 7 fits as a clothoid; the
+    // kept bisector heading (10 deg off that segment) would bow past the corridor and round the corner
+    CHECK_FALSE(has_arc(*s2));
+    REQUIRE(line->anchors.size() == 3);
+    const double at5 = line->anchors[1].station_m;
+    const auto in = line->at(at5 - 1e-4), out = line->at(at5 + 1e-4); REQUIRE(in); REQUIRE(out);
+    CHECK(std::abs(std::remainder(in->heading - out->heading, 2 * 3.14159265358979323846)) > 0.01);   // the break is a corner
+}
+// ROADS ruling X3ts, addition 2: the corridor is checked against the raw OSM segments, not against the smoothed polyline. Fixture:
+// the worst way of the region census run with the check against the smoothed line (a track, 15 vertices, coordinates relative,
+// mm), the only kind of input found where the two checks differ in outcome (30000 random polylines never did, max 0.4996 m).
+// The neighbours (first segment of each side way, tags as in OSM) are part of the fixture: without them the fit takes another
+// shape (27 segments, h 0.021 m) and the two checks agree. Measured (2026-11-25): here 17 segments, h 0.2940 m (census 0.4816 m;
+// its wider graph moves the fit). Recorded sabotage (fit_shape's hard path passing {nullptr, fail_on_violation}, i.e. the bound
+// against the smoothed line): here 15 segments, h 0.5845 m = the census value, h <= corridor fails.
+TEST_CASE("X3ts frame: the corridor is checked against the raw OSM line, not the smoothed one", "[layer][road_reference][lane_profile]") {
+    const double corridor = builtin_lane_profile_rules_de().frame_corridor_m;
+    const std::vector<geom::PointMm> pts{{0, 0}, {14768, 37373}, {19932, 61485}, {23495, 79994}, {31447, 117429}, {40159, 154102},
+        {42629, 161211}, {62987, 231978}, {73995, 267867}, {75403, 276374}, {87652, 350404}, {100645, 446711}, {111262, 533095},
+        {118605, 592728}, {127770, 654105}};
+    // the way (tags as in OSM) and the first segment of every neighbour: junctions at vertices 3, 7 and 10, joins at both ends
+    using Tags = std::vector<std::pair<std::string, std::string>>;
+    const Tags way_tags{{"bicycle", "yes"}, {"foot", "yes"}, {"highway", "track"}, {"surface", "ground"}, {"tracktype", "grade3"}, {"width", "2.5"}};
+    const Tags side{{"highway", "track"}, {"tracktype", "grade3"}};
+    RoadGraph g;
+    for (std::size_t i = 0; i < pts.size(); ++i) g.nodes.push_back({static_cast<std::int64_t>(i + 1), pts[i]});
+    const std::vector<std::pair<std::int64_t, geom::PointMm>> far{{100, {-4543, -10741}}, {101, {-9760, 14794}}, {102, {6621, 84468}},
+        {103, {67696, 38659}}, {104, {55473, 157202}}, {105, {131793, 247180}}, {106, {74906, 700163}}, {107, {149751, 633461}}};
+    for (const auto& [id, p] : far) g.nodes.push_back({id, p});
+    std::vector<std::int64_t> ids; for (std::size_t i = 0; i < pts.size(); ++i) ids.push_back(static_cast<std::int64_t>(i + 1));
+    const std::vector<RoadGraphWay> ways{{10, 0, ids, way_tags}, {11, 0, {100, 1}, side}, {12, 0, {101, 1}, {{"highway", "path"}}},
+        {13, 0, {102, 3}, side}, {14, 0, {3, 103}, side}, {15, 0, {104, 7}, side}, {16, 0, {105, 10}, side}, {17, 0, {106, 15, 107}, side}};
+    for (const auto& w : ways) {
+        g.ways.push_back(w);
+        for (std::size_t i = 0; i + 1 < w.node_ids.size(); ++i) g.edges.push_back({w.osm_id, static_cast<std::uint32_t>(i), w.node_ids[i], w.node_ids[i + 1]});
+    }
+    const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+    const auto line = b->fit(10, frame_limits()); REQUIRE(line);
+    const double h = hausdorff_to_polyline(*line, pts);
+    CAPTURE(h);
+    CHECK(h <= corridor + 1e-9);
+    CHECK_FALSE(line->chord_bound_relaxed);
+}
+// ROADS order 2026-11-25 (join headings in the rounded fallback): at a degree-2 way-end join where OSM itself draws a kink, no
+// transition onto the end segment fits inside the 0.5 m corridor even at the 1 m floor radius, so each frame keeps its break there
+// and counts it. Way 20 runs east into node 2, way 21 leaves it at 135 deg: join heading 67.5 deg, 67.5 deg off each end segment
+// (an arc of 1 m turning that far already sits r (1 - cos 67.5) = 0.62 m off the segment line).
+TEST_CASE("Frame join headings: an OSM kink at the join keeps the break and counts it", "[layer][road_reference][lane_profile]") {
+    const double corridor = builtin_lane_profile_rules_de().frame_corridor_m;
+    RoadGraph g;
+    g.nodes = {{1, {-100000, 0}}, {2, {0, 0}}, {3, {-70711, 70711}}};
+    g.ways = {{20, 0, {1, 2}, {{"highway", "track"}}}, {21, 0, {2, 3}, {{"highway", "track"}}}};
+    g.edges = {{20, 0, 1, 2}, {21, 0, 2, 3}};
+    const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+    const auto f20 = b->fit(20, frame_limits()), f21 = b->fit(21, frame_limits()); REQUIRE(f20); REQUIRE(f21);
+    CHECK(f20->join_heading_breaks == 1);
+    CHECK(f21->join_heading_breaks == 1);
+    CHECK(hausdorff_to_polyline(*f20, {{-100000, 0}, {0, 0}}) <= corridor + 1e-9);
+    CHECK(hausdorff_to_polyline(*f21, {{0, 0}, {-70711, 70711}}) <= corridor + 1e-9);
+    const auto e = f20->at(f20->length_m), s = f21->at(0.0); REQUIRE(e); REQUIRE(s);
+    CHECK(std::hypot(e->x - s->x, e->y - s->y) <= 1e-6);
+    CHECK(std::abs(std::remainder(e->heading - s->heading, 2 * 3.14159265358979323846)) > 2.0);   // the OSM kink, 135 deg
+}
+
+// ROADS ruling 2026-11-25 (join transitions): two straight tracks meeting at node 2 with an OSM turn of 2 x half_deg; the frame
+// radius is raised to 20 km through ReferenceFitLimits::min_radius_m, so no transition reaches the class radius inside the
+// corridor. Each side's break against the shared join heading (the bisector) is half_deg. At or below join_floor_break_deg
+// (3 deg) the break stays, no arc, counted in join_small_breaks_kept (not join_heading_breaks), and the frame's heading break
+// at node 2 is the OSM turn. Above it the largest-radius transition that fits is used down to the 1 m floor: no break, a
+// radius below the class radius, inside the corridor.
+TEST_CASE("Frame join headings: a small join break below the class radius is kept, a larger one takes floor arcs on both sides", "[layer][road_reference][lane_profile]") {
+    const double corridor = builtin_lane_profile_rules_de().frame_corridor_m;
+    const double floor_deg = builtin_lane_profile_rules_de().join_floor_break_deg;
+    REQUIRE(floor_deg == 3.0);
+    const double pi = 3.14159265358979323846;
+    for (const double half_deg : {1.0, 1.7, 6.0}) {   // 1.7: each side below the floor, the join (3.4) above it
+        const double a = 2 * half_deg * pi / 180.0;
+        const std::int64_t x3 = static_cast<std::int64_t>(std::llround(100000 * std::cos(a))), y3 = static_cast<std::int64_t>(std::llround(100000 * std::sin(a)));
+        RoadGraph g;
+        g.nodes = {{1, {-100000, 0}}, {2, {0, 0}}, {3, {x3, y3}}};
+        g.ways = {{20, 0, {1, 2}, {{"highway", "track"}}}, {21, 0, {2, 3}, {{"highway", "track"}}}};
+        g.edges = {{20, 0, 1, 2}, {21, 0, 2, 3}};
+        const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+        auto limits = frame_limits(); limits.min_radius_m = 20000;
+        const auto f20 = b->fit(20, limits), f21 = b->fit(21, limits); REQUIRE(f20); REQUIRE(f21);
+        const auto e = f20->at(f20->length_m), s = f21->at(0.0); REQUIRE(e); REQUIRE(s);
+        const double brk = std::abs(std::remainder(e->heading - s->heading, 2 * pi));
+        INFO("half_deg " << half_deg << ": break " << brk << " rad, kept " << f20->join_small_breaks_kept << "/" << f21->join_small_breaks_kept
+             << ", transition r " << f20->join_end[1].transition_radius_m << " / " << f21->join_end[0].transition_radius_m);
+        CHECK(std::hypot(e->x - s->x, e->y - s->y) <= 1e-6);
+        CHECK(hausdorff_to_polyline(*f20, {{-100000, 0}, {0, 0}}) <= corridor + 1e-9);
+        CHECK(hausdorff_to_polyline(*f21, {{0, 0}, {x3, y3}}) <= corridor + 1e-9);
+        CHECK(f20->join_heading_breaks == 0);
+        CHECK(f21->join_heading_breaks == 0);
+        INFO("break_rad " << f20->join_end[1].break_rad << " " << f21->join_end[0].break_rad);
+        CHECK(std::abs(f20->join_end[1].break_rad - half_deg * pi / 180.0) <= 1e-5);   // node 3 rounded to the mm
+        CHECK(std::abs(f20->join_end[1].join_break_rad - a) <= 1e-5);   // the join's total break, the same on both sides
+        CHECK(f20->join_end[1].join_break_rad == f21->join_end[0].join_break_rad);
+        if (2 * half_deg <= floor_deg) {
+            CHECK(f20->join_small_breaks_kept == 1);
+            CHECK(f21->join_small_breaks_kept == 1);
+            CHECK_FALSE(has_arc(*f20));
+            CHECK_FALSE(has_arc(*f21));
+            CHECK(std::abs(brk - a) <= 1e-5);   // the OSM turn
+        } else {
+            CHECK(f20->join_small_breaks_kept == 0);
+            CHECK(f21->join_small_breaks_kept == 0);
+            CHECK(brk <= 1e-6);
+            CHECK(f20->join_end[1].transition_length_m > 0);
+            CHECK(f20->join_end[1].transition_radius_m >= 1.0 - 1e-9);
+            CHECK(f20->join_end[1].transition_radius_m < limits.min_radius_m);
+            CHECK(f21->join_end[0].transition_length_m > 0);
+            CHECK(f21->join_end[0].transition_radius_m >= 1.0 - 1e-9);
+            // the certified bound covers the transition (R5 gate run: the roads.geom validator rejected the uncovered arc)
+            for (const auto* f : {&*f20, &*f21}) {
+                CHECK(f->curvature_exception);
+                CHECK(f->fitted_min_radius_m < f->requested_min_radius_m);
+                for (const auto& sg : f->segments) {
+                    const auto& c = sg.curve;
+                    CHECK(std::max(std::abs(c.curvature0), std::abs(c.curvature0 + c.curvature_rate * c.length)) <= 1 / f->fitted_min_radius_m + 1e-7);
+                }
+            }
+        }
+    }
 }

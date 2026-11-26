@@ -23,6 +23,7 @@
 
 #include "g2m/core/result.h"
 #include "g2m/layer/region.h"
+#include "census.h"
 #include "tag_probe.h"
 
 #include <string>
@@ -32,7 +33,10 @@ namespace g2m::tag_probe {
 // `region` must carry its in-memory ring geometry (it does when it comes from
 // g2m::import::resolve_region). Errors: unreadable/malformed PBF, node ids not
 // sorted, unparsable region scheme.
-Result<ScanStats> scan_pbf(const std::string& pbf_path, const ResolvedRegion& region, Accumulator& acc);
+// `census` (optional) is fed from the same passes; the Accumulator and the
+// returned ScanStats are identical with or without it.
+Result<ScanStats> scan_pbf(const std::string& pbf_path, const ResolvedRegion& region, Accumulator& acc,
+                           Census* census = nullptr);
 
 // Provenance for the reports.
 ReportMeta make_meta(const ResolvedRegion& region, const ScanStats& stats);

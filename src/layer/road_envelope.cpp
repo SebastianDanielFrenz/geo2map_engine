@@ -69,6 +69,7 @@ std::vector<RoadSegment> envelope_road_segments(const RoadGeomTile& tile, const 
         const RoadProfile& profile = *entry.profile;
         if (profile.attributes.tunnel) continue;   // a TunnelFloor profile (D47) never paints the ground above it (osm_roads skips tunnels too)
         const RoadCrossSection& xs = *entry.cross_section;
+        const LaneSurfaceRecord* lane = lane_record_of(tile, ei);   // R5 D3: a kind-1 entry's solved edges
         const RoadReferenceLine& ref = profile.reference;
         const double length = ref.length_m;
         if (!(length > 0.0) || xs.bands.empty() || xs.bands.size() > 32) continue;
@@ -104,8 +105,9 @@ std::vector<RoadSegment> envelope_road_segments(const RoadGeomTile& tile, const 
             const auto pose = ref.at(s);
             if (!pose) return false;
             out.pose = *pose;
-            out.fp = carve_footprint(xs, s);
-            return xs.boundaries_at(s, std::span<double>(out.t.data(), xs.bands.size() + 1));
+            out.fp = carve_footprint(xs, s, lane);
+            const std::span<double> t(out.t.data(), xs.bands.size() + 1);
+            return lane ? lane_surface_boundaries(xs, *lane, s, t) : xs.boundaries_at(s, t);
         };
         const auto point = [](const Sample& smp, double t) {
             double sn, cs;

@@ -297,3 +297,88 @@ TEST_CASE("tag_probe: fixture PBF scan is consistent and reproducible", "[osm][p
         }
     }
 }
+
+TEST_CASE("tag_probe census: families, geometry, detail keys and value rows", "[osm][probe]") {
+    Census c;
+    // Area family: a closed way is a polygon, an open one a line; area:highway rows split by value.
+    c.add_way(tags({{"place", "square"}, {"surface", "paving_stones"}}), 400000, 1000, true);
+    c.add_way(tags({{"place", "square"}}), 50000, 0, false);
+    CHECK(c.row("place=square").polygons == 1);
+    CHECK(c.row("place=square").lines == 1);
+    CHECK(c.row("place=square").area_m2 == 1000);
+    CHECK(c.row("place=square").with.at("surface").n == 1);
+    c.add_way(tags({{"area:highway", "traffic_island"}}), 1, 10, true);
+    CHECK(c.row("area:highway=traffic_island").polygons == 1);
+    // highway areas need area=yes (or a multipolygon); a plain pedestrian way is a line of the vertical section.
+    CHECK(Census::way_relevant(tags({{"highway", "pedestrian"}, {"area", "yes"}})));
+    c.add_way(tags({{"highway", "pedestrian"}, {"area", "yes"}}), 1, 20, true);
+    CHECK(c.row("highway=pedestrian area").polygons == 1);
+    CHECK(c.row("highway=pedestrian (line)").count() == 0);
+    // Line family: closed ways count by perimeter, never as polygons; relations are not line candidates.
+    c.add_way(tags({{"barrier", "hedge"}, {"height", "1.5"}}), 30000, 50, true);
+    CHECK(c.row("barrier=hedge").lines == 1);
+    CHECK(c.row("barrier=hedge").polygons == 0);
+    CHECK(c.row("barrier=hedge").length_mm == 30000);
+    CHECK(c.row("barrier=hedge").with.at("height").length_mm == 30000);
+    CHECK_FALSE(Census::relation_relevant(tags({{"type", "multipolygon"}, {"barrier", "hedge"}})));
+    CHECK(Census::relation_relevant(tags({{"type", "multipolygon"}, {"landuse", "meadow"}})));
+    CHECK_FALSE(Census::relation_relevant(tags({{"landuse", "meadow"}})));
+    // Prefix detail keys: handrail:left and ramp:bicycle count as handrail / ramp.
+    c.add_way(tags({{"highway", "steps"}, {"handrail:left", "yes"}, {"ramp:bicycle", "no"}}), 5000, 0, false);
+    CHECK(c.row("highway=steps").with.at("handrail").n == 1);
+    CHECK(c.row("highway=steps").with.at("ramp").n == 1);
+    CHECK(c.row("highway=steps").with.count("width") == 0);
+    // Point barriers: usage by highway ways and carriageways, counted once per node.
+    CHECK(Census::node_relevant(tags({{"barrier", "bollard"}})));
+    CHECK_FALSE(Census::node_relevant(tags({{"barrier", "fence"}})));
+    c.add_node(10, tags({{"barrier", "bollard"}}));
+    c.add_node(11, tags({{"barrier", "gate"}, {"access", "private"}}));
+    c.add_node(12, tags({{"barrier", "gate"}}));
+    const std::vector<std::int64_t> path{9, 10, 11}, road{11, 13}, road2{11, 14};
+    c.count_way_usage(path, false);
+    c.count_way_usage(road, true);
+    c.count_way_usage(road2, true);
+    c.finish_usage();
+    CHECK(c.row("barrier=bollard").on_highway == 1);
+    CHECK(c.row("barrier=bollard").on_carriageway == 0);
+    CHECK(c.row("barrier=gate").nodes == 2);
+    CHECK(c.row("barrier=gate").on_highway == 1);
+    CHECK(c.row("barrier=gate").on_carriageway == 1);
+    CHECK(c.row("barrier=gate").with.at("access").n == 1);
+    // Tallies and the report.
+    c.add_node(20, tags({{"tourism", "information"}, {"information", "guidepost"}}));
+    REQUIRE(c.tally("tourism=information").size() == 1);
+    CHECK(c.tally("tourism=information")[0].second == 1);
+    const std::string md = c.to_markdown();
+    CHECK(md.find("## 5. Street-environment census") != std::string::npos);
+    CHECK(md.find("| area:highway=traffic_island |") != std::string::npos);
+    CHECK(md.find("| barrier=gate | 2 | 0 | 0 | 0.000 | 0.0 | 1 / 1 |") != std::string::npos);
+}
+
+TEST_CASE("tag_probe census: the fixture scan is unchanged by the census and reproducible", "[osm][probe][io]") {
+    const std::string pbf = fixtures_dir() + "/osm/frankfurt_hoechst.osm.pbf";
+    const auto specs = parse_regions(read_file(fixtures_dir() + "/regions.json"));
+    REQUIRE(specs.ok());
+    const RegionSpec* spec = nullptr;
+    for (const auto& s : *specs)
+        if (s.name == "fixture") spec = &s;
+    REQUIRE(spec != nullptr);
+    const auto resolved = import::resolve_region(*spec, pbf);
+    REQUIRE(resolved.ok());
+
+    Accumulator plain, with1, with2;
+    Census c1, c2;
+    const auto s0 = scan_pbf(pbf, *resolved, plain);
+    const auto s1 = scan_pbf(pbf, *resolved, with1, &c1);
+    const auto s2 = scan_pbf(pbf, *resolved, with2, &c2);
+    REQUIRE(s0.ok());
+    REQUIRE(s1.ok());
+    REQUIRE(s2.ok());
+    CHECK(*s0 == *s1);
+    CHECK(plain.to_markdown(make_meta(*resolved, *s0)) == with1.to_markdown(make_meta(*resolved, *s1)));
+    CHECK(plain.to_json(make_meta(*resolved, *s0)) == with1.to_json(make_meta(*resolved, *s1)));
+    CHECK(c1 == c2);
+    CHECK(c1.to_markdown() == c2.to_markdown());
+    CHECK(c1.stats().ways_in_region > 0);
+    CHECK(c1.stats().nodes_in_region > 0);
+}

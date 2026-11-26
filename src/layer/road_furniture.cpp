@@ -179,7 +179,7 @@ private:
         LaneInfo info;
         const auto& entry = tile_.entries[e];
         std::vector<std::pair<double, double>> groups;
-        info.count = furniture_lane_groups(*entry.cross_section, entry.profile->reference.length_m, station, travel, groups);
+        info.count = furniture_lane_groups(*entry.cross_section, entry.profile->reference.length_m, station, travel, groups, lane_record_of(tile_, e));
         for (const auto& [lo, hi] : groups) info.groups.push_back({lo, hi});
         return info;
     }
@@ -207,7 +207,7 @@ private:
             station = *s;
         }
         const double length = entry.profile->reference.length_m;
-        const auto edges = carriageway_edges(*entry.cross_section, std::clamp(station, 0.0, length));
+        const auto edges = carriageway_edges(*entry.cross_section, std::clamp(station, 0.0, length), lane_record_of(tile_, c.entry));
         // Pattern: crossing:markings first, then the crossing=* kind (design 7.1 rules 1-5); anything else paints nothing.
         CrossingPattern pattern = CrossingPattern::None;
         bool decided = false;
@@ -335,7 +335,7 @@ private:
         }
         if (stats_) ++stats_->line_sets;
         if (s.signal) {
-            const auto edges = carriageway_edges(*entry.cross_section, station);
+            const auto edges = carriageway_edges(*entry.cross_section, station, lane_record_of(tile_, s.entry));
             const double offset = mm_to_m(fr_.signal_lateral_offset_mm);
             const bool forward = s.travel == LaneDirection::Forward;
             RoadFurniture post = base;
@@ -510,11 +510,11 @@ Result<LateralPoint> extended_point(const RoadReferenceLine& ref, double s, doub
 } // namespace
 
 std::size_t furniture_lane_groups(const RoadCrossSection& xs, double length_m, double station_m, LaneDirection travel,
-    std::vector<std::pair<double, double>>& groups) {
+    std::vector<std::pair<double, double>>& groups, const LaneSurfaceRecord* lane) {
     groups.clear();
     const double s = std::clamp(station_m, 0.0, length_m);
     std::array<LaneQuery, kMaxLanes> buf{};
-    const std::size_t count = driving_lanes_at(xs, s, travel, buf);
+    const std::size_t count = driving_lanes_at(xs, s, travel, buf, lane);
     std::vector<Group> spans;
     for (std::size_t i = 0; i < count; ++i) spans.push_back({buf[i].centre_t - buf[i].width_m / 2, buf[i].centre_t + buf[i].width_m / 2});
     std::sort(spans.begin(), spans.end(), [](const Group& a, const Group& b) { return a.lo < b.lo; });

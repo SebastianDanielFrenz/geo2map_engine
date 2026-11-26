@@ -38,6 +38,12 @@ set(G2M_LAYERS_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/carve_params.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/landcover_classifier.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/road_cross_section.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/road_lane_graph.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/road_surface_plan.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/road_lane_profile.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/road_marking_table.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/road_lane_surface.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/road_lane_serving.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/road_cross_section_join.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/road_cross_section_api.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/road_envelope.cpp
@@ -83,6 +89,8 @@ function(g2m_embed_json json_file inc_name array_name)
 " @ONLY)
 endfunction()
 g2m_embed_json(${PROJECT_SOURCE_DIR}/data/road_rules/de.json road_rules_de.inc kRoadRulesDe)
+g2m_embed_json(${PROJECT_SOURCE_DIR}/data/road_rules/de_lane_graph.json lane_graph_rules_de.inc kLaneGraphRulesDe)
+g2m_embed_json(${PROJECT_SOURCE_DIR}/data/road_rules/de_marking_table.json marking_table_de.inc kMarkingTableDe)
 g2m_embed_json(${PROJECT_SOURCE_DIR}/data/carve/carve_default.json carve_default.inc kCarveDefault)
 g2m_embed_json(${PROJECT_SOURCE_DIR}/data/signals/signal_timing.json signal_timing.inc kSignalTiming)
 g2m_embed_json(${PROJECT_SOURCE_DIR}/data/rail_rules/de.json rail_rules_de.inc kRailRulesDe)

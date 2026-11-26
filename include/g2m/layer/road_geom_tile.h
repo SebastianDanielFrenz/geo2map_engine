@@ -3,13 +3,18 @@
 #include "g2m/layer/road_cross_section.h"
 #include "g2m/layer/road_profile.h"
 #include "g2m/layer/road_geom_records.h"
+#include "g2m/layer/road_lane_surface.h"
 #include <optional>
+#include <span>
 namespace g2m {
 inline constexpr std::string_view kRoadGeomLayer = "g2m.roads.geom";
 // Encoding 10 (merge lanes and exits, decision G2M-028): the byte layout of encoding 9. The value domains grew: JoinKind 5
 // (Landing) in the cross-section joins and JunctionDecline 6 (MergeLane) in section 5, so an encoding-9 decoder rejects
 // such a tile. The deriver writes 10.
 inline constexpr std::uint16_t kRoadGeomEncoding = 10;
+// Encoding 11 (street fidelity P3 phase R5, design 2.7, G2M-037): encoding 10 plus section 9, the served lane surfaces
+// (road_lane_surface.h). Not written by the deriver yet: only when RoadGeomTile::encoding asks for it (R5, behind a switch).
+inline constexpr std::uint16_t kRoadGeomEncodingLaneSurfaces = 11;
 // Encoding 9 (underpass decks, decisions D53-D58): encoding 8 plus section 8, the underpass deck spans of ground
 // stretches over a lower road in a DEM cutting (RoadGeomTile::underpasses). Still decoded, and written when
 // RoadGeomTile::encoding asks for it.
@@ -28,8 +33,8 @@ inline constexpr std::uint16_t kRoadGeomEncodingJunctions = 7;
 inline constexpr std::uint16_t kRoadGeomEncodingPrevious = 6;
 // The previous body format (profiles only, no cross-sections); still decoded, never written.
 inline constexpr std::uint16_t kRoadGeomEncodingLegacy = 5;
-// The encodings that carry section 8 (the underpass decks): 9 and 10.
-inline constexpr bool has_underpass_section(std::uint16_t encoding) { return encoding == kRoadGeomEncoding || encoding == kRoadGeomEncodingUnderpass; }
+// The encodings that carry section 8 (the underpass decks): 9, 10 and 11.
+inline constexpr bool has_underpass_section(std::uint16_t encoding) { return encoding == kRoadGeomEncoding || encoding == kRoadGeomEncodingUnderpass || encoding == kRoadGeomEncodingLaneSurfaces; }
 struct RoadGeomEntry {
     std::int64_t way_id = 0;
     RoadStretch stretch;
@@ -199,6 +204,18 @@ struct RoadUnderpassOptions {
     const RoadGraph* crossings = nullptr;
     RoadUnderpassStats* stats = nullptr;
 };
+struct LaneSurfaceRules;   // road_lane_serving.h
+// The lane-surface pass of build_road_geom_tile (street fidelity P3 phase R5, design 2.7). Off by default: the tile is built exactly as
+// before. On, the tile has encoding 11: the lane-profile solver runs over the context (solve_lane_surfaces), every way of a solved
+// component is fitted on the solver's frame (lane_profile_fit_limits) and its strict entries carry the free cross-section in section 3
+// and their cut of the solved profile in section 9 (kind 1); every other entry is kind 0, built as before. The gores whose node the
+// tile owns (road_tile_contains) and the components of the tile's ways are listed in section 9.
+struct RoadLaneSurfaceOptions {
+    bool enabled = false;
+    const LaneSurfaceRules* rules = nullptr;   // null: the built-in German set
+    // the context's roads.graph tiles that are absent (outside coverage), sorted: the lane plan's coverage edge
+    std::span<const TileKey> absent_graph_tiles;
+};
 // Every graph stretch has exactly one accepted profile or explicit decline.
 // Consumers must inspect declines; this is never an implicitly complete mesh.
 struct RoadGeomTile {
@@ -225,7 +242,17 @@ struct RoadGeomTile {
     std::vector<RoadFurniture> furniture;
     // Encoding 9 (D53-D58): underpass deck spans, sorted by (entry_index, start_m), non-overlapping per entry.
     std::vector<RoadUnderpass> underpasses;
+    // Encoding 11 (R5): section 9, parallel to entries. Empty (no entries, gores or components) for every other encoding.
+    LaneSurfaceSection lane_surfaces;
 };
+// R5 D3: the entry's section-9 record when it is kind 1, else nullptr (kind 0, encoding 10). Every consumer of a tile entry's
+// edges passes it to the consumer API (carve_footprint and the others), so a solved way is read with its solved edges.
+inline const LaneSurfaceRecord* lane_record_of(const RoadGeomTile& tile, std::size_t entry) noexcept {
+    return entry < tile.lane_surfaces.entries.size() && tile.lane_surfaces.entries[entry] ? &*tile.lane_surfaces.entries[entry] : nullptr;
+}
+// The per-entry shape section 9 is checked against: band count of the entry's cross-section (0 without one) and its reference
+// length in mm.
+std::vector<LaneSurfaceEntryShape> lane_surface_shapes(const RoadGeomTile& tile);
 // Feature shape (owner decision Q2: representable on the 1 m grid). Every carved feature is a plateau with two C1
 // smooth-step ramps (road_smooth_step), at least kFeatureMinRampMm per side, so the narrowest carved feature is 2 m
 // long. Bump, MiniBumps, RumbleStrip, Cushion, Dip and Hump have no plateau: ramp = half the length. A Table ramps
@@ -251,7 +278,8 @@ double feature_height_contribution_m(const ProfileFeature& f, double station_m) 
 Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph,
     const RoadDemSampler& dem, const RoadProfileLimits& limits = {}, const RoadGraph* context = nullptr,
     const RoadRules& rules = builtin_road_rules_de(), const RoadCompletionOptions& completion = {},
-    RoadCompletionStats* completion_stats = nullptr, const RoadUnderpassOptions& underpass = {});
+    RoadCompletionStats* completion_stats = nullptr, const RoadUnderpassOptions& underpass = {},
+    const RoadLaneSurfaceOptions& lanes = {});
 // Sum of every carved feature of `entry` at station s (metres, 0 without one). Features are sorted by entry, so this
 // is a binary search plus the entry's own features. A consumer adds it to the vertical profile and the crown:
 // z = profile(s) + crown(t) + feature_height_m(tile, entry, s), over the feature's lateral extent.
@@ -273,11 +301,17 @@ Result<void> validate_road_geom_tile(const RoadGeomTile& tile);
 Result<TileBody> encode_road_geom(const RoadGeomTile& tile);
 Result<RoadGeomTile> decode_road_geom(const TileBody& body);
 LayerDesc road_geom_desc();
-// The text RoadGeomDeriver hashes into its config hash (design 9.3).
-std::string road_geom_config_text();
+// The deriver's switches. lane_surfaces (street fidelity P3 phase R5): the lane-surface ring walk (lane_surface_dependencies,
+// one discovery stage per round after the tunnel walk) and build_road_geom_tile's lane-surface pass with the built-in rule
+// sets (encoding 11). Off: the deriver, its config text and every tile are exactly as before.
+struct RoadGeomDeriverOptions {
+    bool lane_surfaces = false;
+};
+// The text RoadGeomDeriver hashes into its config hash (design 9.3); with lane_surfaces it adds the lane rule files' hashes.
+std::string road_geom_config_text(const RoadGeomDeriverOptions& options = {});
 class RoadGeomDeriver final : public IDeriver {
 public:
-    RoadGeomDeriver() : desc_(road_geom_desc()) {}
+    explicit RoadGeomDeriver(RoadGeomDeriverOptions options = {}) : desc_(road_geom_desc()), options_(options) {}
     const LayerDesc& output() const override { return desc_; }
     ContentHash config_hash() const override;
     std::span<const std::string> coverage_inputs() const override { return std::span<const std::string>(desc_.inputs).first(1); }
@@ -285,9 +319,11 @@ public:
     Result<std::vector<InputTileRef>> additional_inputs_for(const DeriveRequest& request) const override;
     // Up to 24 stages: the stretch context first (D35), then the far ends of the bridges incident to the tile's nodes, then one stage per
     // ring of roads.graph tiles the tile's tunnel components reach (7a-2, road_component_dependencies); a tile with no tunnel stops at 2.
-    std::size_t discovery_stages() const override { return 24; }
+    // With lane_surfaces, 24 more for the lane-surface walk's rounds.
+    std::size_t discovery_stages() const override { return options_.lane_surfaces ? 48 : 24; }
     Result<DeriveResult> derive(const DeriveRequest& request) const override;
 private:
     LayerDesc desc_;
+    RoadGeomDeriverOptions options_;
 };
 }

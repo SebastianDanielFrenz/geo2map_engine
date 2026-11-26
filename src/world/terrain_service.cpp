@@ -115,7 +115,7 @@ struct TerrainService::Impl {
         std::function<ErasedOutcome()> fn;
     };
 
-    explicit Impl(const TerrainServiceConfig& c) : cfg(c), derivers(c.elevation_source), cache(c.cache_bytes) {}
+    explicit Impl(const TerrainServiceConfig& c) : cfg(c), derivers(c.elevation_source, RoadGeomDeriverOptions{c.layers.lane_surfaces}), cache(c.cache_bytes) {}
 
     TerrainServiceConfig cfg;
     std::unique_ptr<TileStore> sources;
@@ -572,6 +572,8 @@ Result<std::unique_ptr<TerrainService>> TerrainService::open(const TerrainServic
     if (config.e0_m % 1000 != 0 || config.n0_m % 1000 != 0)
         return bad(ErrorCode::InvalidArgument, "e0_m/n0_m must be multiples of 1000 m");
     if (config.layers.geometry && !config.layers.roads) return bad(ErrorCode::InvalidArgument, "layers.geometry needs layers.roads");
+    if (config.layers.lane_surfaces && !config.layers.geometry && !config.layers.carved && !config.layers.classes)
+        return bad(ErrorCode::InvalidArgument, "layers.lane_surfaces needs the geometry layer");
     if (bool(config.remote_transport) != bool(config.remote_manifest))
         return bad(ErrorCode::InvalidArgument, "remote transport and manifest must be supplied together");
     if (!config.remote_transport && config.stores.source_scope.empty()) return bad(ErrorCode::InvalidArgument, "stores.source_scope is empty");

@@ -3,7 +3,7 @@
 # in its own library so the aggregation and scan logic can be unit-tested
 # (tests/unit/test_osm_tag_probe.cpp). Added from the top-level CMakeLists.txt
 # inside the G2M_BUILD_IMPORT block, after src/decode and src/import.
-add_library(g2m_osm_tag_probe_lib STATIC tag_probe.cpp scan.cpp)
+add_library(g2m_osm_tag_probe_lib STATIC tag_probe.cpp scan.cpp census.cpp)
 target_include_directories(g2m_osm_tag_probe_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # g2m_decode is PUBLIC: tag_probe.h exposes g2m::decode::osm::Tag.
 target_link_libraries(g2m_osm_tag_probe_lib PUBLIC g2m_core g2m_layers g2m_decode g2m_import

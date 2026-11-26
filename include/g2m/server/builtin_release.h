@@ -30,6 +30,8 @@ namespace g2m {
 struct BuiltinTerrainDerivers {
     BuiltinTerrainDerivers() = default;
     explicit BuiltinTerrainDerivers(std::string elevation_source) : elev(std::move(elevation_source)) {}
+    BuiltinTerrainDerivers(std::string elevation_source, RoadGeomDeriverOptions geometry_options)
+        : elev(std::move(elevation_source)), geometry(geometry_options) {}
     ElevBaseDeriver elev;
     TerrainHeightDeriver height;
     RoadGraphDeriver roads;

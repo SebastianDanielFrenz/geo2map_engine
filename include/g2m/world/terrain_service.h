@@ -79,6 +79,7 @@ struct LayerOptIn {
     bool rail = false;      // g2m.rail.geom (railways R1/R2); independent of the road layers, needs only src.osm and elev.base
     bool fields = false;    // g2m.fields.geom (farm field polygons); reads g2m.src.osm only, independent of the road layers
     bool soil = false;      // g2m.soil.grid (soil facts per 32 m cell); reads g2m.src.soil (+ g2m.src.landcover), independent of every other derived layer
+    bool lane_surfaces = false; // R5: g2m.roads.geom encoding 11 (section 9 lane surfaces; RoadGeomDeriverOptions::lane_surfaces, part of its config hash); needs geometry
 };
 
 struct TerrainServiceConfig {

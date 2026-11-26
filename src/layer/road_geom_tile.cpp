@@ -2,6 +2,7 @@
 #include "g2m/layer/road_completion.h"
 #include "g2m/layer/road_furniture.h"
 #include "g2m/layer/road_junction.h"
+#include "g2m/layer/road_lane_serving.h"
 #include "g2m/layer/road_underpass.h"
 #include "g2m/core/bytes.h"
 #include "g2m/core/det_math.h"
@@ -26,6 +27,13 @@ constexpr double kMaxFurnitureT = 200, kMaxFurnitureLength = 100, kMaxRaisedHeig
 constexpr std::size_t kMaxUnderpasses = 65536, kMaxUnderpassLowerWays = 64;   // encoding 9, section 8
 constexpr std::int64_t kMaxUnderpassDepthMm = 1000000;
 Error invalid(std::string message) { return make_error(ErrorCode::Malformed, "roads.geom: " + message); }
+// The free cross-section of a way of the builder's graph (rule 1 of the lane profile: its own tags only).
+Result<CrossSectionBase> resolve_cross_section_base_of(const RoadReferenceBuilder& builder, std::int64_t way_id, const RoadRules& rules) {
+    const auto& ways = builder.graph().ways;
+    const auto it = std::lower_bound(ways.begin(), ways.end(), way_id, [](const auto& w, std::int64_t id) { return w.osm_id < id; });
+    if (it == ways.end() || it->osm_id != way_id) return invalid("context lacks a tile way");
+    return resolve_cross_section_base(*it, rules);
+}
 void number(ByteWriter& w, double d) { w.u64(std::bit_cast<std::uint64_t>(d)); }
 double number(ByteReader& r) { return std::bit_cast<double>(r.u64()); }
 bool finite(double d) { return std::isfinite(d) && std::fabs(d) <= 1e9; }
@@ -245,7 +253,7 @@ Result<void> validate_furniture(const RoadGeomTile& tile) {
         case FurnitureKind::StopLine: case FurnitureKind::GiveWayLine: {
             if (!(f.t_from < f.t_to) || !(f.length_m > 0) || f.pattern != CrossingPattern::None || f.flags != 0) return invalid("line record");
             // The acceptance rule of 7.2: the line spans exactly one lane group of its travel at its own station.
-            furniture_lane_groups(*e.cross_section, length, f.station_m, f.travel, groups);
+            furniture_lane_groups(*e.cross_section, length, f.station_m, f.travel, groups, lane_record_of(tile, f.entry_index));
             const auto llr = [](double v) { return static_cast<double>(std::llround(v * 1000.0)) / 1000.0; };
             const bool spans = std::any_of(groups.begin(), groups.end(), [&](const auto& g) { return llr(g.first) == f.t_from && llr(g.second) == f.t_to; });
             if (!spans) return invalid("line lane span");
@@ -287,7 +295,8 @@ bool road_tile_contains(const TileKey& key, const geom::PointMm& p) noexcept {
 }
 Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const RoadDemSampler& dem,
     const RoadProfileLimits& limits, const RoadGraph* context, const RoadRules& rules,
-    const RoadCompletionOptions& completion, RoadCompletionStats* completion_stats, const RoadUnderpassOptions& underpass) {
+    const RoadCompletionOptions& completion, RoadCompletionStats* completion_stats, const RoadUnderpassOptions& underpass,
+    const RoadLaneSurfaceOptions& lanes) {
     const auto valid = validate_road_graph_tile(graph); if (!valid) return valid.error();
     const auto contains_tile_ways = [&](const RoadGraph& g) -> Result<void> {
         const auto contained = validate_road_graph(g); if (!contained) return contained.error();
@@ -322,14 +331,34 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
     }
     RoadGeomTile result; result.source = graph;
     if (underpass.enabled) result.encoding = kRoadGeomEncoding;
+    // Lane surfaces (R5): the solver over the context first; its solved ways are fitted on its frame below.
+    const LaneSurfaceRules lane_rules = lanes.rules ? *lanes.rules : LaneSurfaceRules{};
+    std::optional<ServedLaneSurfaces> served;
+    RoadProfileLimits lane_limits = profile_limits;
+    if (lanes.enabled) {
+        auto s = solve_lane_surfaces(*builder, rules, lane_rules, lanes.absent_graph_tiles); if (!s) return s.error();
+        served = std::move(*s);
+        lane_limits.reference = lane_profile_fit_limits(rules, lane_rules.profile_rules());
+        result.encoding = kRoadGeomEncodingLaneSurfaces;
+    }
+    // per entry (lane surfaces on): the cut station along the solver's whole-way fit of a kind-1 candidate, else -1
+    std::vector<double> lane_cut;
     // Strict pass: one accepted profile or one explicit decline per stretch.
     for (const auto& way : graph.graph.ways) {
         const auto stretches = builder->stretches(way.osm_id); if (!stretches) return stretches.error();
+        const bool solved = served && served->find(way.osm_id);
+        double cut = 0;
         for (const auto stretch : *stretches) {
             if (result.entries.size() == kMaxEntries) return make_error(ErrorCode::LimitExceeded, "roads.geom: entry budget");
             RoadGeomEntry entry; entry.way_id = way.osm_id; entry.stretch = stretch;
-            auto profile = build_road_profile(*builder, dem, graph.key.zone, way.osm_id, stretch, profile_limits);
+            auto profile = build_road_profile(*builder, dem, graph.key.zone, way.osm_id, stretch, solved ? lane_limits : profile_limits);
             if (profile) entry.profile = std::move(*profile); else entry.decline = profile.error();
+            if (solved) {
+                lane_cut.push_back(cut);
+                // RoadReferenceBuilder::fit sums the stretch lengths in this order: the next stretch starts at the sum
+                if (entry.profile) cut += entry.profile->reference.length_m;
+                else { auto ref = builder->fit_stretch(way.osm_id, stretch, lane_limits.reference); if (!ref) return ref.error(); cut += ref->length_m; }
+            } else if (served) lane_cut.push_back(-1.0);
             result.entries.push_back(std::move(entry));
         }
     }
@@ -342,7 +371,13 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
     for (std::size_t index = 0; index < result.entries.size(); ++index) {
         auto& entry = result.entries[index];
         if (entry.profile) {
-            auto xs = resolve_cross_section(*builder, entry.way_id, entry.stretch, entry.profile->reference.length_m, rules, nullptr, &profile_limits.reference);
+            // a kind-1 candidate (a solved way's strict entry) serves the free cross-section: section 9 carries its ramps and offset
+            const bool kind1 = served && lane_cut[index] >= 0 &&
+                (result.origins.empty() || result.origins[index].provenance == ProfileProvenance::Strict);
+            if (served && !kind1) lane_cut[index] = -1.0;
+            Result<CrossSectionBase> xs = kind1 ? resolve_cross_section_base_of(*builder, entry.way_id, rules)
+                : resolve_cross_section(*builder, entry.way_id, entry.stretch, entry.profile->reference.length_m, rules, nullptr, &profile_limits.reference);
+            if (xs && kind1 && xs->xs) xs->xs->length_m = entry.profile->reference.length_m;
             if (!xs) return xs.error();
             // Stage 12-3: a band wider than the rules allow (e.g. a width tag split over too few lanes) declines the
             // stretch instead of failing the tile's validation. No format change: the existing stretch decline record.
@@ -361,6 +396,31 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
         const auto features = resolve_profile_features(graph.graph, entry, index, rules);
         if (!features) return features.error();
         result.features.insert(result.features.end(), features->begin(), features->end());
+    }
+    // Section 9 records (R5): before the junctions and the furniture, which read a kind-1 entry's solved edges through them.
+    if (served) {
+        const auto& L = lane_rules.surface_limits();
+        auto& section = result.lane_surfaces;
+        section.entries.assign(result.entries.size(), std::nullopt);
+        for (std::size_t index = 0; index < result.entries.size(); ++index) {
+            const auto& entry = result.entries[index];
+            if (lane_cut[index] < 0 || !entry.profile || !entry.cross_section) continue;
+            const auto* sw = served->find(entry.way_id);
+            auto record = lane_surface_record(*sw, lane_cut[index], entry.profile->reference.length_m, L);
+            if (!record) return record.error();
+            // ROADS ruling 1: a free end keeps encoding 10's join ramp; it lies on the way's first / last stretch
+            const bool first = index == 0 || result.entries[index - 1].way_id != entry.way_id;
+            const bool last = index + 1 == result.entries.size() || result.entries[index + 1].way_id != entry.way_id;
+            const bool at_start = first && sw->start_free, at_end = last && sw->end_free;
+            if (at_start || at_end) {
+                auto ref = builder->fit_stretch(entry.way_id, entry.stretch, profile_limits.reference); if (!ref) return ref.error();
+                auto ramped = resolve_cross_section(*builder, entry.way_id, entry.stretch, ref->length_m, rules, nullptr, &profile_limits.reference);
+                if (!ramped) return ramped.error();
+                if (ramped->xs) keep_join_ramps(*record, *ramped->xs, at_start, at_end, sw->start_node, sw->end_node,
+                                                entry.profile->reference.length_m, L);
+            }
+            section.entries[index] = std::move(*record);
+        }
     }
     // Encoding 7 (design 5.1): the junctions the tile can resolve, kept where the owner node lies in this tile; then the
     // furniture of the tile's entries and of the owned junctions; then one origin per entry.
@@ -386,13 +446,34 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
             result.underpasses.push_back(std::move(u));
         }
     }
+    if (served) {
+        auto& section = result.lane_surfaces;
+        for (const auto& g : served->gores) {
+            const auto* node = graph_node(builder->graph(), g.node_id);
+            if (!node || !road_tile_contains(graph.key, node->position) || g.polygon.size() < 3) continue;
+            LaneGoreRecord rec; rec.node_id = g.node_id; rec.secondary_way = g.secondary_way; rec.hatched = g.hatched;
+            rec.widest_mm = std::llround(g.widest_m * 1000.0);
+            for (const auto& [x, y] : g.polygon) rec.polygon.push_back({std::llround(x * 1000.0), std::llround(y * 1000.0)});
+            section.gores.push_back(std::move(rec));
+        }
+        for (const auto& way : graph.graph.ways) {
+            for (const auto id : served->components_of(way.osm_id))
+                if (const auto* c = served->component(id)) section.components.push_back(*c);
+        }
+        std::sort(section.components.begin(), section.components.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        section.components.erase(std::unique(section.components.begin(), section.components.end()), section.components.end());
+    }
     const auto check = validate_road_geom_tile(result); if (!check) return check.error();
     return result;
 }
 Result<void> validate_road_geom_tile(const RoadGeomTile& tile) {
     const auto graph_valid = validate_road_graph_tile(tile.source); if (!graph_valid) return graph_valid.error();
-    if (tile.encoding != kRoadGeomEncoding && tile.encoding != kRoadGeomEncodingUnderpass && tile.encoding != kRoadGeomEncodingTunnels &&
-        tile.encoding != kRoadGeomEncodingJunctions && tile.encoding != kRoadGeomEncodingPrevious && tile.encoding != kRoadGeomEncodingLegacy) return invalid("encoding");
+    if (tile.encoding != kRoadGeomEncodingLaneSurfaces && tile.encoding != kRoadGeomEncoding && tile.encoding != kRoadGeomEncodingUnderpass &&
+        tile.encoding != kRoadGeomEncodingTunnels && tile.encoding != kRoadGeomEncodingJunctions && tile.encoding != kRoadGeomEncodingPrevious &&
+        tile.encoding != kRoadGeomEncodingLegacy) return invalid("encoding");
+    if (tile.encoding == kRoadGeomEncodingLaneSurfaces) {
+        const auto lanes = validate_lane_surface_section(tile.lane_surfaces, lane_surface_shapes(tile)); if (!lanes) return lanes.error();
+    } else if (tile.lane_surfaces != LaneSurfaceSection{}) return invalid("lane surfaces before encoding 11");
     // `current`: encodings 10 to 7 (junctions, furniture, provenance); provenance 4 (TunnelFloor) only in 10 to 8;
     // underpass decks only in 10 and 9.
     const bool legacy = tile.encoding == kRoadGeomEncodingLegacy, with_decks = has_underpass_section(tile.encoding),
@@ -510,9 +591,11 @@ Result<void> validate_road_geom_tile(const RoadGeomTile& tile) {
     return validate_underpasses(tile);
 }
 Result<TileBody> encode_road_geom(const RoadGeomTile& tile) {
-    if (tile.encoding != kRoadGeomEncoding && tile.encoding != kRoadGeomEncodingUnderpass && tile.encoding != kRoadGeomEncodingTunnels &&
-        tile.encoding != kRoadGeomEncodingJunctions && tile.encoding != kRoadGeomEncodingPrevious)
-        return make_error(ErrorCode::InvalidArgument, "roads.geom: only encodings 10, 9, 8, 7 and 6 are written");
+    if (tile.encoding != kRoadGeomEncodingLaneSurfaces && tile.encoding != kRoadGeomEncoding && tile.encoding != kRoadGeomEncodingUnderpass &&
+        tile.encoding != kRoadGeomEncodingTunnels && tile.encoding != kRoadGeomEncodingJunctions && tile.encoding != kRoadGeomEncodingPrevious)
+        return make_error(ErrorCode::InvalidArgument, "roads.geom: only encodings 11, 10, 9, 8, 7 and 6 are written");
+    if (tile.encoding != kRoadGeomEncodingLaneSurfaces && tile.lane_surfaces != LaneSurfaceSection{})
+        return make_error(ErrorCode::InvalidArgument, "roads.geom: lane surfaces need encoding 11");
     if (tile.encoding == kRoadGeomEncodingJunctions) for (const auto& o : tile.origins) if (o.provenance == ProfileProvenance::TunnelFloor)
         return make_error(ErrorCode::InvalidArgument, "roads.geom: encoding 7 cannot carry a tunnel floor");
     if (tile.encoding == kRoadGeomEncodingPrevious) for (const auto& o : tile.origins) if (o.provenance != ProfileProvenance::Strict)
@@ -625,17 +708,23 @@ Result<TileBody> encode_road_geom(const RoadGeomTile& tile) {
     }
     if (dw.size() > kMaxSectionRawSize) return make_error(ErrorCode::LimitExceeded, "roads.geom: underpass budget");
     body.sections.push_back({8, SectionCodec::Zstd, dw.take()});
+    if (tile.encoding != kRoadGeomEncodingLaneSurfaces) return body;
+    // Section 9 (encoding 11, R5): the served lane surfaces (road_lane_surface.h).
+    auto lanes = encode_lane_surface_section(tile.lane_surfaces, lane_surface_shapes(tile)); if (!lanes) return lanes.error();
+    if (lanes->size() > kMaxSectionRawSize) return make_error(ErrorCode::LimitExceeded, "roads.geom: lane surface budget");
+    body.sections.push_back({9, SectionCodec::Zstd, std::move(*lanes)});
     return body;
 }
 Result<RoadGeomTile> decode_road_geom(const TileBody& body) {
-    if ((body.encoding != kRoadGeomEncoding && body.encoding != kRoadGeomEncodingUnderpass && body.encoding != kRoadGeomEncodingTunnels &&
+    if ((body.encoding != kRoadGeomEncodingLaneSurfaces && body.encoding != kRoadGeomEncoding && body.encoding != kRoadGeomEncodingUnderpass && body.encoding != kRoadGeomEncodingTunnels &&
          body.encoding != kRoadGeomEncodingJunctions && body.encoding != kRoadGeomEncodingPrevious && body.encoding != kRoadGeomEncodingLegacy) ||
         body.encoding_version != 1)
         return make_error(ErrorCode::Unsupported, "roads.geom: encoding/version");
     const bool legacy = body.encoding == kRoadGeomEncodingLegacy, with_decks = has_underpass_section(body.encoding),
         current = with_decks || body.encoding == kRoadGeomEncodingTunnels || body.encoding == kRoadGeomEncodingJunctions;
     const unsigned max_provenance = with_decks || body.encoding == kRoadGeomEncodingTunnels ? 4 : 3;
-    const std::size_t section_count = legacy ? 2 : with_decks ? 8 : current ? 7 : 4;
+    const bool with_lanes = body.encoding == kRoadGeomEncodingLaneSurfaces;
+    const std::size_t section_count = legacy ? 2 : with_lanes ? 9 : with_decks ? 8 : current ? 7 : 4;
     if (body.sections.size() != section_count) return invalid("sections");
     for (std::size_t i = 0; i < section_count; ++i) if (body.sections[i].type != i + 1) return invalid("sections");
     for (const auto& section : body.sections) if (section.data.size() > kMaxSectionRawSize) return invalid("section size");
@@ -826,6 +915,18 @@ Result<RoadGeomTile> decode_road_geom(const TileBody& body) {
         }
         if (!dr.at_end()) return invalid("truncated or trailing underpass bytes");
     }
+    if (with_lanes) {
+        auto lanes = decode_lane_surface_section(body.sections[8].data, lane_surface_shapes(tile)); if (!lanes) return lanes.error();
+        tile.lane_surfaces = std::move(*lanes);
+    }
     const auto valid = validate_road_geom_tile(tile); if (!valid) return valid.error(); return tile;
+}
+std::vector<LaneSurfaceEntryShape> lane_surface_shapes(const RoadGeomTile& tile) {
+    std::vector<LaneSurfaceEntryShape> out; out.reserve(tile.entries.size());
+    for (const auto& e : tile.entries)
+        out.push_back(e.cross_section && e.profile
+            ? LaneSurfaceEntryShape{e.cross_section->bands.size(), std::llround(e.profile->reference.length_m * 1000.0)}
+            : LaneSurfaceEntryShape{});
+    return out;
 }
 }
