@@ -2303,7 +2303,7 @@ struct LaneProfileSolver::Impl {
         }
         return f;
     }
-    ComponentMarkings markings(const SurfaceComponent& c, const ComponentProfile& cp, const MarkingTable& t) const {
+    ComponentMarkings markings(const SurfaceComponent& c, const ComponentProfile& cp, const MarkingTable& t, const WayEdgeStretches* shared) const {
         ComponentMarkings out;
         const auto counted_boundary = [](const RoadCrossSection& xs, std::size_t k) {
             const std::size_t n = xs.bands.size();
@@ -2378,10 +2378,23 @@ struct LaneProfileSolver::Impl {
             return closed.empty() || o.nodes.empty() ||
                    !std::all_of(o.nodes.begin(), o.nodes.end(), [&](std::int64_t n) { return std::binary_search(closed.begin(), closed.end(), n); });
         };
-        const auto open_side = [&](const WayData& d, const SurfaceWay* swy, bool left, double s) {
+        // with `shared`: the way's listed open stretches (every component's counted ones), see below
+        const auto in_shared_open = [&](std::int64_t w, bool left, double s) {
+            for (auto it = std::lower_bound(shared->open.begin(), shared->open.end(), EdgeStretch{w, left, -1e300, -1e300});
+                 it != shared->open.end() && it->way_id == w && it->left == left; ++it)
+                if (s >= it->lo_m && s <= it->hi_m) return true;
+            return false;
+        };
+        const auto decided_by_solved = [&](const auto& o) {
+            return !o.nodes.empty() && std::any_of(o.nodes.begin(), o.nodes.end(), [&](std::int64_t n) {
+                return std::binary_search(shared->solved_nodes.begin(), shared->solved_nodes.end(), n); });
+        };
+        const auto open_side = [&](std::int64_t w, const WayData& d, const SurfaceWay* swy, bool left, double s) {
+            if (shared && in_shared_open(w, left, s)) return true;
             if (!swy) return false;
             for (const auto& o : swy->open) {
                 if (o.left != left || !open_counts(o)) continue;
+                if (shared && decided_by_solved(o)) continue;
                 if (s >= poly_to_ref(d, o.from_m) && s <= poly_to_ref(d, o.to_m)) return true;
             }
             return false;
@@ -2400,6 +2413,32 @@ struct LaneProfileSolver::Impl {
                     if (a <= hi && hi < bq && bq - hi < kGoreSampleStepM) hi = bq;
                     if (a < lo && lo <= bq && lo - a < kGoreSampleStepM) lo = a;
                 }
+        }
+        for (const auto& [key, st] : gore)
+            for (const auto& [lo, hi] : st) out.gore_stretches.push_back({key.first, key.second, lo, hi});
+        std::sort(out.gore_stretches.begin(), out.gore_stretches.end());
+        for (const auto& p : cp.ways) {
+            const SurfaceWay* swy = surface_way(p.way_id);
+            if (!swy) continue;
+            const auto& d = way(p.way_id);
+            // only the intervals at a node the component holds (a node lies in exactly one component): the owner decides whether
+            // it counts; a component that does not hold the node has no junction note for it and would count it regardless
+            for (const auto& o : swy->open) {
+                const bool held = o.nodes.empty() || std::any_of(o.nodes.begin(), o.nodes.end(), [&](std::int64_t n) {
+                    return std::binary_search(c.nodes.begin(), c.nodes.end(), n); });
+                if (held && open_counts(o)) out.open_stretches.push_back({p.way_id, o.left, poly_to_ref(d, o.from_m), poly_to_ref(d, o.to_m)});
+            }
+        }
+        std::sort(out.open_stretches.begin(), out.open_stretches.end());
+        // ROADS C2 ruling (2026-11-26): the gore stretches and the counted open intervals are a property of the way - every
+        // component reads every owner's list for its ways (its own included), so a component that contains a way but not the
+        // landing (or that sees the node as junction-only) marks the same gore edge and the same unmarked open stretch
+        if (shared) {
+            gore.clear();
+            for (const auto& p : cp.ways)
+                for (auto it = std::lower_bound(shared->gore.begin(), shared->gore.end(), EdgeStretch{p.way_id, false, -1e300, -1e300});
+                     it != shared->gore.end() && it->way_id == p.way_id; ++it)
+                    gore[{it->way_id, it->left}].push_back({it->lo_m, it->hi_m});
         }
         for (const auto& p : cp.ways) {
             const auto& d = way(p.way_id);
@@ -2424,6 +2463,9 @@ struct LaneProfileSolver::Impl {
             if (block > 0.0) { ev.push_back(block); ev.push_back(len - block); }
             if (swy)
                 for (const auto& o : swy->open) { ev.push_back(poly_to_ref(d, o.from_m)); ev.push_back(poly_to_ref(d, o.to_m)); }
+            if (shared)
+                for (auto it = std::lower_bound(shared->open.begin(), shared->open.end(), EdgeStretch{p.way_id, false, -1e300, -1e300});
+                     it != shared->open.end() && it->way_id == p.way_id; ++it) { ev.push_back(it->lo_m); ev.push_back(it->hi_m); }
             for (const bool left : {true, false}) {
                 const auto it = gore.find({p.way_id, left});
                 if (it != gore.end()) for (const auto& [lo, hi] : it->second) { ev.push_back(lo); ev.push_back(hi); }
@@ -2455,7 +2497,7 @@ struct LaneProfileSolver::Impl {
                 return ch == (travel_right ? LaneChange::NotRight : LaneChange::NotLeft);
             };
             const auto edge_kind = [&](bool left, double s) {
-                return in_gore(p.way_id, left, s) ? MarkingSideKind::Gore : open_side(d, swy, left, s) ? MarkingSideKind::Open : MarkingSideKind::Outer;
+                return in_gore(p.way_id, left, s) ? MarkingSideKind::Gore : open_side(p.way_id, d, swy, left, s) ? MarkingSideKind::Open : MarkingSideKind::Outer;
             };
             for (std::size_t k = 0; k <= n; ++k) {
                 if (!counted_boundary(xs, k)) continue;
@@ -3209,8 +3251,9 @@ bool LaneProfileSolver::served_boundaries(std::int64_t way_id, const WayProfile*
     return impl_->served(way_id, p, closed, s, out, entry_cut_m, station_step_mm);
 }
 std::vector<std::int64_t> LaneProfileSolver::junction_nodes(const ComponentProfile& profile) const { return impl_->junction_nodes(profile); }
-ComponentMarkings LaneProfileSolver::markings(const SurfaceComponent& component, const ComponentProfile& profile, const MarkingTable& table) const {
-    return impl_->markings(component, profile, table);
+ComponentMarkings LaneProfileSolver::markings(const SurfaceComponent& component, const ComponentProfile& profile, const MarkingTable& table,
+                                                const WayEdgeStretches* shared) const {
+    return impl_->markings(component, profile, table, shared);
 }
 void LaneProfileSolver::set_trace(bool on) { impl_->trace = on; }
 InvariantReport LaneProfileSolver::check(std::size_t index, ComponentProfile& profile) const {

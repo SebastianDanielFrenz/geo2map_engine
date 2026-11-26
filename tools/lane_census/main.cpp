@@ -63,6 +63,10 @@
 //      only shifts a run edge (C1, a known limitation); any other boundary is a kind change (listed, C2))
 //      MKSPLITG shifted_max_m X limit_m Y pass|FAIL kind_change_ways N   (gate: X <= split_shifted_edge_max_mm of the lane-graph limits)
 //      MKSPLITD way highway boundary metres gap_m shifted|kinds start_kinds/end_kinds   (every differing boundary)
+//      MKSHARE ways_changed N boundaries N metres X start_side_m S end_side_m E   (ROADS C2 ruling 2026-11-26, A/B: the served runs
+//      with the per-way gore / open lists against each component's own lists; start_side / end_side = the changed metres on
+//      [0, split] / [split, L] of a two-component way, or the whole way of a one-component way under start_side)
+//      MKSHAREW way highway components split_m boundary from_m to_m old_kinds/new_kinds   (every changed boundary, at most 200)
 //   --geom-out also writes M way boundary from_m to_m kind (the views colour the boundary between the two stations)
 //   PI component way partner s partner_s margin highway partner_highway open_n partner_open_n length partner_length free_ov shared_pair (V2)
 //      shared_node:r1_class:nonturn/turn:roles... (roles: the node is the start s / end e / middle m of the way, then of the partner)
@@ -597,11 +601,12 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         double bulge_max = 0;
         std::vector<std::pair<std::int64_t, ComponentMarkings::PreNoseBulge>> bulge_list;   // (component, bulge)
     } mk;
+    const WayEdgeStretches shared_edges = way_edge_stretches(solver, mp, mtab);   // ROADS C2 (i): gore / open per way
     for (std::size_t i = 0; i < mp.components.size(); ++i) {
         const auto& c = mp.components[i];
         const ComponentProfile& cp = mp.profiles[i];
         const auto& r = cp.report;
-        const ComponentMarkings cmk = solver.markings(c, cp, mtab);
+        const ComponentMarkings cmk = solver.markings(c, cp, mtab, &shared_edges);
         {
             ++mk.components;
             if (cmk.fallback) { ++mk.fallback_components; mk.fallback_boundaries += cmk.fallback_boundaries; }
@@ -1396,6 +1401,70 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                 std::printf("MKSPLITX %lld %s %u %.3f\n", static_cast<long long>(worst[i].way_id), w ? tag_of(*w, "highway").c_str() : "?",
                             static_cast<unsigned>(worst[i].boundaries), static_cast<double>(worst[i].length_mm) / 1000.0);
             }
+        }
+    }
+    {   // ROADS C2 A/B: served runs with the per-way lists against each component's own
+        LaneSurfaceRules on; on.lane_graph = &lg; on.surface = &sr; on.profile = &pr;
+        LaneSurfaceRules off = on; off.share_way_edges = false;
+        const auto a = solve_lane_surfaces(*builder, rr, off);
+        const auto b = solve_lane_surfaces(*builder, rr, on);
+        if (!a || !b) std::printf("MKSHARE error\n");
+        else if (a->ways.size() != b->ways.size()) std::printf("MKSHARE error way_count %zu %zu\n", a->ways.size(), b->ways.size());
+        else {
+            std::size_t ways = 0, bnds = 0, printed = 0;
+            std::int64_t tot = 0, start_mm = 0, end_mm = 0;
+            const auto kinds = [](const BoundaryMarkings& bm, std::int64_t lo, std::int64_t hi) {
+                std::string s;
+                for (const auto& r : bm.runs) {
+                    if (r.to_mm <= lo || r.from_mm >= hi) continue;
+                    if (!s.empty()) s += ',';
+                    s += marking_kind_name(r.kind);
+                }
+                return s;
+            };
+            for (std::size_t i = 0; i < a->ways.size(); ++i) {
+                const auto& wa = a->ways[i];
+                const auto& wb = b->ways[i];
+                if (wa.boundaries == wb.boundaries) continue;
+                ++ways;
+                const std::int64_t split = wa.split_mm;
+                for (std::size_t k = 0; k < wa.boundaries.size() && k < wb.boundaries.size(); ++k) {
+                    const auto& ba = wa.boundaries[k];
+                    const auto& bb = wb.boundaries[k];
+                    if (ba == bb) continue;
+                    ++bnds;
+                    // the stations where the kinds differ
+                    std::vector<std::int64_t> ev;
+                    for (const auto* bm : {&ba, &bb}) for (const auto& r : bm->runs) { ev.push_back(r.from_mm); ev.push_back(r.to_mm); }
+                    if (split >= 0) ev.push_back(split);
+                    std::sort(ev.begin(), ev.end());
+                    ev.erase(std::unique(ev.begin(), ev.end()), ev.end());
+                    const auto kind_at = [](const BoundaryMarkings& bm, std::int64_t s) {
+                        for (const auto& r : bm.runs) if (s >= r.from_mm && s < r.to_mm) return static_cast<int>(r.kind);
+                        return -1;
+                    };
+                    std::int64_t lo = -1, hi = -1;
+                    for (std::size_t e = 0; e + 1 < ev.size(); ++e) {
+                        const std::int64_t m0 = ev[e], m1 = ev[e + 1];
+                        const std::int64_t mid = m0 + (m1 - m0) / 2;
+                        if (kind_at(ba, mid) == kind_at(bb, mid)) continue;
+                        tot += m1 - m0;
+                        if (split >= 0 && m0 >= split) end_mm += m1 - m0; else start_mm += m1 - m0;
+                        if (lo < 0) lo = m0;
+                        hi = m1;
+                    }
+                    if (printed < 200) {
+                        ++printed;
+                        const auto* w = way_at(wa.way_id);
+                        std::printf("MKSHAREW %lld %s %zu %.3f %u %.3f %.3f %s/%s\n", static_cast<long long>(wa.way_id),
+                                    w ? tag_of(*w, "highway").c_str() : "?", wa.components.size(), static_cast<double>(split) / 1000.0,
+                                    static_cast<unsigned>(ba.boundary), static_cast<double>(lo) / 1000.0, static_cast<double>(hi) / 1000.0,
+                                    kinds(ba, lo, hi).c_str(), kinds(bb, lo, hi).c_str());
+                    }
+                }
+            }
+            std::printf("MKSHARE ways_changed %zu boundaries %zu metres %.3f start_side_m %.3f end_side_m %.3f\n", ways, bnds,
+                        static_cast<double>(tot) / 1000.0, static_cast<double>(start_mm) / 1000.0, static_cast<double>(end_mm) / 1000.0);
         }
     }
     for (std::size_t i = 0; i < mk.bulge_list.size() && i < 10; ++i) {

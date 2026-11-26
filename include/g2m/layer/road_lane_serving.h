@@ -31,6 +31,9 @@ struct LaneSurfaceRules {
     const LaneProfileRules* profile = nullptr;
     const MarkingTable* markings = nullptr;
     const LaneSurfaceLimits* limits = nullptr;
+    // ROADS C2 ruling (2026-11-26): every component's markings read the per-way gore / open lists (way_edge_stretches). False only
+    // for the census A/B row MKSHARE (each component's own lists, the served form before the ruling); production leaves it true.
+    bool share_way_edges = true;
     const LaneGraphRules& lane_graph_rules() const { return lane_graph ? *lane_graph : builtin_lane_graph_rules_de(); }
     const SurfacePlanRules& surface_rules() const { return surface ? *surface : builtin_surface_plan_rules_de(); }
     const LaneProfileRules& profile_rules() const { return profile ? *profile : builtin_lane_profile_rules_de(); }
@@ -110,6 +113,11 @@ struct ServedLaneSurfaces {
 // (rebuild_open_intervals). solve_lane_surfaces applies its own extensions to its plan with it; a caller holding a second plan of the
 // same graph (the census) applies served.open_extensions so its solver reads the same open intervals as the served record.
 void apply_open_extensions(SurfacePlan& plan, std::span<const ServedLaneSurfaces::OpenExtension> extensions);
+
+// ROADS C2 ruling (2026-11-26): every solved component's own gore and counted open stretches (ComponentMarkings::gore_stretches,
+// open_stretches), merged and sorted - the per-way lists each component's markings read (LaneProfileSolver::markings `shared`).
+// The census calls it too.
+WayEdgeStretches way_edge_stretches(const LaneProfileSolver& solver, const MergedProfiles& mp, const MarkingTable& table);
 
 Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneSurfaceRules& rules = {},
                                                std::span<const TileKey> absent_graph_tiles = {});

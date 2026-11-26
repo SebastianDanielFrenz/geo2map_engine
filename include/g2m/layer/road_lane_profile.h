@@ -387,7 +387,11 @@ public:
     std::vector<std::int64_t> junction_nodes(const ComponentProfile& profile) const;
     // R4 (design 2.6 / 2.7, road_marking_table.h): the marking runs of every interior boundary touching a counted lane of every way
     // of a checked profile (check / solve filled its landings), and its gore areas. A fallback component gets no runs.
-    ComponentMarkings markings(const SurfaceComponent& component, const ComponentProfile& profile, const MarkingTable& table) const;
+    // With `shared` (ROADS C2 ruling): the gore and open sides of the component's ways are the stretches listed there for each way
+    // (every owner's, its own included) instead of its own landings' and its own counted open intervals; gore areas,
+    // gore_stretches and open_stretches stay the component's own.
+    ComponentMarkings markings(const SurfaceComponent& component, const ComponentProfile& profile, const MarkingTable& table,
+                               const WayEdgeStretches* shared = nullptr) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -64,6 +64,24 @@ void apply_open_extensions(SurfacePlan& plan, std::span<const ServedLaneSurfaces
     if (changed) rebuild_open_intervals(plan);
 }
 
+WayEdgeStretches way_edge_stretches(const LaneProfileSolver& solver, const MergedProfiles& mp, const MarkingTable& table) {
+    WayEdgeStretches out;
+    for (std::size_t i = 0; i < mp.components.size(); ++i) {
+        if (mp.profiles[i].fallback != ProfileFallback::None) continue;
+        const ComponentMarkings mk = solver.markings(mp.components[i], mp.profiles[i], table);
+        out.gore.insert(out.gore.end(), mk.gore_stretches.begin(), mk.gore_stretches.end());
+        out.open.insert(out.open.end(), mk.open_stretches.begin(), mk.open_stretches.end());
+        out.solved_nodes.insert(out.solved_nodes.end(), mp.components[i].nodes.begin(), mp.components[i].nodes.end());
+    }
+    std::sort(out.solved_nodes.begin(), out.solved_nodes.end());
+    out.solved_nodes.erase(std::unique(out.solved_nodes.begin(), out.solved_nodes.end()), out.solved_nodes.end());
+    for (auto* v : {&out.gore, &out.open}) {
+        std::sort(v->begin(), v->end());
+        v->erase(std::unique(v->begin(), v->end()), v->end());
+    }
+    return out;
+}
+
 Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneSurfaceRules& rules,
                                                std::span<const TileKey> absent_graph_tiles) {
     const auto& lg = rules.lane_graph_rules();
@@ -113,6 +131,9 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
         std::vector<BoundaryMarkings> boundaries;
     };
     std::vector<Piece> pieces;
+    // ROADS C2 ruling (2026-11-26): the gore stretch list is a property of the way - built once from each landing's owning
+    // component, read by every component that contains the way
+    const WayEdgeStretches shared_edges = rules.share_way_edges ? way_edge_stretches(solver, mp, rules.marking_table()) : WayEdgeStretches{};
     for (std::size_t i = 0; i < mp.components.size(); ++i) {
         const auto& c = mp.components[i];
         const auto& cp = mp.profiles[i];
@@ -120,7 +141,7 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
         for (const auto w : c.ways) out.way_component.push_back({w, c.id});
         if (cp.fallback != ProfileFallback::None) continue;
         const std::vector<std::int64_t> closed = solver.junction_nodes(cp);
-        ComponentMarkings mk = solver.markings(c, cp, rules.marking_table());
+        ComponentMarkings mk = solver.markings(c, cp, rules.marking_table(), rules.share_way_edges ? &shared_edges : nullptr);
         for (const auto& p : cp.ways) {
             Piece piece; piece.way_id = p.way_id; piece.component = c.id; piece.index = i; piece.profile = &p; piece.closed = closed;
             for (auto& b : mk.boundaries) if (b.way_id == p.way_id) piece.boundaries.push_back(std::move(b));

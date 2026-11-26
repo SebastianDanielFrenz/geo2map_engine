@@ -328,6 +328,51 @@ TEST_CASE("M9 gore start: the monotone opening from the nose, a pre-nose bulge i
     CHECK(r.mk.bulges.empty());
 }
 
+TEST_CASE("M10 shared edge stretches: the gore and open sides of a way come from the per-way lists (ROADS C2 ruling)", "[layer][marking][roads]") {
+    // Recorded sabotage: with the `gore.clear()` of the shared branch in markings() removed, the component keeps its own gore
+    // sides and "no gore without the list" fails; with open_side ignoring `shared` (`if (shared && false)`), "no open side without the list" fails.
+    const RoadGraph g = j1_fork();   // the builder refers to the graph
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    const LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                                   builtin_lane_profile_rules_de(), plan);
+    const auto& table = builtin_marking_table_de();
+    std::size_t ci = plan.components.size();
+    for (std::size_t i = 0; i < plan.components.size(); ++i)
+        if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), std::int64_t{12})) ci = i;
+    REQUIRE(ci < plan.components.size());
+    const ComponentProfile cp = solver.solve(ci);
+    const ComponentMarkings own = solver.markings(plan.components[ci], cp, table);
+    REQUIRE_FALSE(own.gore_stretches.empty());
+    REQUIRE_FALSE(own.open_stretches.empty());
+    CHECK(std::is_sorted(own.gore_stretches.begin(), own.gore_stretches.end()));
+    CHECK(std::is_sorted(own.open_stretches.begin(), own.open_stretches.end()));
+    // the component's own lists as the shared lists: the same runs
+    const auto& held = plan.components[ci].nodes;   // the component decides its own nodes' open intervals
+    const WayEdgeStretches same{own.gore_stretches, own.open_stretches, held};
+    const ComponentMarkings m_same = solver.markings(plan.components[ci], cp, table, &same);
+    CHECK(m_same.boundaries == own.boundaries);
+    CHECK(m_same.gore_stretches == own.gore_stretches);   // the component's own lists stay its own
+    CHECK(m_same.open_stretches == own.open_stretches);
+    const auto has_side = [](const ComponentMarkings& mk, K k) {
+        for (const auto& bm : mk.boundaries)
+            for (const auto& x : bm.runs) if (x.left.kind == k || x.right.kind == k) return true;
+        return false;
+    };
+    REQUIRE(has_side(own, K::Gore));
+    REQUIRE(has_side(own, K::Open));
+    // no gore without the list: the component reads the per-way list, not its own landings
+    const WayEdgeStretches no_gore{{}, own.open_stretches, held};
+    const ComponentMarkings m_ng = solver.markings(plan.components[ci], cp, table, &no_gore);
+    CHECK_FALSE(has_side(m_ng, K::Gore));
+    CHECK(has_side(m_ng, K::Open));
+    // no open side without the list
+    const WayEdgeStretches no_open{own.gore_stretches, {}, held};
+    const ComponentMarkings m_no = solver.markings(plan.components[ci], cp, table, &no_open);
+    CHECK_FALSE(has_side(m_no, K::Open));
+}
+
 TEST_CASE("M-diag marking runs on the J1 fork", "[.][diag][marking]") {
     const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {400, -32}}},
         {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});

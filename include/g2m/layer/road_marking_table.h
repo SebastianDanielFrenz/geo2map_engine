@@ -9,6 +9,7 @@
 #include "g2m/core/hash.h"
 #include "g2m/core/result.h"
 #include "g2m/layer/tile_container.h"
+#include <compare>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -112,11 +113,30 @@ struct GoreArea {
     bool hatched = false;                // widest_m >= gore_hatch_min_m
     friend bool operator==(const GoreArea&, const GoreArea&) = default;
 };
+// One gore or counted open stretch of a way side (stations along the way's fitted reference, metres), from the component that owns
+// it. ROADS C2 ruling (2026-11-26): a property of the way - built once by the component that solved the landing (gore) or that
+// counts the open interval (its node is not a junction-only node there), and read by every component that contains the way.
+struct EdgeStretch {
+    std::int64_t way_id = 0;
+    bool left = false;
+    double lo_m = 0, hi_m = 0;
+    friend bool operator==(const EdgeStretch&, const EdgeStretch&) = default;
+    friend auto operator<=>(const EdgeStretch&, const EdgeStretch&) = default;
+};
+// The per-way lists every component's markings read (LaneProfileSolver::markings `shared`): each ascending, duplicates removed.
+// solved_nodes: the linked nodes of the solved components. An open interval with a node there is decided by that component (listed
+// in `open` or closed); one with no such node (its node in a fallback component or in none) is decided by each component as before.
+struct WayEdgeStretches {
+    std::vector<EdgeStretch> gore, open;
+    std::vector<std::int64_t> solved_nodes;
+};
 struct ComponentMarkings {
     bool fallback = false;               // the component took a fallback: no runs, encoding 10's flags stay
     std::size_t fallback_boundaries = 0; // then: the boundaries touching a counted lane left on encoding 10's marked_right
     std::vector<BoundaryMarkings> boundaries;   // ascending (way, boundary)
     std::vector<GoreArea> gores;                // ascending (node, secondary way)
+    std::vector<EdgeStretch> gore_stretches;    // the component's own landings' gore stretches, ascending (way, left, lo, hi)
+    std::vector<EdgeStretch> open_stretches;    // the open intervals the component counts on its ways, ascending (way, left, lo, hi)
     // ROADS ruling 2 (R4), census: boundaries where a lane that ends (lane_change_end by an End link) carries a change tag that
     // forbids its only possible lane change (this boundary; its other side is no lane). Counted, not special-cased.
     std::size_t forbid_end = 0;

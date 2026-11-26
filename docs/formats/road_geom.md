@@ -376,6 +376,26 @@ components (design 2.5). When both are solved, its record serves both:
   as one run. Where they differ inside the anchor gap, the length is counted as a
   split disagreement (census row `MKSPLIT`, by class `MKSPLITC`, worst ways
   `MKSPLITX`; gate: 0).
+- **Gore and open sides are a property of the way** (ROADS C2 ruling,
+  2026-11-26). A landing is solved only in the component that owns its node,
+  and a node can be junction-only in one component and a landing in the other.
+  So each component's own view of a way would differ in its gore stretches
+  (marking table row 4, a solid gore edge) and in which open intervals it
+  counts (row 3, unmarked). Serving therefore first collects, per way, every
+  solved component's own gore stretches and the open intervals it counts at the
+  nodes it holds (a node lies in exactly one component), plus the nodes the
+  solved components hold (`way_edge_stretches`, sorted, duplicates removed).
+  Every component then classifies its ways' gore sides from the gore list, and
+  an open side as open when the open list has it, or, for an interval none of
+  whose nodes a solved component holds (a fallback component's node), by its
+  own rule as before. A component therefore no longer counts an open interval
+  at a node it does not hold, which the holder had closed as junction-only.
+  On the home box this took the split disagreements from 47 ways (35 unmarked
+  end runs, 12 short gore edges on minor roads) to 0. Served runs changed on 7
+  ways, 3.07 m in all, each piece at most 1.17 m, each from unmarked to solid on
+  the half served by the component that does not hold the node (census A/B row
+  `MKSHARE`; the switch `LaneSurfaceRules::share_way_edges` exists for that row
+  only). Test: `test_road_marking_table.cpp` M10.
 - **One solved, one fallback**: the record lists the solved component only; the
   fallback end adds nothing and is served as before (E7c).
 - **Component ids** in the record are written in way direction. The bound

@@ -854,7 +854,10 @@ Evolution of the entry, not a new product:
   record in `docs/formats/road_geom.md` section 9): the union of parts and open intervals (disjoint after the merge rounds), the
   start side's marking runs up to the midpoint of the anchor gap and the end side's after it (one run across where they agree),
   component ids in way direction, at most `max_record_components` (2, limits data). A solved + fallback pair lists the solved
-  side only. Disagreements inside the anchor gap are counted (census `MKSPLIT`, gate 0). Tests: test_road_lane_serving.cpp E7
+  side only. Disagreements inside the anchor gap are counted (census `MKSPLIT`, gate 0). Gore stretches and counted open
+  intervals are per way, not per component (ROADS C2 ruling, 2026-11-26): every component's markings read the union of
+  all solved components' lists for the way, an open interval decided by the solved component holding its node
+  (`way_edge_stretches`; test_road_marking_table.cpp M10). Tests: test_road_lane_serving.cpp E7
   (two tiles serve the shared ways byte-identically; tile 0 fetches tile 2 only with the walk: the recorded sabotage, walk off,
   fails here), E7b (two solved components: disjoint parts, summed profile, one run across the split, two tiles agree), E7c
   (solved + fallback); test_road_lane_surface.cpp component-count rejections. On synthetic graphs a component's parts are local
