@@ -99,7 +99,9 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
                                     "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm",
                                     "junction_open_rate", "max_merge_rounds", "order_converge_m", "order_max_sweeps",
                                     "shift_max_m_per_m", "frame_corridor_m", "join_floor_break_deg",
-                                    "landing_target_tol_mm", "landing_residual_list_mm", "split_shifted_edge_max_mm"})) return fail();
+                                    "landing_target_tol_mm", "landing_residual_list_mm", "split_shifted_edge_max_mm",
+                                    "landing_node_heading_tol_deg", "landing_arc_floor_radius_m", "landing_arc_dev_mm_per_deg",
+                                    "landing_arc_dev_max_mm"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
@@ -116,7 +118,11 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
         !real_entry(rd, *p, "join_floor_break_deg", 0.0, 90.0, r.join_floor_break_deg) ||
         !int_entry(rd, *p, "landing_target_tol_mm", 1, 5000, r.landing_target_tol_mm) ||
         !int_entry(rd, *p, "landing_residual_list_mm", 1, 50000, r.landing_residual_list_mm) ||
-        !int_entry(rd, *p, "split_shifted_edge_max_mm", 1, 50000, r.split_shifted_edge_max_mm))
+        !int_entry(rd, *p, "split_shifted_edge_max_mm", 1, 50000, r.split_shifted_edge_max_mm) ||
+        !real_entry(rd, *p, "landing_node_heading_tol_deg", 0.0, 90.0, r.landing_node_heading_tol_deg) ||
+        !real_entry(rd, *p, "landing_arc_floor_radius_m", 0.01, 1000.0, r.landing_arc_floor_radius_m) ||
+        !real_entry(rd, *p, "landing_arc_dev_mm_per_deg", 0.0, 1000.0, r.landing_arc_dev_mm_per_deg) ||
+        !int_entry(rd, *p, "landing_arc_dev_max_mm", 0, 10000, r.landing_arc_dev_max_mm))
         return fail();
     if (r.min_lane_mm > r.max_lane_mm) { rd.fail("profile: min_lane_mm <= max_lane_mm required"); return fail(); }
     if (!shift_max_entry(rd, *p, r)) return fail();
@@ -413,6 +419,11 @@ bool apply_length_budget(WayProfile& p) {
     const double r0 = std::max(0.0, need[0] - data[0]), r1 = std::max(0.0, need[1] - data[1]);
     if (r0 + r1 <= avail) return true;
     if (!ramp_amount) return true;
+    // ROADS ruling B: the way is compressed - every d_last' arc on it gives way to its plain corner first (see ProfilePart::arc_plain)
+    bool unarc = false;
+    for (auto& q : p.offset)
+        if (!q.arc_plain.empty()) { q.f.knots = std::move(q.arc_plain); q.arc_plain.clear(); unarc = true; }
+    if (unarc) return apply_length_budget(p);
     if (!(avail > 1e-9)) return false;
     const double f = avail / (r0 + r1);
     // ROADS ruling T3 (2026-11-23): pointwise data is never compressed. A rule-3 offset part whose data tail reaches beyond D (its
@@ -1025,7 +1036,8 @@ struct LaneProfileSolver::Impl {
 
     // ---- rule 3 ----
     // Node alignment targets of a secondary end's linked lanes: against the solved partner lanes.
-    struct SecAlign { EndTargets t; std::vector<Edges> want; std::vector<LaneAt> lanes; std::vector<std::size_t> be_bands; };
+    // partners: the lanes on the other side of each link (census gate h0 reads their heading at the node)
+    struct SecAlign { EndTargets t; std::vector<Edges> want; std::vector<LaneAt> lanes; std::vector<std::size_t> be_bands; std::vector<LaneAt> partners; };
     // k scales the target edges (ROADS ruling Q-b: a secondary end with a shared interval gets its linked targets in the primary frame,
     // edge / cos(theta(0)); 1 everywhere else).
     SecAlign secondary_targets(const NodeLaneGraph& g, const LaneGraphEnd& sec, const Profiles& pr, double k = 1.0, bool shared = false) const {
@@ -1042,18 +1054,18 @@ struct LaneProfileSolver::Impl {
             sa.lanes.push_back(la);
         };
         for (const auto& [a, c] : nl.cont) {
-            if (mine(a) && !mine(c)) add(a, edges_of(c, &pr), true);
-            else if (mine(c) && !mine(a)) add(c, edges_of(a, &pr), true);
+            if (mine(a) && !mine(c)) { add(a, edges_of(c, &pr), true); sa.partners.push_back(c); }
+            else if (mine(c) && !mine(a)) { add(c, edges_of(a, &pr), true); sa.partners.push_back(a); }
         }
         for (const auto& gr : nl.groups) {
             if (mine(gr.single)) {
                 std::vector<Edges> pe;
-                for (const auto& p : gr.pair) pe.push_back(edges_of(p, &pr));
+                for (const auto& p : gr.pair) { pe.push_back(edges_of(p, &pr)); sa.partners.push_back(p); }
                 add(gr.single, outer(pe), true);
                 continue;
             }
             for (std::size_t i = 0; i < gr.pair.size(); ++i)
-                if (mine(gr.pair[i])) add(gr.pair[i], share(gr, edges_of(gr.single, &pr))[i], true);
+                if (mine(gr.pair[i])) { add(gr.pair[i], share(gr, edges_of(gr.single, &pr))[i], true); sa.partners.push_back(gr.single); }
         }
         // ROADS ruling A2: inside a shared interval a Begin / End lane of a secondary grows from 0 at the node over the class
         // width_change_m (rule 3 holds its facing edge, see hold_facing_edge); elsewhere over lane_add_m as before
@@ -1241,6 +1253,11 @@ struct LaneProfileSolver::Impl {
         double g_max = 0, fo_end = 0, fp_end = 0, fp_v = 0;   // census (ROADS J2), see IntervalNote
         double max_shift = 0;                                 // census (LANDING row), see IntervalNote
         double brk_deg = 0, brk_at_m = 0, head0_deg = 0;      // census (landing design note), see IntervalNote
+        double brk_node_deg = 0, brk_far_deg = 0, h0_deg = -1, node_slope = 0;   // census (ROADS ruling B), see IntervalNote
+        double node_slope_want = 0; int node_slope_source = 0;   // census (ROADS ruling B), see IntervalNote
+        int arc_status = 0;   // census (ROADS ruling B, d_last' arc), see IntervalNote
+        double arc_break_deg = 0, arc_t_m = 0, arc_r_m = 0, arc_turn_deg = 0, arc_dev_m = 0, arc_tol_m = 0, arc_lo_m = -1, arc_hi_m = -1;
+        double g1_arc_m = 0, g1_arc_at_m = 0;
         double g1_dev_m = -1, g1_at_m = 0, g2_short_m = 0, g2_at_m = 0, g3_resid_m = 0;   // census (landing gates), see IntervalNote
         double primary_need_m = -1, fa_max_m = -1, g2_sec_m = 0;   // rule c / census, see IntervalNote
         int ramp_o = -1, ramp_p = -1;                         // census (ROADS S2), see IntervalNote
@@ -1331,6 +1348,7 @@ struct LaneProfileSolver::Impl {
         // ROADS ruling Q-b: the linked targets in the primary frame (edge / cos(theta(0))); undone below if the end is a junction
         const double k0 = ga0.valid ? 1.0 / std::max(ga0.cos_theta, sr.shared_min_cos) : 1.0;
         std::vector<std::size_t> wsize;
+        std::vector<LaneAt> partners;   // census gate h0
         const std::size_t osize = sp.offset.size();
         // ROADS ruling A2: with no lane-linked c(0) the facing driving edge is held while the secondary's Begin / End lanes grow from
         // width 0: an offset part cancels the facing edge's movement from those width parts (on the far side the lane grows); rule 3
@@ -1366,6 +1384,7 @@ struct LaneProfileSolver::Impl {
             // widths only (the offset is the chain function below)
             apply_targets(sd, sp, sa.t, which, 0.0, true, ProfileRule::Secondary, si.node_id, &c0);
             out.node_target = !sa.t.centre.empty();
+            partners = sa.partners;
             hold_facing_edge(sa);
         }
         const auto unscale = [&]() {   // a junction keeps I2 in the secondary frame and no held edge: the targets again with k = 1
@@ -1577,21 +1596,187 @@ struct LaneProfileSolver::Impl {
             }
             return F;
         };
-        const KnotFunction Fo = build(vo, fo, d1, 0.0, true);
+        // the linked lanes' direction at the node (unit, walking away from the node) - the lane centre (its way's reference plus the
+        // lane's centre offset) over one kLaneStep; false when the lane cannot be read
+        constexpr double kLaneStep = 0.25;
+        const auto lane_dir = [&](const LaneAt& la, double& wx, double& wy) -> bool {
+            if (!la.end.end) return false;
+            const auto& pd = way(la.lane.way_id);
+            if (!pd.ok || !pd.ref) return false;
+            const WayProfile* pp = find_profile(pr, la.lane.way_id);
+            const double q0 = node_station(pd, la.end.end->ref), pw = la.end.end->leaves_node ? 1.0 : -1.0;
+            const double q1 = std::clamp(q0 + pw * kLaneStep, 0.0, pd.length);
+            const auto a0 = pd.ref->at(q0), a1 = pd.ref->at(q1);
+            if (!a0 || !a1 || q1 == q0) return false;
+            const auto pt = [&](const auto& pose, double q) {
+                const double c = lane_edges(pd, pp, la.lane.band, LaneDirection::Forward, q).centre();
+                double qs, qc; det::sincos(pose->heading, qs, qc);
+                return std::pair<double, double>{pose->x - c * qs, pose->y + c * qc};
+            };
+            const auto [x0, y0] = pt(a0, q0);
+            const auto [x1, y1] = pt(a1, q1);
+            const double l = std::sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+            if (!(l > 0.0)) return false;
+            wx = (x1 - x0) / l; wy = (y1 - y0) / l;
+            return true;
+        };
+        // the secondary's walk frame at the node: tangent wl (cs, sn), walk-left normal wl (-sn, cs); the centre lies sigma * v to
+        // the walk-left (v = o + p)
+        double node_cs = 0, node_sn = 0;
+        bool node_frame = false;
+        const double wl = si.secondary.leaves_node ? 1.0 : -1.0;
+        if (sd.ref)
+            if (const auto ps = sd.ref->at(node_station(sd, si.secondary.ref))) { det::sincos(ps->heading, node_sn, node_cs); node_frame = true; }
         const KnotFunction Fp = build(vp, fp, ds.back(), p_slope0, false);
+        // ROADS ruling B (2026-11-26): at a lane-linked node end the centre leaves the node parallel to the lane it links to - the
+        // overlap part's node slope is the target's slope there: the linked lane's heading in the secondary's frame,
+        // v' = sigma tan(angle from the secondary's walk tangent to the lane, positive to the walk-left), several linked lanes their
+        // mean direction, less the d_p part's built node slope; c(0) unchanged. When a linked lane cannot be read, the target's data
+        // slope on the first two fine samples after the node. Not lane-linked: 0 as before (rule3_decay ends are not landings)
+        double o_slope0 = 0.0;
+        if (out.node_target && rules.landing_node_data_slope) {
+            double mx = 0, my = 0;
+            bool ok = node_frame && !partners.empty();
+            for (const auto& la : partners) {
+                double wx = 0, wy = 0;
+                if (!ok || !lane_dir(la, wx, wy)) { ok = false; break; }
+                // as a line: a lane on the arriving side walks away from the node backwards
+                const double sg = wl * node_cs * wx + wl * node_sn * wy < 0.0 ? -1.0 : 1.0;
+                mx += sg * wx; my += sg * wy;
+            }
+            const double ux = wl * node_cs, uy = wl * node_sn;   // walk tangent
+            const double along = ux * mx + uy * my, left = -uy * mx + ux * my;
+            const double p_node = Fp.knots.empty() ? 0.0 : Fp.knots.front().d_m;
+            if (ok && along > 0.0) {
+                o_slope0 = sigma * left / along - p_node;
+                out.node_slope_source = 1;
+            } else {
+                std::size_t j1 = 0, j2 = 0;
+                for (std::size_t j = 1; j < fx.size() && fx[j] <= d1 + 1e-9; ++j) {
+                    if (j1 == 0) j1 = j;
+                    else { j2 = j; break; }
+                }
+                if (j2 > 0) o_slope0 = (fo[j2] + fp[j2] - fo[j1] - fp[j1]) / (fx[j2] - fx[j1]) - p_node;
+                else if (j1 > 0) o_slope0 = (fo[j1] + fp[j1] - fo[0] - fp[0]) / fx[j1] - p_node;
+                out.node_slope_source = 2;
+            }
+        }
+        KnotFunction Fo = build(vo, fo, d1, o_slope0, true);
+        out.node_slope = Fo.knots.empty() ? 0.0 : Fo.knots.front().d_m;
+        out.node_slope_want = o_slope0;
         if (Fo.knots.size() >= 2) out.push_loc = Fo.knots[Fo.knots.size() - 2].v_m;
+        // ROADS ruling B (2026-11-26), the d_last' end: the corner between the overlap part's data stretch and its ramp-out becomes
+        // an arc tangent to both legs, two-sided about d_last' - one Hermite segment from d_last' - T to d_last' + T carrying the
+        // built curve's value and slope at both tangent points (outside them the curve is unchanged: a Hermite split at a point
+        // with its own value and slope reproduces the cubic). The turn beta is the change of the centre's heading (overlap part +
+        // d_p part) between the tangent points, the radius T / tan(beta / 2). Every T on a quarter-knot-step grid up to the room
+        // (d_last' less one knot step on the node side, the ramp-out less one knot step) is tried; kept are those whose deviation
+        // from the built curve is never toward the primary (the overlap part only grows: it pushes away from the primary) and at
+        // most min(landing_arc_dev_mm_per_deg x beta, landing_arc_dev_max_mm), at a radius of at least the floor; the largest
+        // radius wins (tie: the larger T). A corner whose 2 m break is at most join_floor_break_deg stays (7a470b0); so does one
+        // no arc fits (counted: room too short for the floor radius, or no arc inside the tolerance)
+        const KnotFunction Fo_plain = Fo;
+        if (rules.landing_arc && d1 > 0.0 && Fo.knots.size() >= 3 && Fo.knots[Fo.knots.size() - 2].s_m == d1) {
+            constexpr double kRad = 3.14159265358979323846 / 180.0;
+            const double dend = Fo.knots.back().s_m;
+            const auto total_slope = [&](double x) { return Fo.slope_at_or_knot(x) + (Fp.knots.empty() ? 0.0 : Fp.slope_at_or_knot(x)); };
+            out.arc_break_deg = std::abs(det::atan(total_slope(std::min(d1 + 1.0, dend))) - det::atan(total_slope(std::max(d1 - 1.0, 0.0)))) / kRad;
+            if (out.arc_break_deg <= rules.join_floor_break_deg) out.arc_status = 1;
+            else {
+                const double gstep = h / 4.0;
+                const double t_max = std::min(d1 - h, dend - d1 - h);
+                const double dev_max = static_cast<double>(rules.landing_arc_dev_max_mm) / 1000.0;
+                // beyond d_last' the arc leaves the shared-overlap stretch: I4 (i) (ROADS ruling K1) judges its slope there against the
+                // class limit, so the arc may not be steeper there than that limit or the plain ramp-out already is
+                const double k1 = rules.shift_max_m_per_m(sd.cls ? sd.cls->highway : std::string());
+                bool floor_fits = false;
+                double best_r = -1, best_t = 0, best_turn = 0, best_dev = 0, best_tol = 0;
+                for (auto k = static_cast<std::int64_t>(std::floor(std::max(t_max, 0.0) / gstep + 1e-9)); k >= 1; --k) {
+                    const double T = static_cast<double>(k) * gstep, a = d1 - T, arc_b = d1 + T;
+                    const ProfileKnot ka{a, Fo.at(a), std::trunc(Fo.slope_at_or_knot(a) * 1e9) / 1e9};
+                    const ProfileKnot kb{arc_b, Fo.at(arc_b), std::trunc(Fo.slope_at_or_knot(arc_b) * 1e9) / 1e9};
+                    const double pa = Fp.knots.empty() ? 0.0 : Fp.slope_at_or_knot(a), pb = Fp.knots.empty() ? 0.0 : Fp.slope_at_or_knot(arc_b);
+                    const double turn = std::abs(det::atan(kb.d_m + pb) - det::atan(ka.d_m + pa));
+                    if (!(turn > 0.0)) continue;
+                    const double R = T / det::tan(0.5 * turn);
+                    if (R < rules.landing_arc_floor_radius_m) continue;
+                    floor_fits = true;
+                    const double tol_k = std::min(rules.landing_arc_dev_mm_per_deg * turn / kRad / 1000.0, dev_max);
+                    // an arc's heading stays between its legs' headings: every secant of the segment between the two tangent slopes
+                    // (it never steepens the profile, I4 (i))
+                    const double slo = std::min(ka.d_m, kb.d_m) - 1e-9, shi = std::max(ka.d_m, kb.d_m) + 1e-9;
+                    double dmin = 0, dmax = 0, xp = a, v_prev = ka.v_m;
+                    bool within = true;
+                    const auto n = static_cast<std::int64_t>(std::ceil(2.0 * T / gstep * 4.0));
+                    for (std::int64_t i = 1; i <= n; ++i) {
+                        const double x = i == n ? arc_b : a + 2.0 * T * static_cast<double>(i) / static_cast<double>(n);
+                        const double vh = i == n ? kb.v_m : knot_segment_value(KnotKind::Hermite, ka, kb, x);
+                        const double sec = (vh - v_prev) / (x - xp);
+                        if (sec < slo || sec > shi) within = false;
+                        xp = x; v_prev = vh;
+                        if (i == n) break;
+                        const double dv = vh - Fo.at(x);
+                        dmin = std::min(dmin, dv); dmax = std::max(dmax, dv);
+                    }
+                    if (!within || dmin < -1e-9 || dmax > tol_k) continue;
+                    {
+                        KnotFunction arc_hf;
+                        arc_hf.kind = KnotKind::Hermite;
+                        arc_hf.knots = {ka, kb};
+                        double mh = 0, mp = 0;
+                        for (std::int64_t i = 0; i <= n; ++i) {
+                            const double x = d1 + (arc_b - d1) * static_cast<double>(i) / static_cast<double>(n);
+                            const double fpx = Fp.knots.empty() ? 0.0 : Fp.slope_at_or_knot(x);
+                            mh = std::max(mh, std::abs(arc_hf.slope_at_or_knot(x) + fpx));
+                            mp = std::max(mp, std::abs(Fo.slope_at_or_knot(x) + fpx));
+                        }
+                        if (mh > std::max(k1, mp) + 1e-9) continue;
+                    }
+                    if (R > best_r) { best_r = R; best_t = T; best_turn = turn; best_dev = dmax; best_tol = tol_k; }
+                }
+                if (best_r > 0.0) {
+                    const double a = d1 - best_t, arc_b = d1 + best_t;
+                    std::vector<ProfileKnot> kn;
+                    for (const auto& q : Fo.knots) if (q.s_m < a - 1e-9) kn.push_back(q);
+                    kn.push_back({a, Fo.at(a), std::trunc(Fo.slope_at_or_knot(a) * 1e9) / 1e9});
+                    kn.push_back({arc_b, Fo.at(arc_b), std::trunc(Fo.slope_at_or_knot(arc_b) * 1e9) / 1e9});
+                    for (const auto& q : Fo.knots) if (q.s_m > arc_b + 1e-9) kn.push_back(q);
+                    Fo.knots = std::move(kn);
+                    out.arc_status = 2;
+                    out.arc_t_m = best_t; out.arc_r_m = best_r; out.arc_turn_deg = best_turn / kRad; out.arc_dev_m = best_dev;
+                    out.arc_tol_m = best_tol; out.arc_lo_m = a; out.arc_hi_m = arc_b;
+                } else out.arc_status = floor_fits ? 4 : 3;
+            }
+        }
         if (!Fo.knots.empty()) out.fo_end = Fo.knots.back().s_m;
         if (!Fp.knots.empty()) out.fp_end = Fp.knots.back().s_m;
         if (Fp.knots.size() >= 2) out.fp_v = Fp.knots[Fp.knots.size() - 2].v_m;
         {   // census only (ROADS landing design note): heading of the resulting centre against the reference, largest 2 m change
             constexpr double kDeg = 180.0 / 3.14159265358979323846, kStep = 0.25;
             const auto n = static_cast<std::int64_t>(std::ceil((std::max(out.fo_end, out.fp_end) + 2.0) / kStep));
-            const auto head = [&](double dd) { return det::atan((Fo.knots.empty() ? 0.0 : Fo.slope(dd)) + (Fp.knots.empty() ? 0.0 : Fp.slope(dd))) * kDeg; };
+            // slope_at_or_knot: slope() is 0 at and before the first knot, the node's own slope lives on that knot
+            const auto head = [&](double dd) { return det::atan((Fo.knots.empty() ? 0.0 : Fo.slope_at_or_knot(dd)) + (Fp.knots.empty() ? 0.0 : Fp.slope_at_or_knot(dd))) * kDeg; };
             out.head0_deg = head(0.0);
             for (std::int64_t i = 0; i + 8 <= n; ++i) {
                 const double a = static_cast<double>(i) * kStep;
                 const double bq = std::abs(head(a + 2.0) - head(a));
                 if (bq > out.brk_deg) { out.brk_deg = bq; out.brk_at_m = a; }
+                double& side = a < 0.5 * d1 ? out.brk_node_deg : out.brk_far_deg;
+                side = std::max(side, bq);
+            }
+            // gate h0 (ROADS ruling B): at a lane-linked end, the angle between the resulting centre (the secondary's reference plus
+            // the built offset, walking away from the node) and the linked lane (its way's reference plus the lane's centre, walking
+            // away from the node), both as lines at the node; several linked lanes: the largest angle
+            if (out.node_target && !partners.empty() && node_frame) {
+                const double vs = (Fo.knots.empty() ? 0.0 : Fo.slope_at_or_knot(0.0)) + (Fp.knots.empty() ? 0.0 : Fp.slope_at_or_knot(0.0));
+                const double ux = wl * node_cs + sigma * vs * wl * -node_sn, uy = wl * node_sn + sigma * vs * wl * node_cs;
+                double worst = -1;
+                for (const auto& la : partners) {
+                    double wx = 0, wy = 0;
+                    if (!lane_dir(la, wx, wy)) { worst = -1; break; }
+                    worst = std::max(worst, det::atan2(std::abs(ux * wy - uy * wx), std::abs(ux * wx + uy * wy)) * kDeg);
+                }
+                out.h0_deg = worst;
             }
         }
         {   // census only (ROADS landing-shape ruling 2026-11-25, gates g1-g3) over the landing [0, d_last']:
@@ -1604,14 +1789,18 @@ struct LaneProfileSolver::Impl {
                 out.g1_dev_m = 0;
                 for (std::size_t j = 0; j < fx.size() && fx[j] <= d1 + 1e-9; ++j) {
                     const double e = std::abs(at(fx[j]) - (fo[j] + fp[j]));
-                    if (e > out.g1_dev_m) { out.g1_dev_m = e; out.g1_at_m = fx[j]; }
+                    // ROADS ruling B: inside the d_last' arc g1 is judged against its own bound (census, see IntervalNote)
+                    if (out.arc_status == 2 && fx[j] > out.arc_lo_m + 1e-9) {
+                        if (e > out.g1_arc_m) { out.g1_arc_m = e; out.g1_arc_at_m = fx[j]; }
+                    } else if (e > out.g1_dev_m) { out.g1_dev_m = e; out.g1_at_m = fx[j]; }
                     if (fx[j] <= 0.0) continue;
                     const double s = std::max({fx[j] - si.secondary_open_m, fa[j] >= 0.0 ? fa[j] - si.primary_open_m : 0.0, 0.0});
                     if (s > out.g2_short_m) { out.g2_short_m = s; out.g2_at_m = fx[j]; }
                     out.g2_sec_m = std::max(out.g2_sec_m, fx[j] - si.secondary_open_m);
                     if (fa[j] >= 0.0) out.fa_max_m = std::max(out.fa_max_m, fa[j]);
                 }
-                out.g3_resid_m = std::abs(at(d1));
+                // the data end's residual: the plain curve (the d_last' arc rounds the corner, it does not move the data end)
+                out.g3_resid_m = std::abs((Fo_plain.knots.empty() ? 0.0 : Fo_plain.at(d1)) + (Fp.knots.empty() ? 0.0 : Fp.at(d1)));
                 // ROADS rule c: the primary-chain station of the secondary's point at d_last' (fx ascending; the sample itself when
                 // d_last' is one, else linear between the bracketing valid samples, else the last valid sample before it)
                 std::size_t lo = fx.size(), hi = fx.size();
@@ -1630,13 +1819,20 @@ struct LaneProfileSolver::Impl {
         // (value 0 there): its end knot moves to the node, the data stretch keeps its knots (rule 4's arithmetic, D + (x - D) f with
         // f = room / ramp length: the ramp-out is one segment, so only its end moves) and I4 (i) against the K1 limit judges it.
         const auto junction_at = [&](std::int64_t node) { return node != 0 && graph(node).ends.size() >= 3; };
-        const auto distribute = [&](const KnotFunction& F_in, int& outcome, int& capped) {
+        // arc_hi >= 0 (ROADS ruling B): F_in carries the d_last' arc, whose right tangent point lies inside the ramp-out; the data
+        // stretch still ends at the located d_last' (data_end), and a cap at or before the arc's end falls back to the plain curve
+        const auto distribute = [&](const KnotFunction& F_in, int& outcome, int& capped, const KnotFunction* plain = nullptr,
+                                    double arc_hi = -1.0, double data_end = -1.0) {
             KnotFunction F = F_in;
+            KnotFunction P = plain ? *plain : KnotFunction{};   // the plain curve, capped like F
             double dend = F.knots.back().s_m;
-            const double ddata = F.knots.size() >= 2 ? F.knots[F.knots.size() - 2].s_m : 0.0;   // the last data knot; the ramp-out follows
+            // the last data knot; the ramp-out follows
+            const double ddata = arc_hi >= 0.0 ? data_end : F.knots.size() >= 2 ? F.knots[F.knots.size() - 2].s_m : 0.0;
             const auto cap_at = [&](double x, int kind) {
                 if (F.knots.size() < 2 || !(x > ddata + 1e-9 && x < dend - 1e-9)) return;
+                if (arc_hi >= 0.0 && plain && x <= arc_hi + 1e-9) { F = P; out.arc_status = 5; }
                 F.knots.back().s_m = x;
+                if (plain && !P.knots.empty()) P.knots.back().s_m = x;
                 dend = x;
                 capped = std::max(capped, kind);
             };
@@ -1688,6 +1884,8 @@ struct LaneProfileSolver::Impl {
                     } else outcome = (si.secondary_stop_node != 0 && graph(si.secondary_stop_node).ends.size() == 2) ? 3 : 2;
                 } else if (outcome < 0) outcome = ddata < leg.to_m ? 0 : -1;
             }
+            // ROADS ruling B: the d_last' arc is still on F (a cap inside it fell back to the plain curve)
+            const bool arc_live = arc_hi >= 0.0 && plain && out.arc_status == 2;
             // ROADS ruling T1 (2026-11-23): consecutive chain legs on the same way (the walk starts a new leg at every stretch
             // boundary) make ONE part with one knot list - each leg's knots at its own stations, the boundary knot taken once, at
             // the next leg's start (its node station; the whole-metre chain samples of the leg before end short of it). One part
@@ -1728,20 +1926,35 @@ struct LaneProfileSolver::Impl {
                         if (bx >= a) part.block_m = std::clamp(leg.leaves ? s0 + (bx - a) : s0 - (bx - a), 0.0, d.length);
                     }
                     const bool unclamped = overrun && part.end >= 0;
-                    for (const auto x : xs) {
+                    const auto station = [&](double x) {
                         const double raw = leg.leaves ? s0 + (x - a) : s0 - (x - a);
-                        const double st = unclamped && x > leg.to_m ? raw : std::clamp(raw, 0.0, d.length);
+                        return unclamped && x > leg.to_m ? raw : std::clamp(raw, 0.0, d.length);
+                    };
+                    for (const auto x : xs) {
                         // value sigma wl F(x) at station s0 + wl (x - a): d/ds = sigma F'(x), so the cubic is carried exactly onto the leg
-                        part.f.knots.push_back({st, sigma * wl * F.at(x), sigma * F.slope_at_or_knot(x)});
+                        part.f.knots.push_back({station(x), sigma * wl * F.at(x), sigma * F.slope_at_or_knot(x)});
+                    }
+                    // ROADS ruling B: the same leg without the d_last' arc (rule 4 restores it when it compresses the way)
+                    if (arc_live) {
+                        std::vector<double> xp{a};
+                        for (const auto& kn : P.knots) if (kn.s_m > a && kn.s_m < bb) xp.push_back(kn.s_m);
+                        if (!joined) xp.push_back(bb);
+                        for (const auto x : xp) part.arc_plain.push_back({station(x), sigma * wl * P.at(x), sigma * P.slope_at_or_knot(x)});
                     }
                 }
-                std::sort(part.f.knots.begin(), part.f.knots.end(), [](const ProfileKnot& p, const ProfileKnot& q) { return p.s_m < q.s_m; });
-                part.f.knots.erase(std::unique(part.f.knots.begin(), part.f.knots.end(),
-                    [](const ProfileKnot& p, const ProfileKnot& q) { return p.s_m == q.s_m; }), part.f.knots.end());
+                const auto tidy = [](std::vector<ProfileKnot>& kv) {
+                    std::sort(kv.begin(), kv.end(), [](const ProfileKnot& p, const ProfileKnot& q) { return p.s_m < q.s_m; });
+                    kv.erase(std::unique(kv.begin(), kv.end(), [](const ProfileKnot& p, const ProfileKnot& q) { return p.s_m == q.s_m; }), kv.end());
+                };
+                tidy(part.f.knots);
+                if (arc_live) {
+                    tidy(part.arc_plain);
+                    if (part.arc_plain == part.f.knots) part.arc_plain.clear();
+                }
                 pr[leg0.way_id].offset.push_back(std::move(part));
             }
         };
-        distribute(Fo, out.ramp_o, out.cap_o);
+        distribute(Fo, out.ramp_o, out.cap_o, &Fo_plain, out.arc_status == 2 ? out.arc_hi_m : -1.0, d1);
         distribute(Fp, out.ramp_p, out.cap_p);
         // the stretch on each secondary way it covers
         if (out.d_lo >= 0)
@@ -2181,6 +2394,11 @@ struct LaneProfileSolver::Impl {
             nt.g_max = o.g_max; nt.fo_end = o.fo_end; nt.fp_end = o.fp_end; nt.fp_v = o.fp_v;
             nt.max_shift = o.max_shift;
             nt.brk_deg = o.brk_deg; nt.brk_at_m = o.brk_at_m; nt.head0_deg = o.head0_deg;
+            nt.brk_node_deg = o.brk_node_deg; nt.brk_far_deg = o.brk_far_deg; nt.h0_deg = o.h0_deg; nt.node_slope = o.node_slope;
+            nt.node_slope_want = o.node_slope_want; nt.node_slope_source = o.node_slope_source;
+            nt.arc_status = o.arc_status; nt.arc_break_deg = o.arc_break_deg; nt.arc_t_m = o.arc_t_m; nt.arc_r_m = o.arc_r_m;
+            nt.arc_turn_deg = o.arc_turn_deg; nt.arc_dev_m = o.arc_dev_m; nt.arc_tol_m = o.arc_tol_m; nt.arc_lo_m = o.arc_lo_m;
+            nt.arc_hi_m = o.arc_hi_m; nt.g1_arc_m = o.g1_arc_m; nt.g1_arc_at_m = o.g1_arc_at_m;
             nt.g1_dev_m = o.g1_dev_m; nt.g1_at_m = o.g1_at_m; nt.g2_short_m = o.g2_short_m; nt.g2_at_m = o.g2_at_m; nt.g3_resid_m = o.g3_resid_m;
             nt.primary_need_m = o.primary_need_m; nt.fa_max_m = o.fa_max_m; nt.g2_sec_m = o.g2_sec_m;
             nt.ramp_o = o.ramp_o; nt.ramp_p = o.ramp_p;

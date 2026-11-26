@@ -355,7 +355,8 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    when they have the same sign, else 0; per segment both slopes are limited to [0, 3] x the secant (the box inside
    the monotonicity region), so no segment overshoots its knot values - an overshoot would be an I1/I5 failure by
    construction (Catmull-Rom is rejected for that reason). End slopes: at the node the linked lane's own profile
-   slope (the primary facing edge's slope for the d_p part, 0 for the overlap part and when free); at the last
+   slope (the primary facing edge's slope for the d_p part; for the overlap part 0 when free, and at a lane-linked end
+   the target's data slope - ROADS ruling B below); at the last
    sample of the d_p part 0, at the overlap part's data end d_last' its own data slope (the secant of its last data
    segment). Closed form, + - * / and min only, slopes truncated toward zero to 1e-9, so the same knots give the
    same bits from any tile context.
@@ -379,6 +380,35 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    takes the fallback (reason `knots`).
    (Superseded: a forward pass rate-limited by the class rate. Measured on MTZ it lagged the OSM gap shape by 5-15x and
    sent 93 % of the fork/merge components to the fallback; see vault G2M-037, R3 ruling A.)
+   **Landing ends (ROADS ruling B, 2026-11-26, vault G2M-037).** *Node end:* at a lane-linked end the overlap part's
+   node slope is the target's data slope there - the linked lane's heading in the secondary's frame, less the d_p
+   part's built node slope (the target's own data slope when the linked lane cannot be read) - so the centre leaves the
+   node parallel to the lane it links to; c(0) is unchanged. At a lane-linked end the secondary's reference heading is
+   therefore *not* the lane heading: the reference is the way's own fit, the centre is reference + c, and only the
+   centre follows the lane. Census gate h0: |centre heading - linked lane heading| at the node <=
+   `landing_node_heading_tol_deg` (1 deg, [assumed]). There is no node arc: a one-sided arc that starts at heading 0
+   cannot rejoin a line through the node, and the data-slope start already removes the node break.
+   *d_last' end:* the corner between the overlap part's data stretch and its ramp-out becomes a two-sided arc - the
+   Hermite segment between two tangent points d_last' -/+ T, each carrying the plain curve's exact value and slope -
+   of the largest radius R = T / tan(beta/2) that fits (beta: the turn of the centre's heading between the tangent
+   points; T on a quarter-knot-step grid up to the room on both sides). An arc fits when R >= `landing_arc_floor_radius_m`
+   (1 m, the 7a470b0 floor), it deviates from the plain corner only away from the primary (the overlap part only grows)
+   and by at most min(`landing_arc_dev_mm_per_deg` x beta, `landing_arc_dev_max_mm`) (I5's nose tolerance by break
+   angle; 17.5 mm/deg, 600 mm, [assumed]), its heading stays between its legs' headings (every secant between the two
+   tangent slopes, so it never steepens the profile), and beyond d_last' - where it leaves the shared-overlap stretch
+   and I4 (i) judges it against the class limit (ruling K1) - its slope is within that limit or the plain ramp-out's.
+   A corner whose 2 m break is at most `join_floor_break_deg` stays; so does one no arc fits (counted: room too short
+   for the floor radius, or no arc inside the bounds). Rule 4 moves only knots beyond D and would squeeze the arc's
+   far half: when it must compress a way it first restores every arc part's plain corner (`ProfilePart::arc_plain`).
+   A ramp-out cap (ruling S3) at or before the arc's end drops the arc too. g1 is restated inside the arc's stretch:
+   <= the landing target tolerance plus the arc's deviation tolerance. The two extra fit conditions (heading between
+   the legs, K1 beyond d_last') and the rule-4 restore are what keep the fallback table at its baseline: without them
+   the arc added 7 I4 fallbacks (a far half squeezed by rule 4 to slope 0.58; a far half at 0.344 over the 1/3 class
+   limit). Measured, region home-r1: fallback table unchanged (2070, inner 128); arcs built fork 379 / merge 343 of
+   410 / 370 (kept: small 14 / 13, no fit 10 / 12, room too short 0), R min 1.9 / 2.0 m, median 26.4 / 24.6 m;
+   721 arc parts survive rule 4; h0 16 of 497 over 1 deg (max 25.6 deg; old node slope 494 over, max 36.5).
+   2 m break histogram, bins <= 3 / 3-10 / 10-20 / > 20 deg: forks 7 / 47 / 149 / 207 before, 54 / 191 / 87 / 78
+   after; merges 2 / 43 / 128 / 197 before, 48 / 159 / 54 / 109 after.
 4. **Length budget (R3 rulings Q3 and Q3b, 2026-11-23)**: a way constrained at both ends. The rule-3 data stretches
    (the knots that follow -g/cos and d_p, up to the last data knot) are **geometry**: placed first at their true
    stations, never scaled, never moved. The authored ramps - the rule-2 width/offset parts, the relax parts, the rule-3
@@ -932,6 +962,12 @@ Evolution of the entry, not a new product:
    tolerance (0.5 / 3.0 m): solver fit 9.4 % of solved ways, served fits 6.5 % of stretches, max ratio 12.6 (way 24327054,
    10.68 m); suspected chord-bound relaxation. The solver frame is settled by X3ts (section 2.7 outcome: every solved way
    within 0.5 m of its OSM line); the served limit set stays open until R6.
+
+5. **Open-interval ownership when the holding component is a fallback (open for R6).** Since C2 (i) (e6b344c) a way's
+   gore and open sides are a property of the way: every component reads the open intervals counted at the nodes the
+   SOLVED components hold (`way_edge_stretches`). An open interval whose node lies in a fallback component has no solved
+   owner, so each component keeps its own rule there and the two halves of a way can still disagree at such a node. R6
+   has to decide who owns the interval then (the fallback's own count, or the solved neighbour's) before the switch.
 
 ## 3. What stays, what goes
 

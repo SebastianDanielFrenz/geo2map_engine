@@ -65,6 +65,23 @@ struct LaneProfileRules {
     std::int32_t landing_residual_list_mm = 0;
     // ROADS split47 ruling 2026-11-25 (C1), census gate only: the largest in-gap length of a shifted run edge of a two-component way
     std::int32_t split_shifted_edge_max_mm = 0;
+    // ROADS ruling B (2026-11-26), census gate h0 only: at a lane-linked landing node end the resulting centre's heading stays within
+    // this many degrees of the linked lane's heading at the node
+    double landing_node_heading_tol_deg = 0;
+    // census A/B only (no rules-file key): false restores the node slope 0 of the overlap part at a lane-linked landing end (pre-B)
+    bool landing_node_data_slope = true;
+    // ROADS ruling B (2026-11-26), the d_last' end of a rule-3 landing: the corner between the data stretch and the ramp-out is
+    // replaced by an arc tangent to both legs (two-sided), the largest radius that fits, at least landing_arc_floor_radius_m (the
+    // 7a470b0 floor), deviating only away from the primary and by at most min(landing_arc_dev_mm_per_deg x the corner's break
+    // angle, landing_arc_dev_max_mm) (I5's nose tolerance as a function of the break angle); a break of at most
+    // join_floor_break_deg is kept (7a470b0), as is one no arc fits. The arc also keeps its heading between its legs' headings and,
+    // beyond d_last' (outside the shared-overlap stretch, where I4 (i) applies), its slope within the class K1 limit or the plain
+    // ramp-out's; rule 4 restores the plain corner before it compresses a way (ProfilePart::arc_plain)
+    double landing_arc_floor_radius_m = 0;
+    double landing_arc_dev_mm_per_deg = 0;
+    std::int32_t landing_arc_dev_max_mm = 0;
+    // census A/B only (no rules-file key): false keeps the d_last' corner as built before ruling B
+    bool landing_arc = true;
     ContentHash content_sha256{};
     friend bool operator==(const LaneProfileRules&, const LaneProfileRules&) = default;
 };
@@ -132,6 +149,10 @@ struct ProfilePart {
     // data stretches; rule 4 neither counts nor scales it again
     bool transition = false;
     bool read = false;                 // a width part rule 3 has read on a secondary leg: rule 4 never moves it again (ROADS item 3)
+    // rule 3 offset part carrying the d_last' arc (ROADS ruling B): its knots without the arc (empty: no arc on this part). The arc
+    // straddles the data end; rule 4 moves only the knots beyond it, which would squeeze the arc's far half and steepen it - so when
+    // rule 4 has to compress a way it restores these knots first (the corner stays as built before ruling B)
+    std::vector<ProfileKnot> arc_plain;
     friend bool operator==(const ProfilePart&, const ProfilePart&) = default;
 };
 struct WayProfile {
@@ -317,6 +338,24 @@ struct ComponentProfile {
         // sampled every 0.25 m from the node to 2 m past the later ramp-out end; brk_deg the largest change over any 2 m, at brk_at_m
         // (window start), and the relative heading at the node (head0_deg)
         double brk_deg = 0, brk_at_m = 0, head0_deg = 0;
+        // census only (ROADS ruling B): the same largest 2 m change split by the window start - the node half (start below half of
+        // d_last') and the rest - and gate h0: at a lane-linked end the angle between the centre and the linked lane at the node
+        // (h0_deg -1: not lane-linked or not measured); node_slope the overlap part's node slope as built
+        double brk_node_deg = 0, brk_far_deg = 0, h0_deg = -1, node_slope = 0;
+        // node_slope_want: the slope asked of the Hermite (before its sign / 3 x secant limits); source 1 the linked lane's heading,
+        // 2 the target's data slope (a linked lane unreadable), 0 not lane-linked
+        double node_slope_want = 0; int node_slope_source = 0;
+        // census only (ROADS ruling B, the d_last' arc): status 0 no corner (no located data end or no ramp-out), 1 break at most
+        // join_floor_break_deg kept, 2 arc built, 3 kept: room too short for the floor radius, 4 kept: no arc within the deviation
+        // tolerance away from the primary at or above the floor radius (or none keeping its heading between the legs' and, beyond
+        // d_last', its slope within the class K1 limit or the plain ramp-out's), 5 built, then dropped: a ramp-out cap at or before
+        // the arc's end fell back to the plain curve; the corner's 2 m break angle, the arc's tangent length,
+        // radius, turn, largest deviation and its tolerance; [arc_lo_m, arc_hi_m] the replaced stretch (chain distance)
+        int arc_status = 0;
+        double arc_break_deg = 0, arc_t_m = 0, arc_r_m = 0, arc_turn_deg = 0, arc_dev_m = 0, arc_tol_m = 0, arc_lo_m = -1, arc_hi_m = -1;
+        // census only: g1 inside the arc's stretch, the largest |built centre - target| there (restated gate: <= the landing target
+        // tolerance plus arc_tol_m)
+        double g1_arc_m = 0, g1_arc_at_m = 0;
         // census only (ROADS landing-shape ruling 2026-11-25, gates g1-g3) over the landing [0, d_last'] (g1_dev_m -1: no overlap
         // stretch): g1 the largest |built centre (overlap part + d_p part) - per-station lane-linked target| on the
         // shared_knot_min_step_m samples, at g1_at_m; g2 the largest station past either facing side's open interval (a facing part

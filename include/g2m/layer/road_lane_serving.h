@@ -33,6 +33,7 @@ struct LaneSurfaceRules {
     const LaneSurfaceLimits* limits = nullptr;
     // ROADS C2 ruling (2026-11-26): every component's markings read the per-way gore / open lists (way_edge_stretches). False only
     // for the census A/B row MKSHARE (each component's own lists, the served form before the ruling); production leaves it true.
+    // CENSUS-ONLY knob: no production caller may set it false.
     bool share_way_edges = true;
     const LaneGraphRules& lane_graph_rules() const { return lane_graph ? *lane_graph : builtin_lane_graph_rules_de(); }
     const SurfacePlanRules& surface_rules() const { return surface ? *surface : builtin_surface_plan_rules_de(); }

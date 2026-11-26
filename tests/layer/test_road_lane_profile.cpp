@@ -47,6 +47,9 @@
 //   SA48 the verifier reads the raw reference (its gap_at calls with raw_ref)   -> Z4 verify fails (node gap != g_free0 -4.491, the 1 m sample past open_m 48.10 still < 0)
 //   SA49 I1 only on the nose_step_m samples (the 1 m loop removed)                       -> Y3b fails (worst at the 10 m sample, +0.2123, not 11 m)
 //   SA50 lane_profile_fit_limits without smooth_interior_junctions                       -> AA1 fails (the two-leg frame keeps its 0.108 rad corner at node 5)
+// ROADS ruling B, 2026-11-26 (node slope = the linked lane's data slope; the d_last' arc):
+//   SA51 the arc deviation measured with the opposite sign (arcs toward the primary)    -> B arc fails (arc_status 4, no arc)
+//   SA52 rule 4 without the arc_plain restore                                           -> B rule-4 fails (5 knots vs 4, arc_plain kept)
 // ROADS ruling W1, 2026-11-23 (rule 2 measures c0 without the other end's compressible parts):
 //   SA39 the old c0 (every part of the current profile)   -> W1 fails (I2 -0.536 at the group joint, the far ramp's value)
 //   SA40 rule 2's width deltas against every part of the current profile   -> W1 width fails (I2 -0.302 at the group joint)
@@ -1243,8 +1246,16 @@ TEST_CASE("T1 lane profile: two chain legs on one way make one part", "[layer][l
     };
     const auto* n = note_of(s->cp, 2, 12);
     REQUIRE(n);
+    // ROADS ruling B (2026-11-26): the reference rounds its d_last' corner with an arc; in the two-leg fixture the cap at node 5 lies
+    // inside the arc's far half, so that arc falls back to the plain corner (arc_status 5). Equality holds up to the earlier arc start.
+    const auto* nr = note_of(r->cp, 2, 12);
+    REQUIRE(nr);
+    double upto = std::min({ls, lr, n->d_last_loc});
+    if (n->arc_status == 2) upto = std::min(upto, n->arc_lo_m);
+    if (nr->arc_status == 2) upto = std::min(upto, nr->arc_lo_m);
+    CAPTURE(n->arc_status, nr->arc_status, nr->arc_lo_m, upto);
     double worst = 0, v_max = 0, at = -1;
-    for (double st = 0; st <= std::min({ls, lr, n->d_last_loc}) + 1e-9; st += 0.25) {
+    for (double st = 0; st <= upto + 1e-9; st += 0.25) {
         const double d = std::abs(c2(ps, st) - c2(pr, st));
         v_max = std::max(v_max, std::abs(c2(pr, st)));
         if (d > worst) { worst = d; at = st; }
@@ -1255,7 +1266,8 @@ TEST_CASE("T1 lane profile: two chain legs on one way make one part", "[layer][l
     CHECK(n->fo_end > 13.0);            // both functions reach past node 5 (13 m out)
     CHECK(n->fp_end > 13.0);
     CHECK(ps.size() == pr.size());      // one part per function, as with one leg
-    CHECK(worst < 1e-6);                // up to the data end
+    CHECK(worst < 1e-6);                // up to the data end (or the earlier arc start)
+    CHECK(upto >= 8.0);                 // most of the 12 m data stretch is compared
     CHECK(n->d_last_loc < node5);       // the premise of the cap
     CHECK(n->cap_o == 1);               // S3: the overlap's ramp-out ends at node 5 (degree 3) in the two-leg fixture
     CHECK(std::abs(c2(ps, node5)) < 1e-9);
@@ -1750,4 +1762,113 @@ TEST_CASE("Z4 lane profile: the verifier and rule 3 classify a pair on the same 
     CHECK(lo->g_free < 0.0);
     CHECK(hi->g_free >= 0.0);
     CHECK(std::abs(n2->open_m - ((x - 1.0) + (-lo->g_free) / (hi->g_free - lo->g_free))) < 1e-9);
+}
+
+// ROADS ruling B (2026-11-26): a fork 2 -> 5 -> 4 whose single-lane branch takes the outer lane of the 3-lane primary. At the node the
+// overlap part's node slope is the linked lane's data slope (the centre leaves parallel to that lane: h0 = 0 within the 1 deg gate);
+// the d_last' corner is replaced by a two-sided arc of the largest fitting radius.
+RoadGraph ruling_b_fork() {
+    return graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {40, -8}}, {4, {400, -150}}},
+        {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5, 4}, oneway(1, "trunk_link"))});
+}
+
+// Control in the test: the old node slope (landing_node_data_slope = false) gives h0 11.28 deg here; with the target's data slope
+// h0 is 2e-8 deg.
+TEST_CASE("B lane profile: at a lane-linked end the overlap part leaves parallel to the linked lane (ROADS ruling B)", "[layer][lane_profile][roads]") {
+    const auto rules = builtin_lane_profile_rules_de();
+    const auto s = solve_with(ruling_b_fork(), 12, rules);
+    REQUIRE(s);
+    const auto* n = note_of(s->cp, 2, 12);
+    REQUIRE(n);
+    CAPTURE(n->node_slope_source, n->node_slope, n->node_slope_want, n->h0_deg, profile_fallback_name(s->cp.fallback));
+    CHECK(s->cp.fallback == ProfileFallback::None);
+    CHECK(n->node_slope_source == 1);
+    CHECK(std::abs(n->node_slope - n->node_slope_want) < 1e-8);   // the slope is stored truncated to 1e-9
+    CHECK(n->h0_deg >= 0.0);
+    CHECK(n->h0_deg <= rules.landing_node_heading_tol_deg);
+    auto old = rules;
+    old.landing_node_data_slope = false;
+    const auto so = solve_with(ruling_b_fork(), 12, old);
+    REQUIRE(so);
+    const auto* no = note_of(so->cp, 2, 12);
+    REQUIRE(no);
+    CAPTURE(no->h0_deg);
+    CHECK(no->h0_deg > rules.landing_node_heading_tol_deg);   // control: the old node slope misses the gate
+}
+
+// The d_last' arc: at least the floor radius, inside the break-angle tolerance, and only away from the primary - the arc's knots
+// never pull the overlap part toward 0 against its plain corner (ProfilePart::arc_plain).
+// Recorded sabotage SA51: the deviation measured with the opposite sign (Fo - arc: only arcs toward the primary accepted) builds no arc
+// here (arc_status 4: the corner is convex, every candidate pushes away) and the REQUIRE fails.
+TEST_CASE("B lane profile: the d_last' corner becomes an arc away from the primary, within its tolerance (ROADS ruling B)", "[layer][lane_profile][roads]") {
+    const auto rules = builtin_lane_profile_rules_de();
+    const auto s = solve_with(ruling_b_fork(), 12, rules);
+    REQUIRE(s);
+    const auto* n = note_of(s->cp, 2, 12);
+    REQUIRE(n);
+    CAPTURE(n->arc_status, n->arc_break_deg, n->arc_t_m, n->arc_r_m, n->arc_turn_deg, n->arc_dev_m, n->arc_tol_m);
+    REQUIRE(n->arc_status == 2);
+    CHECK(n->arc_r_m >= rules.landing_arc_floor_radius_m);
+    CHECK(n->arc_dev_m <= n->arc_tol_m + 1e-12);
+    CHECK(n->arc_tol_m <= rules.landing_arc_dev_mm_per_deg * n->arc_turn_deg / 1000.0 + 1e-12);
+    CHECK(n->arc_tol_m <= static_cast<double>(rules.landing_arc_dev_max_mm) / 1000.0 + 1e-12);
+    const ProfilePart* part = nullptr;
+    for (const auto& w : s->cp.ways)
+        if (w.way_id == 12) for (const auto& q : w.offset) if (!q.arc_plain.empty()) part = &q;
+    REQUIRE(part);
+    KnotFunction plain = part->f;
+    plain.knots = part->arc_plain;
+    const double lo = std::max(part->f.knots.front().s_m, plain.knots.front().s_m), hi = std::min(part->f.knots.back().s_m, plain.knots.back().s_m);
+    double dmin = 0, dmax = 0;
+    for (double st = lo; st <= hi; st += 0.05) {
+        const double pv = plain.at(st), dv = part->f.at(st) - pv;
+        const double away = pv > 0 ? dv : pv < 0 ? -dv : std::abs(dv);   // growing |value| = pushing away from the primary
+        dmin = std::min(dmin, away); dmax = std::max(dmax, away);
+    }
+    CAPTURE(dmin, dmax);
+    CHECK(dmin >= -1e-9);
+    CHECK(dmax > 0.0);
+    CHECK(dmax <= n->arc_tol_m + 1e-9);
+    auto noarc = rules;
+    noarc.landing_arc = false;
+    const auto sn = solve_with(ruling_b_fork(), 12, noarc);
+    REQUIRE(sn);
+    const auto* nn = note_of(sn->cp, 2, 12);
+    REQUIRE(nn);
+    CHECK(nn->arc_status == 0);
+}
+
+// Rule 4 moves only the knots beyond D, which would squeeze the arc's far half: a way that must be compressed restores every
+// arc part's plain corner first; a way that need not be keeps the arc.
+// Recorded sabotage SA52: without the restore in apply_length_budget the compressed part keeps its arc knots and differs from the
+// reference compressed from the plain corner (5 knots vs 4, arc_plain not cleared).
+TEST_CASE("B lane profile: rule 4 restores the plain corner of an arc part before it compresses a way (ROADS ruling B)", "[layer][lane_profile][roads]") {
+    const auto build = [](double len) {
+        WayProfile w;
+        w.way_id = 1;
+        w.length_m = len;
+        ProfilePart sec;
+        sec.rule = ProfileRule::Secondary; sec.end = 0; sec.data_m = 20.0; sec.block_m = 10.0;
+        sec.f = monotone_hermite({{0.0, 2.0, 0.0}, {10.0, 1.5, 0.0}, {16.0, 1.2, -0.05}, {24.0, 0.7, -0.07}, {45.0, 0.0, 0.0}}, 0.0, 0.0);
+        sec.arc_plain = monotone_hermite({{0.0, 2.0, 0.0}, {10.0, 1.5, 0.0}, {20.0, 1.0, 0.0}, {45.0, 0.0, 0.0}}, 0.0, 0.0).knots;
+        ProfilePart relax;
+        relax.rule = ProfileRule::Relax; relax.end = 1;
+        relax.f = monotone_hermite({{len - 30.0, 0.0, 0.0}, {len, 1.0, 0.0}}, 0.0, 0.0);
+        w.offset = {sec, relax};
+        return w;
+    };
+    auto roomy = build(100.0);
+    const auto before = roomy;
+    REQUIRE(apply_length_budget(roomy));
+    CHECK(roomy.offset == before.offset);                     // nothing to compress: the arc stays, arc_plain kept
+    auto tight = build(40.0);
+    auto ref = tight;
+    ref.offset[0].f.knots = ref.offset[0].arc_plain;
+    ref.offset[0].arc_plain.clear();
+    REQUIRE(apply_length_budget(tight));
+    REQUIRE(apply_length_budget(ref));
+    CAPTURE(tight.offset[0].f.knots.size(), ref.offset[0].f.knots.size(), tight.scale_start);
+    CHECK(tight.scale_start < 1.0);
+    CHECK(tight.offset[0].arc_plain.empty());
+    CHECK(tight.offset == ref.offset);
 }

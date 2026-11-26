@@ -137,6 +137,9 @@ namespace {
 // census only: --profile-rules FILE replaces the builtin lane profile rules (a sensitivity run reads its own copy of the rules file)
 LaneProfileRules g_profile_rules;
 bool g_profile_rules_set = false;
+// census A/B (ROADS ruling B): --landing-old-node solves the gates mode's landings with the pre-B node slope 0; --landings-only skips the
+// gates mode's tile loop (only the region solve's landing rows and gates are meaningful then)
+bool g_landing_old_node = false, g_landings_only = false, g_landing_no_arc = false;
 std::set<std::int64_t> g_dump_components;   // --dump-component: PK knot lines for these components
 std::vector<std::pair<std::int64_t, std::int64_t>> g_join_traces;
 // census (ROADS R3 evidence): --geom-out FILE writes the new (solved profile) and old (encoding-10 resolve) lane boundaries of every
@@ -375,7 +378,10 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
     const RoadRules& rr = builtin_road_rules_de();
     const LaneGraphRules& lg = builtin_lane_graph_rules_de();
     const SurfacePlanRules& sr = builtin_surface_plan_rules_de();
-    const LaneProfileRules& pr = g_profile_rules_set ? g_profile_rules : builtin_lane_profile_rules_de();
+    LaneProfileRules pr = g_profile_rules_set ? g_profile_rules : builtin_lane_profile_rules_de();   // outlives the solver
+    // the before/after flags of ruling B apply here too (the sheets' --geom-out runs this path)
+    if (g_landing_old_node) { pr.landing_node_data_slope = false; pr.landing_arc = false; }
+    if (g_landing_no_arc) pr.landing_arc = false;
     const auto plan = plan_road_surfaces(*builder, rr, lg, sr);
     std::fprintf(stderr, "graph: %zu nodes, %zu ways, %zu components\n", merged->nodes.size(), merged->ways.size(), plan.components.size());
     const auto way_at = [&](std::int64_t id) -> const RoadGraphWay* {
@@ -1420,7 +1426,8 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         if (gore_rows != 1 || !a || !b || a->ways.size() != b->ways.size()) std::printf("MKUNMARK error\n");
         else {
             // changed intervals per way, mm
-            std::map<std::int64_t, std::vector<std::pair<std::int64_t, std::int64_t>>> chg;
+            struct Chg { std::int64_t lo, hi; std::size_t boundary; int kind_old, kind_new; };
+            std::map<std::int64_t, std::vector<Chg>> chg;
             std::int64_t tot = 0;
             for (std::size_t i = 0; i < a->ways.size(); ++i) {
                 const auto& wa = a->ways[i];
@@ -1440,18 +1447,19 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     };
                     for (std::size_t e = 0; e + 1 < ev.size(); ++e) {
                         const std::int64_t m0 = ev[e], m1 = ev[e + 1];
-                        if (kind_at(ba, m0 + (m1 - m0) / 2) == kind_at(bb, m0 + (m1 - m0) / 2)) continue;
+                        const int ko = kind_at(ba, m0 + (m1 - m0) / 2), kn = kind_at(bb, m0 + (m1 - m0) / 2);
+                        if (ko == kn) continue;
                         tot += m1 - m0;
-                        chg[wa.way_id].push_back({m0, m1});
+                        chg[wa.way_id].push_back({m0, m1, k, ko, kn});
                     }
                 }
             }
-            const auto hit = [&](std::int64_t w, double st) {
+            const auto hit = [&](std::int64_t w, double st) -> const Chg* {
                 const auto it = chg.find(w);
-                if (it == chg.end()) return false;
+                if (it == chg.end()) return nullptr;
                 const auto mm = static_cast<std::int64_t>(std::llround(st * 1000.0));
-                for (const auto& [lo, hi] : it->second) if (mm >= lo - 1000 && mm <= hi + 1000) return true;
-                return false;
+                for (const auto& c : it->second) if (mm >= c.lo - 1000 && mm <= c.hi + 1000) return &c;
+                return nullptr;
             };
             std::map<std::string, std::pair<std::size_t, std::size_t>> per_class;
             std::size_t landings = 0, with_gore = 0, changed = 0, printed = 0;
@@ -1463,9 +1471,14 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     if (l.gore_samples.empty()) continue;
                     ++with_gore;
                     bool c = false;
+                    std::vector<std::tuple<const char*, std::int64_t, double, const Chg*>> hits;   // MKUNMARKH: what the landing was attributed by
                     for (const auto& g : l.gore_samples) {
-                        if (hit(g.secondary_way, g.secondary_s)) c = true;
-                        if (g.primary_valid && hit(g.primary_way, g.primary_s)) c = true;
+                        // only the landing's own ways count: a gore sample can also carry a neighbouring way (a service road at the
+                        // gore), whose change is not this landing's (ROADS check 2: 4 motorway_link landings were attributed that way)
+                        if (g.secondary_way == l.secondary_way)
+                            if (const auto* h = hit(g.secondary_way, g.secondary_s)) { c = true; hits.emplace_back("sec", g.secondary_way, g.secondary_s, h); }
+                        if (g.primary_valid && g.primary_way == l.primary_way)
+                            if (const auto* h = hit(g.primary_way, g.primary_s)) { c = true; hits.emplace_back("pri", g.primary_way, g.primary_s, h); }
                     }
                     const auto* w = way_at(l.secondary_way);
                     const std::string cls = w ? tag_of(*w, "highway") : "?";
@@ -1479,6 +1492,15 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                         std::printf("MKUNMARKL %lld %lld %lld %s %s primary %s lane_markings %s/%s\n", static_cast<long long>(l.node_id),
                                     static_cast<long long>(l.secondary_way), static_cast<long long>(l.primary_way), cls.c_str(), l.fork ? "fork" : "merge",
                                     pw ? tag_of(*pw, "highway").c_str() : "?", lm(w).c_str(), lm(pw).c_str());
+                        std::set<std::tuple<std::int64_t, std::size_t, std::int64_t>> seen;
+                        for (const auto& [side, hw, st, h] : hits) {
+                            if (!seen.insert({hw, h->boundary, h->lo}).second) continue;
+                            const auto* x = way_at(hw);
+                            std::printf("MKUNMARKH %lld %lld %s way %lld %s lane_markings %s at %.2f boundary %zu %.3f-%.3f kind %d -> %d\n",
+                                        static_cast<long long>(l.node_id), static_cast<long long>(l.secondary_way), side, static_cast<long long>(hw),
+                                        x ? tag_of(*x, "highway").c_str() : "?", lm(x).c_str(), st, h->boundary, static_cast<double>(h->lo) / 1000.0,
+                                        static_cast<double>(h->hi) / 1000.0, h->kind_old, h->kind_new);
+                        }
                     }
                 }
             }
@@ -1897,7 +1919,10 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
         std::printf("GSUM coverage_edge_depth_max_tiles %lld (way %lld) ways_deeper_than_2 %zu%s\n", static_cast<long long>(depth_max),
                     static_cast<long long>(way_at), deep, deep ? " STOP: more than a coverage-edge fringe" : "");
     }
-    const LaneProfileSolver solver(*builder, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), builtin_lane_profile_rules_de(), plan);
+    LaneProfileRules solver_profile_rules = builtin_lane_profile_rules_de();   // outlives the solver (held by reference)
+    if (g_landing_old_node) { solver_profile_rules.landing_node_data_slope = false; solver_profile_rules.landing_arc = false; }
+    if (g_landing_no_arc) solver_profile_rules.landing_arc = false;
+    const LaneProfileSolver solver(*builder, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), solver_profile_rules, plan);
     const LaneSurfaceLimits& L = lane_rules.surface_limits();
     std::size_t fallback_components = 0, solved_components = 0;
     // plan item 6 gate "fallback components = census": the region's fallback components by reason, coverage-edge ones (ROADS 2b) apart
@@ -1916,7 +1941,9 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     // ROADS 2026-11-25 (fork-landing finding): every rule-3 landing - its largest shift, the return length (node to where both ramp-outs
     // end), rate = shift / return length against the class rate, the clamped flag. Report only, no gate.
     struct LandingRow { std::int64_t comp, node, way; std::string cls; bool fork; double shift, ret, rate, class_rate, need; bool clamped; double need_len, way_len; double fork_deg, brk_deg, brk_at, head0, dlast;
-                       double g1, g1_at, g2, g2_at, g3, g2_sec, fa_max; double clip_rem = 0; };
+                       double g1, g1_at, g2, g2_at, g3, g2_sec, fa_max; double clip_rem = 0;
+                       double brk_node = 0, brk_far = 0, h0 = -1, nslope = 0, nwant = 0; int nsrc = 0;
+                       int arc = 0; double arc_brk = 0, arc_t = 0, arc_r = 0, arc_turn = 0, arc_dev = 0, arc_tol = 0, g1_arc = 0, g1_arc_at = 0; };
     std::vector<LandingRow> landing_rows;
     bool landing_gates_ok = true;
     const MergedProfiles mp = solve_components(solver, plan, lane_rules.surface_rules(), lane_rules.profile_rules());
@@ -1951,13 +1978,18 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                                         nt.cos_node_valid ? det::acos(std::clamp(nt.cos_node, -1.0, 1.0)) * 180.0 / 3.14159265358979323846 : -1.0,
                                         nt.brk_deg, nt.brk_at_m, nt.head0_deg, nt.d_last_loc, nt.g1_dev_m, nt.g1_at_m, nt.g2_short_m, nt.g2_at_m,
                                         nt.g3_resid_m, nt.g2_sec_m, nt.fa_max_m});
+                auto& lr = landing_rows.back();
+                lr.brk_node = nt.brk_node_deg; lr.brk_far = nt.brk_far_deg; lr.h0 = nt.h0_deg; lr.nslope = nt.node_slope; lr.nwant = nt.node_slope_want; lr.nsrc = nt.node_slope_source;
+                lr.arc = nt.arc_status; lr.arc_brk = nt.arc_break_deg; lr.arc_t = nt.arc_t_m; lr.arc_r = nt.arc_r_m; lr.arc_turn = nt.arc_turn_deg;
+                lr.arc_dev = nt.arc_dev_m; lr.arc_tol = nt.arc_tol_m; lr.g1_arc = nt.g1_arc_m; lr.g1_arc_at = nt.g1_arc_at_m;
             }
         }
         for (const auto& r : landing_rows)
-            std::printf("LANDING %lld %lld %lld %s %s shift %.3f return %.2f rate %.4f class_rate %.4f need_rate %.4f clamped %d class_return %.1f way_length %.1f fork_deg %.2f head0_deg %.2f brk_deg %.2f brk_at %.2f d_last %.2f g1 %.4f at %.2f g2 %.3f at %.2f g3 %.3f\n",
+            std::printf("LANDING %lld %lld %lld %s %s shift %.3f return %.2f rate %.4f class_rate %.4f need_rate %.4f clamped %d class_return %.1f way_length %.1f fork_deg %.2f head0_deg %.2f brk_deg %.2f brk_at %.2f d_last %.2f g1 %.4f at %.2f g2 %.3f at %.2f g3 %.3f brk_node %.2f brk_far %.2f h0 %.3f node_slope %.5f want %.5f src %d arc %d arc_brk %.2f arc_t %.2f arc_r %.2f arc_turn %.2f arc_dev %.3f arc_tol %.3f g1_arc %.4f at %.2f\n",
                         static_cast<long long>(r.comp), static_cast<long long>(r.node), static_cast<long long>(r.way), r.cls.c_str(), r.fork ? "fork" : "merge",
                         r.shift, r.ret, r.rate, r.class_rate, r.need, r.clamped ? 1 : 0, r.need_len, r.way_len, r.fork_deg, r.head0, r.brk_deg, r.brk_at, r.dlast, r.g1, r.g1_at, r.g2,
-                        r.g2_at, r.g3);
+                        r.g2_at, r.g3, r.brk_node, r.brk_far, r.h0, r.nslope, r.nwant, r.nsrc, r.arc, r.arc_brk, r.arc_t, r.arc_r, r.arc_turn,
+                        r.arc_dev, r.arc_tol, r.g1_arc, r.g1_arc_at);
     }
 
 
@@ -2023,7 +2055,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     // two tiles is counted), compared with the region solve at the end
     std::map<std::int64_t, ProfileFallback> tile_reason;
     std::size_t tile_reason_conflict = 0, tile_comp_records = 0;
-    for (std::int32_t ty = k0.y; ty <= k1.y; ++ty) {
+    for (std::int32_t ty = k0.y; !g_landings_only && ty <= k1.y; ++ty) {
         std::vector<Ticket<RoadGeomTile>> offs, ons;
         for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) {
             TileKey key = k0; key.x = tx; key.y = ty;
@@ -2515,6 +2547,12 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                 if (r.g1 < 0) continue;   // no overlap stretch
                 ++n;
                 g1_max = std::max(g1_max, r.g1); g2_max = std::max(g2_max, r.g2);
+                // ROADS ruling B: inside the d_last' arc the bound is the target tolerance plus the arc's deviation tolerance
+                if (r.arc == 2 && r.g1_arc > tol1 + r.arc_tol + 1e-9) {
+                    ++g1_fail;
+                    std::printf("GATE landing_g1_arc %lld node %lld %s dev %.4f at %.2f bound %.4f d_last %.2f" "\n", static_cast<long long>(r.way),
+                                static_cast<long long>(r.node), r.cls.c_str(), r.g1_arc, r.g1_arc_at, tol1 + r.arc_tol, r.dlast);
+                }
                 if (r.g1 > tol1) {
                     ++g1_fail;
                     std::printf("GATE landing_g1 %lld node %lld %s dev %.4f at %.2f d_last %.2f\n", static_cast<long long>(r.way),
@@ -2542,15 +2580,62 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
         }
         {   // ROADS landing design note: fork angle and the resulting centre's largest 2 m heading change, by class (bins in degrees)
             const auto bin = [](double v) { return v < 0 ? 4 : v <= 3 ? 0 : v <= 10 ? 1 : v <= 20 ? 2 : 3; };
-            std::map<std::string, std::array<std::array<std::size_t, 5>, 2>> h;
+            std::map<std::string, std::array<std::array<std::size_t, 5>, 4>> h;
             for (const auto& r : landing_rows) {
                 auto& e = h[(r.fork ? "fork." : "merge.") + r.cls];
                 ++e[0][bin(r.fork_deg)];
                 ++e[1][bin(r.brk_deg)];
+                ++e[2][bin(r.brk_node)];
+                ++e[3][bin(r.brk_far)];
             }
             for (const auto& [k, e] : h)
                 std::printf("GSUM landing_angle.%s fork_deg le3 %zu 3-10 %zu 10-20 %zu gt20 %zu invalid %zu | brk2m_deg le3 %zu 3-10 %zu 10-20 %zu gt20 %zu\n",
                             k.c_str(), e[0][0], e[0][1], e[0][2], e[0][3], e[0][4], e[1][0], e[1][1], e[1][2], e[1][3]);
+            // ROADS ruling B: the same split by side (node half of d_last' / the rest), summed per fork/merge
+            std::array<std::array<std::array<std::size_t, 5>, 4>, 2> tot{};
+            for (const auto& [k, e] : h)
+                for (int a = 0; a < 4; ++a) for (int b = 0; b < 5; ++b) tot[k.rfind("fork.", 0) == 0 ? 0 : 1][a][b] += e[a][b];
+            for (int f = 0; f < 2; ++f)
+                std::printf("GSUM landing_brk.%s all le3 %zu 3-10 %zu 10-20 %zu gt20 %zu | node le3 %zu 3-10 %zu 10-20 %zu gt20 %zu | far le3 %zu 3-10 %zu "
+                            "10-20 %zu gt20 %zu\n", f == 0 ? "fork" : "merge", tot[f][1][0], tot[f][1][1], tot[f][1][2], tot[f][1][3], tot[f][2][0],
+                            tot[f][2][1], tot[f][2][2], tot[f][2][3], tot[f][3][0], tot[f][3][1], tot[f][3][2], tot[f][3][3]);
+            // gate h0 (ROADS ruling B): lane-linked landing node ends, |centre heading - linked lane heading| <= the limits data's tolerance
+            const double tol = lane_rules.profile_rules().landing_node_heading_tol_deg;
+            std::size_t linked = 0, over = 0;
+            double hmax = 0;
+            std::int64_t hway = 0;
+            for (const auto& r : landing_rows) {
+                if (r.h0 < 0) continue;
+                ++linked;
+                if (r.h0 > hmax) { hmax = r.h0; hway = r.way; }
+                if (r.h0 > tol) {
+                    ++over;
+                    std::printf("GATE landing_h0 %lld node %lld %s %s h0 %.3f brk_node %.2f\n", static_cast<long long>(r.way), static_cast<long long>(r.node),
+                                r.cls.c_str(), r.fork ? "fork" : "merge", r.h0, r.brk_node);
+                }
+            }
+            std::printf("GSUM landing_h0 measured %zu of %zu over %zu (tol %.2f deg) max %.3f (way %lld)%s\n", linked, landing_rows.size(), over, tol,
+                        hmax, static_cast<long long>(hway), g_landing_old_node ? " [old node slope]" : "");
+        }
+        {
+            // ROADS ruling B: the d_last' arc per fork/merge - status counts, radii of the built arcs, arcs left after rule 4
+            std::size_t live = 0;
+            for (std::size_t i = 0; i < mp.components.size(); ++i)
+                for (const auto& w : mp.profiles[i].ways)
+                    for (const auto& q : w.offset) if (!q.arc_plain.empty()) ++live;
+            for (const bool fk : {true, false}) {
+                std::size_t st[6] = {0, 0, 0, 0, 0, 0};
+                std::vector<double> radii;
+                for (const auto& r : landing_rows) {
+                    if (r.fork != fk) continue;
+                    ++st[r.arc >= 0 && r.arc <= 5 ? r.arc : 0];
+                    if (r.arc == 2) radii.push_back(r.arc_r);
+                }
+                std::sort(radii.begin(), radii.end());
+                std::printf("GSUM landing_arc.%s none %zu small_kept %zu arcs %zu room_too_short %zu no_fit %zu cap_plain %zu r_min %.2f r_median %.2f\n",
+                            fk ? "fork" : "merge", st[0], st[1], st[2], st[3], st[4], st[5], radii.empty() ? 0.0 : radii.front(), radii.empty() ? 0.0 : radii[radii.size() / 2]);
+            }
+            std::printf("GSUM landing_arc_parts_after_rule4 %zu\n", live);
         }
     }
     std::printf("GSUM served_entries_compared %zu\nGSUM served_inner_entries_compared %zu\nGSUM served_samples %zu\n", entries_compared, inner_compared, samples);
@@ -2753,6 +2838,9 @@ int main(int argc, char** argv) {
         else if (a == "--surfaces") surfaces = true;
         else if (a == "--profiles") profiles = true;
         else if (a == "--markings") g_markings = true;
+        else if (a == "--landing-old-node") g_landing_old_node = true;
+        else if (a == "--landings-only") g_landings_only = true;
+        else if (a == "--landing-no-arc") g_landing_no_arc = true;
         else if (a == "--frame") g_frame = true;
         else if (a == "--frame-dump" && i + 1 < argc) g_frame_dump.insert(std::atoll(argv[++i]));
         else if (a == "--dump-component" && i + 1 < argc) g_dump_components.insert(std::atoll(argv[++i]));
