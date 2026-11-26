@@ -969,6 +969,15 @@ Evolution of the entry, not a new product:
    owner, so each component keeps its own rule there and the two halves of a way can still disagree at such a node. R6
    has to decide who owns the interval then (the fallback's own count, or the solved neighbour's) before the switch.
 
+6. **Lane-linked landing ends without a located data end (open for R6).** Of the h0 rows over the 1 deg tolerance
+   after ruling B, 10 are ends where the target way has no located data end. The data slope is then taken from a
+   one-knot Hermite, which gives slope 0, so the centre does not leave parallel to the linked lane. R6 has to decide where the data
+   slope comes from at such ends: a secant over the next data knots, or the linked lane's heading alone.
+
+7. **Tight d_last' arcs (open for R6).** 37 arcs have half-length T <= 1 m. They fit every condition but barely round
+   the corner. The census summary should count them as their own quantity (GSUM, next to landing_arc.fork/merge), so
+   that a later change of the floor radius or the deviation bound shows up in that number.
+
 ## 3. What stays, what goes
 
 Stays: road graph, reference fitting, profiles / completion / DEM, bridges, tunnels, underpasses, structures, the
