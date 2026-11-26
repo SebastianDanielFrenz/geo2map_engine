@@ -54,7 +54,7 @@ TEST_CASE("acquisition limits: the shipped file equals the documented defaults",
     CHECK(l.origin_store_cap_bytes == 100ll * 1024 * 1024 * 1024);
     CHECK(l.origin_inline_max_bytes == 65536);
     CHECK(l.acquisition_queue_max == 4096);
-    CHECK(l.tile_batch_max_keys == 4);   // [M] tools/batch_bench 2026-11-26
+    CHECK(l.tile_batch_max_keys == 64);   // [M] tools/batch_bench 2026-11-26, chosen for round trips
     CHECK(l.tile_batch_max_response_bytes == 8388608);
     CHECK(l.on_remote_changed == OnRemoteChanged::Freeze);
     CHECK(l.user_agent == "geo2map/0.1");

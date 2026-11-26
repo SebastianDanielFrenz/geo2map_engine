@@ -34,6 +34,12 @@ bool is_batch_target(std::string_view base_path, std::string_view target);
 // The request target of `request` (client side; the exact inverse of parse_batch_target).
 std::string batch_target(std::string_view base_path, const BatchRequest& request);
 
+// The client side of the target limit: `request` cut, in order, into parts that each hold at most `max_keys` items AND whose
+// batch_target(base_path, part) is at most kMaxBatchTargetLength bytes (the same constant parse_batch_target checks), so a
+// tile_batch_max_keys value can never make a request reach the 414. An item alone is always a part of its own (its target is a few
+// hundred bytes). max_keys 0 is treated as 1. The parts' results concatenated in part order answer `request` in request order.
+std::vector<BatchRequest> split_batch_request(std::string_view base_path, const BatchRequest& request, std::size_t max_keys);
+
 // Errors: Unsupported (a method other than GET/HEAD -> 405), Malformed (anything not canonical, or no key, or more keys than
 // max_keys -> 400; the message names the cap).
 Result<BatchRequest> parse_batch_target(std::string_view base_path, std::string_view method, std::string_view target,

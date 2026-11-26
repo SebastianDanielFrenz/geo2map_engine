@@ -197,3 +197,53 @@ TEST_CASE("batch: the cap and the refusals", "[http][batch][malformed]") {
     REQUIRE(r404);
     CHECK(r404->status == 404);
 }
+
+TEST_CASE("batch: a client splits a batch by keys and by target length, so no limit value reaches the 414", "[http][batch][split]") {
+    // Recorded sabotage: split_batch_request without the `fixed + length + item_len > kMaxBatchTargetLength` condition ->
+    // the first part is 256 items of ~100 bytes = 25 KB, the server refuses it and the length/status checks fail.
+    World w;
+    HttpServerConfig hc;
+    hc.tile_batch_max_keys = 256;   // what `--limits` with tile_batch_max_keys 256 sets
+    auto s = HttpServer::start(*w.in_process, hc);
+    REQUIRE(s);
+    const ContentHash lc_hash = w.body_hash(kLc, home_tile());
+
+    BatchRequest big;
+    big.rid = w.release.rid;
+    for (int i = 0; i < 300; ++i) big.items.push_back(item(kLc, home_tile(), lc_hash));   // every item carries an ETag
+    BatchRequest unsplit = big;
+    unsplit.items.resize(150);   // within the 256 cap, but 150 * 101 bytes is far over the target limit
+    CHECK(batch_target("", unsplit).size() > kMaxBatchTargetLength);
+    httplib::Client c("127.0.0.1", (*s)->port());
+    c.set_path_encode(false);
+    const auto refused = c.Get(batch_target("", unsplit));
+    REQUIRE(refused);
+    CHECK(refused->status != 200);   // the 414 the split exists for
+
+    const auto parts = split_batch_request("", big, 256);
+    CHECK(parts.size() > 1);
+    std::size_t tiles = 0;
+    for (const auto& part : parts) {
+        CHECK(part.items.size() <= 256);
+        CHECK(batch_target("", part).size() <= kMaxBatchTargetLength);
+        const Answer a = fetch_batch(**s, "", part);
+        REQUIRE(a.status == 200);
+        for (const auto& r : a.results) {
+            CHECK(r.state == BatchState::NotModified);
+            ++tiles;
+        }
+    }
+    CHECK(tiles == 300);
+    // the key cap alone, no ETags: 40 short items under a cap of 16 -> 3 parts, order kept
+    BatchRequest keys;
+    keys.rid = w.release.rid;
+    for (int i = 0; i < 40; ++i) keys.items.push_back(item(kLc, home_tile(i % 3, 0)));
+    const auto kp = split_batch_request("", keys, 16);
+    REQUIRE(kp.size() == 3);
+    CHECK(kp[0].items.size() == 16);
+    CHECK(kp[2].items.size() == 8);
+    std::vector<BatchItem> joined;
+    for (const auto& p : kp) joined.insert(joined.end(), p.items.begin(), p.items.end());
+    CHECK(joined == keys.items);
+    CHECK(split_batch_request("", BatchRequest{w.release.rid, {}}, 4).empty());
+}

@@ -1,11 +1,11 @@
 {
   "format": "g2m.acquisition_limits/1",
-  "source": "Every number is an [AS] engineering budget chosen so that one server stays a polite, small client of its sources (docs/pipeline/acquisition.md section 'Limits'). Values are integers: bytes, seconds, counts, metres. The osm index keys (import_rss_budget_bytes, index_*, background_build) are [AS], source ROADS 2026-11-25. tile_batch_max_keys (keys per batched tile request) is [M]: measured by tools/batch_bench on 2026-11-26 (Hessen OSM tiles, 4096 seeded keys, sidecar on localhost; the smallest batch size whose warm tiles/s is within 5 % of the best, docs/pipeline/acquisition.md, section Batch size measurement). tile_batch_max_response_bytes (largest batched answer the size was chosen under) is [AS], source ROADS 2026-11-26: not enforced at run time. An operator overrides any key in a local overlay file of the same format (never committed), merged last.",
+  "source": "Every number is an [AS] engineering budget chosen so that one server stays a polite, small client of its sources (docs/pipeline/acquisition.md section 'Limits'). Values are integers: bytes, seconds, counts, metres. The osm index keys (import_rss_budget_bytes, index_*, background_build) are [AS], source ROADS 2026-11-25. tile_batch_max_keys (keys per batched tile request) is [M]: localhost throughput is flat for 4..128 keys (tools/batch_bench 2026-11-26); 64 chosen for round-trip count, bounded by the 8000-byte request target with ETags (~79 keys). tile_batch_max_response_bytes (largest batched answer the size was chosen under) is [AS], source ROADS 2026-11-26: not enforced at run time. An operator overrides any key in a local overlay file of the same format (never committed), merged last.",
   "global": {
     "origin_store_cap_bytes": 107374182400,
     "origin_inline_max_bytes": 65536,
     "acquisition_queue_max": 4096,
-    "tile_batch_max_keys": 4,
+    "tile_batch_max_keys": 64,
     "tile_batch_max_response_bytes": 8388608,
     "on_remote_changed": "freeze",
     "user_agent": "geo2map/0.1",
