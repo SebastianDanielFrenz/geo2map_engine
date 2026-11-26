@@ -1947,6 +1947,12 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     std::vector<LandingRow> landing_rows;
     bool landing_gates_ok = true;
     const MergedProfiles mp = solve_components(solver, plan, lane_rules.surface_rules(), lane_rules.profile_rules());
+    {   // R6 list: fallback `plan` by its source (PlanFallbackSource), all components incl. the coverage edge
+        std::map<std::string, std::size_t> by_source;
+        for (const auto& cp : mp.profiles)
+            if (cp.fallback == ProfileFallback::Plan) ++by_source[plan_fallback_source_name(cp.plan_source)];
+        for (const auto& [name, n] : by_source) std::printf("GSUM plan_fallback.%s %zu\n", name.c_str(), n);
+    }
     const auto way_length = [&](std::int64_t id) {
         const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), id, [](const auto& w, std::int64_t v) { return w.osm_id < v; });
         if (it == merged->ways.end() || it->osm_id != id) return -1.0;

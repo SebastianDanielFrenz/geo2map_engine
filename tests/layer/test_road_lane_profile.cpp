@@ -889,6 +889,10 @@ TEST_CASE("K3 lane profile: the merge step merges components whose live part int
         CHECK(mp.profiles[0].fallback == ProfileFallback::Plan);
         CHECK(mp.profiles[1].fallback == ProfileFallback::Plan);
         CHECK(mp.profiles[2].fallback == ProfileFallback::None);
+        CHECK(mp.profiles[0].plan_source == PlanFallbackSource::MergeCap);   // R6 list: the plan fallback names its source
+        CHECK(mp.profiles[1].plan_source == PlanFallbackSource::MergeCap);
+        CHECK(mp.profiles[2].plan_source == PlanFallbackSource::None);
+        CHECK(std::string(plan_fallback_source_name(PlanFallbackSource::MergeCap)) == "merge_cap");
         CHECK(mp.parts_overlap_across_components == 0);   // a fallback component's parts are never served
         CHECK(resolves == 0);
     }

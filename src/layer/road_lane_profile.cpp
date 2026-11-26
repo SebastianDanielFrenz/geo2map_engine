@@ -151,6 +151,16 @@ const LaneProfileRules& builtin_lane_profile_rules_de() {
     return rules;
 }
 
+const char* plan_fallback_source_name(PlanFallbackSource s) {
+    switch (s) {
+    case PlanFallbackSource::None: return "none";
+    case PlanFallbackSource::SurfacePlan: return "surface_plan";
+    case PlanFallbackSource::OrderCycle: return "order_cycle";
+    case PlanFallbackSource::MergeCap: return "merge_cap";
+    }
+    return "?";
+}
+
 const char* profile_fallback_name(ProfileFallback f) {
     switch (f) {
     case ProfileFallback::None: return "none";
@@ -2163,7 +2173,7 @@ struct LaneProfileSolver::Impl {
             return any;
         };
         cp.fork_merge = secondary_ends([](std::int64_t, const LaneGraphEnd&) { return false; });
-        if (c.fallback != SurfaceFallback::None) { cp.fallback = ProfileFallback::Plan; return cp; }
+        if (c.fallback != SurfaceFallback::None) { cp.fallback = ProfileFallback::Plan; cp.plan_source = PlanFallbackSource::SurfacePlan; return cp; }
         Profiles pr;
         for (const auto w : c.ways) {
             const auto& d = way(w);
@@ -2274,7 +2284,7 @@ struct LaneProfileSolver::Impl {
         auto iv = order(intervals_of(c), &cycle);
         if (cycle) {
             cp.order_cycle = true;
-            if (!sweep) { cp.fallback = ProfileFallback::Plan; return cp; }
+            if (!sweep) { cp.fallback = ProfileFallback::Plan; cp.plan_source = PlanFallbackSource::OrderCycle; return cp; }
             iv = cycle_order(intervals_of(c), member);
         }
         std::vector<std::int64_t> frozen;
@@ -3550,7 +3560,7 @@ MergedProfiles merge_components(std::vector<SurfaceComponent> components, std::v
         if (round > rules.max_merge_rounds) {   // still conflicting after the cap: every conflicting component takes the plan fallback
             for (const auto& [root, mem] : groups) {
                 if (mem.size() < 2) continue;
-                for (const auto i : mem) { out.profiles[i].fallback = ProfileFallback::Plan; ++out.unresolved; }
+                for (const auto i : mem) { out.profiles[i].fallback = ProfileFallback::Plan; out.profiles[i].plan_source = PlanFallbackSource::MergeCap; ++out.unresolved; }
             }
             --out.rounds;
             break;

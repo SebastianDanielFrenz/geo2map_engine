@@ -181,6 +181,12 @@ bool apply_length_budget(WayProfile& p);
 
 enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11, Length = 12, Mesh = 13, NoseOutsideComponent = 14 };
 const char* profile_fallback_name(ProfileFallback f);
+// Which of its three sources made a component fallback `plan` (R6 list, ROADS 2026-11-26). Not serialized: the served tile keeps
+// ProfileFallback::Plan alone, so tile bytes do not depend on it. SurfacePlan: the surface plan already declined the component
+// (SurfaceFallback); OrderCycle: its interval order has a cycle and cycle sweeps are off; MergeCap: it still conflicts with another
+// component after max_merge_rounds.
+enum class PlanFallbackSource : std::uint8_t { None = 0, SurfacePlan = 1, OrderCycle = 2, MergeCap = 3 };
+const char* plan_fallback_source_name(PlanFallbackSource s);
 
 // The one invariant checker's result. margin[k] (I1..I5 at k = 0..4): the bound minus the worst measured value (I1 / I2 / I5 metres,
 // I3 metres to the nearer band edge, I4 per metre); negative = violated; `measured` false when the component has nothing to measure.
@@ -388,6 +394,7 @@ struct ComponentProfile {
     std::vector<SharedStretch> stretches;
     std::size_t max_offset_knots = 0;
     ProfileFallback fallback = ProfileFallback::None;
+    PlanFallbackSource plan_source = PlanFallbackSource::None;   // set exactly when fallback == Plan
     InvariantReport report;
     std::vector<ProfileLanding> landings;
 };
