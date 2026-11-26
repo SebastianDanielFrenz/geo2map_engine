@@ -995,6 +995,14 @@ Evolution of the entry, not a new product:
    The decision reads only the stop node's arms, so it is tile-invariant; the carried part goes into the continuation
    way's own list. Expected: 3 of the 4 nodes gain, 3158544185 stays clipped (a tertiary leaves on the facing side).
 
+9. **Auxiliary lane width and shoulder on a motorway/trunk primary (accepted for R6).** An auxiliary (added or
+   dropped) lane on a motorway or trunk primary without width tags takes its lane width and shoulder from new
+   limits-data keys (`aux_lane` width, `aux_lane` shoulder), not from `outer_lane` and the full hard shoulder. Today it
+   counts as a through lane: 3.75 m plus a 2.5 m hard shoulder, so the outer edge lies 3.5-5 m past the marking
+   (owner reference 4000567). 104 exact cases (58 merge.add, 46 fork.drop), 179 in the wider family. The lane end
+   stays tag-driven (the lane-count tags are the truth); no marking-based taper. This changes de.json, so it goes in
+   R6 with the golden re-record.
+
 ## 3. What stays, what goes
 
 Stays: road graph, reference fitting, profiles / completion / DEM, bridges, tunnels, underpasses, structures, the
