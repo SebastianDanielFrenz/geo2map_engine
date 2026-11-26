@@ -33,7 +33,7 @@ embedded copy and no number in code. Every number is an integer.
 
 | Block | Keys |
 |---|---|
-| `global` | `origin_store_cap_bytes`, `origin_inline_max_bytes` (blobs up to this size are stored inside the SQLite file, larger ones as files; default 65536), `acquisition_queue_max`, `tile_batch_max_keys` (most keys one batched tile request may carry; 64 [assumed]), `on_remote_changed` (only `"freeze"`), `user_agent`, `user_agent_contact`, `tls_ca_bundle_path` (PEM CA bundle for https; empty = the Windows system store, or `/etc/ssl/certs/ca-certificates.crt` elsewhere) |
+| `global` | `origin_store_cap_bytes`, `origin_inline_max_bytes` (blobs up to this size are stored inside the SQLite file, larger ones as files; default 65536), `acquisition_queue_max`, `tile_batch_max_keys` (most keys one batched tile request may carry; 4 [M], see "Batch size measurement"), `tile_batch_max_response_bytes` (the largest batched answer that size was chosen under; 8 MiB [assumed], not enforced), `on_remote_changed` (only `"freeze"`), `user_agent`, `user_agent_contact`, `tls_ca_bundle_path` (PEM CA bundle for https; empty = the Windows system store, or `/etc/ssl/certs/ca-certificates.crt` elsewhere) |
 | `defaults` | `max_concurrent_requests_per_host`, `max_requests_per_second_per_host`, `max_bytes_per_hour_per_source`, `max_bytes_per_day_per_source`, `range_merge_gap_bytes`, `max_range_bytes`, `max_file_bytes`, `request_timeout_s`, `retry_max_attempts`, `retry_base_s`, `retry_max_s`, `circuit_open_after_failures`, `circuit_open_s`, `directory_cache_bytes`, `prefetch_radius_m` |
 | `sources.<id>` | any subset of the `defaults` keys; the source's block is the defaults with these overrides (OSM: one connection, 1 request per second, 4 GiB per hour, 1800 s timeout, 20 km prefetch) |
 | `pmtiles` | the PMTiles v3 reader's safety limits (`max_archive_bytes` 1 TiB for the 355.6 GB planet archive, `max_root_bytes`, `max_directory_bytes`, `max_directory_entries`, `max_leaf_directory_bytes`, `max_tile_bytes`, `max_leaf_depth`); the Python reference's total-leaf caps are replaced by `directory_cache_bytes` |
@@ -483,7 +483,7 @@ fetch" (`GET .../releases/{rid}/batch?t=<layer>/<tile>[@<etag>]&t=...`, answer `
   `error`) and the served ledger are the single call's by construction. The HTTP codec is `g2m/http/batch_wire.h`
   (`parse_batch_target`, `encode_batch_response`, `decode_batch_response`); the route is in `HttpServer`
   (`HttpServerConfig::tile_batch_max_keys`; the sidecar sets it with `--limits data/acquisition/limits.json`).
-- **Cap.** `limits.json global.tile_batch_max_keys` = 64 [assumed] (1..4096). Over the cap, or no key: one clear error, nothing fetched.
+- **Cap.** `limits.json global.tile_batch_max_keys` = 4 [M] (1..4096; "Batch size measurement"). Over the cap, or no key: one clear error, nothing fetched.
 - **Pending.** A key not acquired yet queues exactly like a single request (nearest an interest point first, single flight); the
   batch answers `pending` with the single call's `retry_after_s` and never waits for it, so a pending key cannot fail or delay
   the others beyond the work of resolving them. The OSM background job (`osm.background_build`) is untouched: a batch is a
@@ -493,6 +493,24 @@ fetch" (`GET .../releases/{rid}/batch?t=<layer>/<tile>[@<etag>]&t=...`, answer `
   release's 410s; the cap, 405, the route off) and in `tests/server/test_acquiring_upstream.cpp` (a gated batch equals N single
   calls incl. the served ledger rows and a pending ring; 8 concurrent batches leave the single-worker ledger). Recorded sabotage:
   `run_tile_batch` stopping at the first non-data item fails both mixed-batch cases.
+
+## Batch size measurement (`tile_batch_max_keys`)
+
+`tools/batch_bench` (target `g2m_batch_bench`, Windows only, never in CTest or CI; a wall-time tool) measured the batch endpoint on
+2026-11-26. Store: 6000 real Hessen `g2m.src.osm` tiles (stage 2 of the on-disk index, mean 54 KB per tile), served by the real
+`g2m_server` sidecar on localhost with the limit raised to 4096 through a private copy of limits.json. Client: the shipped codec
+(`batch_target` + `decode_batch_response`) over one keep-alive connection, one request in flight. 4096 seeded keys per run; per size
+a fresh sidecar: one cold run (server just started), three warm runs, one run with every second key carrying its matching ETag.
+Rerun: `g2m_batch_bench build-store ...`, `list-keys ...`, `run ...` (the header of `tools/batch_bench/main.cpp`; README there).
+
+Warm tiles/s (mean of 3): 1: 1684, **4: 1863**, 8: 1889, 16: 1749, 32: 1765, 64: 1821, 128: 1795. 256 (and 128 with ETags) are refused by
+the request-target limit (HTTP 414: about 36 bytes per item, 101 with an ETag, 8000 bytes allowed), so the target length, not the
+cap, bounds a request at about 220 keys (about 79 with ETags). Rule: the smallest size within 5 % of the best (8: 1889) whose largest
+body stays under `tile_batch_max_response_bytes` (8 MiB [assumed]: one answer is held whole in memory by client and server; 128 keys
+is 7.9 MB) and whose p99 per request is under 250 ms (worst 94 ms at 128) = **4**. Differences between 4 and 128 are inside the run-to-run
+spread (about +-4 %); the table, the cold and ETag runs and the effect of network latency are in the note `acquisition_batch_bench.md`.
+Localhost has no round trip, so it favours small batches: with a 30 ms round trip 4 keys per request is about 124 tiles/s and 64 keys
+about 1000 tiles/s; a remote deployment should raise the key in its local overlay.
 
 ## Credits and licences (increment 9)
 

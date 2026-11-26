@@ -171,7 +171,7 @@ consumer that `add_subdirectory`s it fetches nothing new.
 `GET {base}/g2m/v1/releases/{rid}/batch?t=<layer>/<utm>/<level>/<x>/<y>[@<64 hex etag>]&t=...` fetches several tiles of one
 release in one request (owner decision 2026-11-25). The single tile request stays. Repeated `t` parameters, canonical forms
 only (no percent escapes, no other parameter, no trailing `&`); `@<etag>` is the item's own If-None-Match. At most
-`limits.json global.tile_batch_max_keys` items (64 [assumed]; `HttpServerConfig::tile_batch_max_keys`, 0 = route off, 404);
+`limits.json global.tile_batch_max_keys` items (4 [M], tools/batch_bench 2026-11-26; `HttpServerConfig::tile_batch_max_keys`, 0 = route off, 404);
 the target may be up to 8000 bytes. No key, more keys than the cap or any non-canonical item: ONE plain 400 naming the cap, and
 nothing is fetched. Other methods than GET/HEAD: 405.
 
