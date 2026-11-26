@@ -986,6 +986,9 @@ Evolution of the entry, not a new product:
 7. **Tight d_last' arcs (open for R6).** 37 arcs have half-length T <= 1 m. They fit every condition but barely round
    the corner. The census summary should count them as their own quantity (GSUM, next to landing_arc.fork/merge), so
    that a later change of the floor radius or the deviation bound shows up in that number.
+   Since item 4 (x) one of them is landing 2137219249 (secondary_link fork, d_last 7 m): the arcs with T 1.0-2.75 m
+   miss the slope cap beyond d_last' (mh <= max(k1, mp)) by only 0.003-0.02, so only T 0.75 m fits (R 2.44 m) and the
+   far half breaks 34.5 deg. With node slope 0 it had fit at T 2.75 m, 0.0005 inside the cap.
 
 8. **Open interval clipped at an at-grade chain stop (accepted for R6).** At 4 landings the needed open interval ends
    at an at-grade stop node, 0.15-0.40 m short. Rule: carry the interval across the stop node onto the primary's
