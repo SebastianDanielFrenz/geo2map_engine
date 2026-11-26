@@ -978,6 +978,14 @@ Evolution of the entry, not a new product:
    the corner. The census summary should count them as their own quantity (GSUM, next to landing_arc.fork/merge), so
    that a later change of the floor radius or the deviation bound shows up in that number.
 
+8. **Open interval clipped at an at-grade chain stop (accepted for R6).** At 4 landings the needed open interval ends
+   at an at-grade stop node, 0.15-0.40 m short. Rule: carry the interval across the stop node onto the primary's
+   continuation, only up to the clipped remainder. Two conditions:
+   - the continuation is the same way through the node, or the single arm deflecting less than the shared_min_cos bound;
+   - no other arm at the stop node leaves on the facing side (the junction surface owns a facing-side mouth).
+   The decision reads only the stop node's arms, so it is tile-invariant; the carried part goes into the continuation
+   way's own list. Expected: 3 of the 4 nodes gain, 3158544185 stays clipped (a tertiary leaves on the facing side).
+
 ## 3. What stays, what goes
 
 Stays: road graph, reference fitting, profiles / completion / DEM, bridges, tunnels, underpasses, structures, the
