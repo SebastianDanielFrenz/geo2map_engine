@@ -1642,8 +1642,25 @@ struct LaneProfileSolver::Impl {
         // overlap part's node slope is the target's slope there: the linked lane's heading in the secondary's frame,
         // v' = sigma tan(angle from the secondary's walk tangent to the lane, positive to the walk-left), several linked lanes their
         // mean direction, less the d_p part's built node slope; c(0) unchanged. When a linked lane cannot be read, the target's data
-        // slope on the first two fine samples after the node. Not lane-linked: 0 as before (rule3_decay ends are not landings)
+        // slope on the first two fine samples after the node. ROADS ruling 3 as amended 2026-11-26 (item 4): at an end that is
+        // not lane-linked the overlap part's node slope is that same target data slope (it was 0, so the centre left the node
+        // parallel to the secondary's reference and the first data knot carried the whole heading difference)
         double o_slope0 = 0.0;
+        const double p_node = Fp.knots.empty() ? 0.0 : Fp.knots.front().d_m;
+        const auto target_data_slope = [&]() {
+            std::size_t j1 = 0, j2 = 0;
+            for (std::size_t j = 1; j < fx.size() && fx[j] <= d1 + 1e-9; ++j) {
+                if (j1 == 0) j1 = j;
+                else { j2 = j; break; }
+            }
+            if (j2 > 0) return (fo[j2] + fp[j2] - fo[j1] - fp[j1]) / (fx[j2] - fx[j1]) - p_node;
+            if (j1 > 0) return (fo[j1] + fp[j1] - fo[0] - fp[0]) / fx[j1] - p_node;
+            return 0.0;
+        };
+        if (!out.node_target && rules.landing_free_node_data_slope) {
+            o_slope0 = target_data_slope();
+            out.node_slope_source = 3;
+        }
         if (out.node_target && rules.landing_node_data_slope) {
             double mx = 0, my = 0;
             bool ok = node_frame && !partners.empty();
@@ -1656,18 +1673,11 @@ struct LaneProfileSolver::Impl {
             }
             const double ux = wl * node_cs, uy = wl * node_sn;   // walk tangent
             const double along = ux * mx + uy * my, left = -uy * mx + ux * my;
-            const double p_node = Fp.knots.empty() ? 0.0 : Fp.knots.front().d_m;
             if (ok && along > 0.0) {
                 o_slope0 = sigma * left / along - p_node;
                 out.node_slope_source = 1;
             } else {
-                std::size_t j1 = 0, j2 = 0;
-                for (std::size_t j = 1; j < fx.size() && fx[j] <= d1 + 1e-9; ++j) {
-                    if (j1 == 0) j1 = j;
-                    else { j2 = j; break; }
-                }
-                if (j2 > 0) o_slope0 = (fo[j2] + fp[j2] - fo[j1] - fp[j1]) / (fx[j2] - fx[j1]) - p_node;
-                else if (j1 > 0) o_slope0 = (fo[j1] + fp[j1] - fo[0] - fp[0]) / fx[j1] - p_node;
+                o_slope0 = target_data_slope();
                 out.node_slope_source = 2;
             }
         }

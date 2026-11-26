@@ -1876,3 +1876,33 @@ TEST_CASE("B lane profile: rule 4 restores the plain corner of an arc part befor
     CHECK(tight.offset[0].arc_plain.empty());
     CHECK(tight.offset == ref.offset);
 }
+
+// ROADS ruling 3 as amended 2026-11-26 (item 4): a fork 2 -> 2 whose single-lane branch takes no lane of the primary (the lane count
+// does not drop, so the end is not lane-linked). The overlap part's node slope is the target's data secant at the node (the same data
+// knots as source 2 at a lane-linked end), so the centre leaves the node along the data; with node slope 0 it leaves parallel to the
+// branch's reference and the first data knot carries the whole heading difference (11.31 deg here).
+// Recorded sabotage SA53: o_slope0 = 0 at the free end (source 3 still set) gives brk_node 11.31 deg and the brk_node CHECK fails.
+TEST_CASE("B lane profile: a free node end leaves along the target's data slope (ROADS ruling 3 amended, item 4)", "[layer][lane_profile][roads]") {
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {40, -8}}, {4, {400, -150}}},
+        {way(11, {1, 2}, oneway(2)), way(10, {2, 3}, oneway(2)), way(12, {2, 5, 4}, oneway(1, "trunk_link"))});
+    const auto rules = builtin_lane_profile_rules_de();
+    const auto s = solve_with(g, 12, rules);
+    REQUIRE(s);
+    const auto* n = note_of(s->cp, 2, 12);
+    REQUIRE(n);
+    CAPTURE(n->node_slope_source, n->node_slope, n->node_slope_want, n->brk_node_deg, n->brk_deg, n->brk_at_m, profile_fallback_name(s->cp.fallback));
+    CHECK(s->cp.fallback == ProfileFallback::None);
+    CHECK(n->node_slope_source == 3);
+    CHECK(n->h0_deg < 0.0);                                       // not lane-linked: h0 is not measured
+    CHECK(std::abs(n->node_slope - n->node_slope_want) < 1e-8);   // the slope is stored truncated to 1e-9
+    CHECK(n->brk_node_deg < 1.0);
+    auto old = rules;
+    old.landing_free_node_data_slope = false;
+    const auto so = solve_with(g, 12, old);
+    REQUIRE(so);
+    const auto* no = note_of(so->cp, 2, 12);
+    REQUIRE(no);
+    CAPTURE(no->brk_node_deg);
+    CHECK(no->node_slope_source == 0);
+    CHECK(no->brk_node_deg > 10.0);   // control: node slope 0 puts the heading difference into the first data knot
+}

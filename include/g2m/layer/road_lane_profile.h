@@ -70,6 +70,9 @@ struct LaneProfileRules {
     double landing_node_heading_tol_deg = 0;
     // census A/B only (no rules-file key): false restores the node slope 0 of the overlap part at a lane-linked landing end (pre-B)
     bool landing_node_data_slope = true;
+    // census A/B only (no rules-file key): false restores the node slope 0 of the overlap part at an end that is not lane-linked
+    // (before ROADS ruling 3 as amended 2026-11-26, item 4)
+    bool landing_free_node_data_slope = true;
     // ROADS ruling B (2026-11-26), the d_last' end of a rule-3 landing: the corner between the data stretch and the ramp-out is
     // replaced by an arc tangent to both legs (two-sided), the largest radius that fits, at least landing_arc_floor_radius_m (the
     // 7a470b0 floor), deviating only away from the primary and by at most min(landing_arc_dev_mm_per_deg x the corner's break
@@ -349,7 +352,8 @@ struct ComponentProfile {
         // (h0_deg -1: not lane-linked or not measured); node_slope the overlap part's node slope as built
         double brk_node_deg = 0, brk_far_deg = 0, h0_deg = -1, node_slope = 0;
         // node_slope_want: the slope asked of the Hermite (before its sign / 3 x secant limits); source 1 the linked lane's heading,
-        // 2 the target's data slope (a linked lane unreadable), 0 not lane-linked
+        // 2 the target's data slope (a linked lane unreadable), 3 the target's data slope at an end that is not lane-linked
+        // (ruling 3 amended 2026-11-26), 0 node slope 0 (the census flag --landing-free-node-zero)
         double node_slope_want = 0; int node_slope_source = 0;
         // census only (ROADS ruling B, the d_last' arc): status 0 no corner (no located data end or no ramp-out), 1 break at most
         // join_floor_break_deg kept, 2 arc built, 3 kept: room too short for the floor radius, 4 kept: no arc within the deviation

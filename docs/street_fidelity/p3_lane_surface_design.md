@@ -355,8 +355,9 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    when they have the same sign, else 0; per segment both slopes are limited to [0, 3] x the secant (the box inside
    the monotonicity region), so no segment overshoots its knot values - an overshoot would be an I1/I5 failure by
    construction (Catmull-Rom is rejected for that reason). End slopes: at the node the linked lane's own profile
-   slope (the primary facing edge's slope for the d_p part; for the overlap part 0 when free, and at a lane-linked end
-   the target's data slope - ROADS ruling B below); at the last
+   slope (the primary facing edge's slope for the d_p part; for the overlap part the target's data slope at every end -
+   at a lane-linked end the linked lane's heading, ROADS ruling B below, and at a free end the target's data secant,
+   ruling 3 as amended by ROADS 2026-11-26; it was 0 there); at the last
    sample of the d_p part 0, at the overlap part's data end d_last' its own data slope (the secant of its last data
    segment). Closed form, + - * / and min only, slopes truncated toward zero to 1e-9, so the same knots give the
    same bits from any tile context.
@@ -388,6 +389,14 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    centre follows the lane. Census gate h0: |centre heading - linked lane heading| at the node <=
    `landing_node_heading_tol_deg` (1 deg, [assumed]). There is no node arc: a one-sided arc that starts at heading 0
    cannot rejoin a line through the node, and the data-slope start already removes the node break.
+   *Free node end (ruling 3 amended by ROADS 2026-11-26, item 4):* at an end that is not lane-linked the overlap part's
+   node slope is the target's data secant at the node, read from the same data knots as the lane-linked fallback (the
+   first two fine samples after the node, within d_last'), less the d_p part's built node slope; the Hermite's sign rule
+   and the 3 x secant box apply to it as to every end slope, and the d_last' arc and `arc_plain` are unchanged. With
+   slope 0 the centre left the node parallel to the secondary's reference at the lateral offset c(0), and the first
+   data knot carried the whole heading difference: of the region's landings over 20 deg, 121 had that break at the
+   node. Rejected: slope 0 plus a one-sided arc at the first corner (it cannot remove a heading difference at the node
+   and left the target data by up to 0.52 m inside the overlap stretch: 27 g1 failures). Measured on home-r1 (all 283 free ends): the node break median falls from 20.59 to 3.48 deg, over 20 deg from 148 to 4; landings over 20 deg from 187 to 72 (fork 36, merge 36). One landing newly passes 20 deg (far half 12.4 -> 34.5 deg): the steeper node slope turns the plain corner more, and the d_last' arc's beyond-d_last' slope cap then leaves only a tight T 0.75 m arc.
    *d_last' end:* the corner between the overlap part's data stretch and its ramp-out becomes a two-sided arc - the
    Hermite segment between two tangent points d_last' -/+ T, each carrying the plain curve's exact value and slope -
    of the largest radius R = T / tan(beta/2) that fits (beta: the turn of the centre's heading between the tangent

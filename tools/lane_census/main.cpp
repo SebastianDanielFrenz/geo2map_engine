@@ -139,7 +139,7 @@ LaneProfileRules g_profile_rules;
 bool g_profile_rules_set = false;
 // census A/B (ROADS ruling B): --landing-old-node solves the gates mode's landings with the pre-B node slope 0; --landings-only skips the
 // gates mode's tile loop (only the region solve's landing rows and gates are meaningful then)
-bool g_landing_old_node = false, g_landings_only = false, g_landing_no_arc = false;
+bool g_landing_old_node = false, g_landings_only = false, g_landing_no_arc = false, g_landing_free_node_zero = false;
 std::set<std::int64_t> g_dump_components;   // --dump-component: PK knot lines for these components
 std::vector<std::pair<std::int64_t, std::int64_t>> g_join_traces;
 // census (ROADS R3 evidence): --geom-out FILE writes the new (solved profile) and old (encoding-10 resolve) lane boundaries of every
@@ -380,7 +380,8 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
     const SurfacePlanRules& sr = builtin_surface_plan_rules_de();
     LaneProfileRules pr = g_profile_rules_set ? g_profile_rules : builtin_lane_profile_rules_de();   // outlives the solver
     // the before/after flags of ruling B apply here too (the sheets' --geom-out runs this path)
-    if (g_landing_old_node) { pr.landing_node_data_slope = false; pr.landing_arc = false; }
+    if (g_landing_old_node) { pr.landing_node_data_slope = false; pr.landing_arc = false; pr.landing_free_node_data_slope = false; }
+    if (g_landing_free_node_zero) pr.landing_free_node_data_slope = false;
     if (g_landing_no_arc) pr.landing_arc = false;
     const auto plan = plan_road_surfaces(*builder, rr, lg, sr);
     std::fprintf(stderr, "graph: %zu nodes, %zu ways, %zu components\n", merged->nodes.size(), merged->ways.size(), plan.components.size());
@@ -1920,7 +1921,11 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                     static_cast<long long>(way_at), deep, deep ? " STOP: more than a coverage-edge fringe" : "");
     }
     LaneProfileRules solver_profile_rules = builtin_lane_profile_rules_de();   // outlives the solver (held by reference)
-    if (g_landing_old_node) { solver_profile_rules.landing_node_data_slope = false; solver_profile_rules.landing_arc = false; }
+    if (g_landing_old_node) {
+        solver_profile_rules.landing_node_data_slope = false; solver_profile_rules.landing_arc = false;
+        solver_profile_rules.landing_free_node_data_slope = false;
+    }
+    if (g_landing_free_node_zero) solver_profile_rules.landing_free_node_data_slope = false;
     if (g_landing_no_arc) solver_profile_rules.landing_arc = false;
     const LaneProfileSolver solver(*builder, rr, builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(), solver_profile_rules, plan);
     const LaneSurfaceLimits& L = lane_rules.surface_limits();
@@ -2845,6 +2850,7 @@ int main(int argc, char** argv) {
         else if (a == "--profiles") profiles = true;
         else if (a == "--markings") g_markings = true;
         else if (a == "--landing-old-node") g_landing_old_node = true;
+        else if (a == "--landing-free-node-zero") g_landing_free_node_zero = true;
         else if (a == "--landings-only") g_landings_only = true;
         else if (a == "--landing-no-arc") g_landing_no_arc = true;
         else if (a == "--frame") g_frame = true;
