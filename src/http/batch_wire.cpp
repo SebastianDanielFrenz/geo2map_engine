@@ -60,6 +60,24 @@ std::string batch_target(std::string_view base_path, const BatchRequest& request
     return t;
 }
 
+std::vector<BatchRequest> split_batch_request(std::string_view base_path, const BatchRequest& request, std::size_t max_keys) {
+    std::vector<BatchRequest> parts;
+    if (max_keys == 0) max_keys = 1;
+    const std::size_t fixed = batch_target(base_path, BatchRequest{request.rid, {}}).size();
+    std::size_t length = 0;
+    for (const BatchItem& it : request.items) {
+        // "?" or "&", "t=", layer, "/", tile key, and "@" + 64 hex with an ETag: exactly what batch_target appends
+        const std::size_t item_len = 3 + it.layer.size() + 1 + to_string(it.key).size() + (it.if_none_match ? 65 : 0);
+        if (parts.empty() || parts.back().items.size() >= max_keys || fixed + length + item_len > kMaxBatchTargetLength) {
+            parts.push_back(BatchRequest{request.rid, {}});
+            length = 0;
+        }
+        parts.back().items.push_back(it);
+        length += item_len;
+    }
+    return parts;
+}
+
 Result<BatchRequest> parse_batch_target(std::string_view base_path, std::string_view method, std::string_view target,
                                         std::size_t max_keys) {
     const auto bad = [](std::string why) { return make_error(ErrorCode::Malformed, "tile batch: " + std::move(why)); };

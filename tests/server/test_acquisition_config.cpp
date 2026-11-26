@@ -54,7 +54,8 @@ TEST_CASE("acquisition limits: the shipped file equals the documented defaults",
     CHECK(l.origin_store_cap_bytes == 100ll * 1024 * 1024 * 1024);
     CHECK(l.origin_inline_max_bytes == 65536);
     CHECK(l.acquisition_queue_max == 4096);
-    CHECK(l.tile_batch_max_keys == 64);
+    CHECK(l.tile_batch_max_keys == 64);   // [M] tools/batch_bench 2026-11-26, chosen for round trips
+    CHECK(l.tile_batch_max_response_bytes == 8388608);
     CHECK(l.on_remote_changed == OnRemoteChanged::Freeze);
     CHECK(l.user_agent == "geo2map/0.1");
     CHECK(l.user_agent_contact.empty());
@@ -152,6 +153,7 @@ TEST_CASE("acquisition limits: wrong types and out-of-range values are rejected 
     expect_rejected([](json& j) { j["global"]["acquisition_queue_max"] = 0; }, "global.acquisition_queue_max out of range");
     expect_rejected([](json& j) { j["global"]["tile_batch_max_keys"] = 0; }, "global.tile_batch_max_keys out of range");
     expect_rejected([](json& j) { j["global"]["tile_batch_max_keys"] = 4097; }, "global.tile_batch_max_keys out of range");
+    expect_rejected([](json& j) { j["global"]["tile_batch_max_response_bytes"] = 1000; }, "global.tile_batch_max_response_bytes out of range");
     expect_rejected([](json& j) { j["global"]["origin_store_cap_bytes"] = true; }, "global.origin_store_cap_bytes must be an integer");
     expect_rejected([](json& j) { j["pmtiles"]["max_root_bytes"] = 16258; }, "pmtiles.max_root_bytes out of range");
     expect_rejected([](json& j) { j["pmtiles"]["max_leaf_depth"] = 9; }, "pmtiles.max_leaf_depth out of range");

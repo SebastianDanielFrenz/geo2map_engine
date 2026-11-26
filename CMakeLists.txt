@@ -259,6 +259,8 @@ if(G2M_BUILD_IMPORT)
   if(G2M_BUILD_APPS AND G2M_BUILD_HTTP)
     add_subdirectory(tools/acquire_smoke)
   endif()
+  # Manual batch-size bench (docs/pipeline/acquisition.md "Batch size measurement"; Windows only, never in CTest/CI).
+  # Added at the end of the G2M_BUILD_IMPORT block (it needs g2m_import), see below.
 
   # G1c I2: the importer support library (region resolution, tile-write seam)
   # and its CLI, apps/g2m_tiler.
@@ -270,6 +272,9 @@ if(G2M_BUILD_IMPORT)
   add_subdirectory(tools/osm_tag_probe)
   # Terrain migration phase 7a: structure classification census (tools/structure_census).
   add_subdirectory(tools/structure_census)
+  if(WIN32 AND G2M_BUILD_APPS AND G2M_BUILD_HTTP)
+    add_subdirectory(tools/batch_bench)
+  endif()
 endif()
 
 if(G2M_BUILD_TESTS)
