@@ -547,7 +547,9 @@ NodeLaneGraph match_node_lanes(const RoadReferenceBuilder& builder, std::int64_t
         for (const int b : outs) for (const auto& l : arms[static_cast<std::size_t>(b)].out) f.out.push_back(l);
         f.ref_terms = ins.size() > 1 || outs.size() > 1;
         f.allowed.assign(arms.size(), 0);
-        if (outs.size() > 1) {
+        // A node every arm only leaves (no in lane, k >= 2 out arms) has no source direction and no fork tokens: its flow is out lanes only
+        // (all Begin, kLgOneSideEmpty), like a node every arm only enters.
+        if (outs.size() > 1 && !ins.empty()) {
             // Turn tokens at a fork: through = the straightest out arm and every out arm deflected by at most turn_through_max_deg (a
             // tagged through lane may follow a branch that bends more than a straighter one), the left family = arms left of the
             // straightest or the leftmost arm, the right family = arms right of it or the rightmost arm.

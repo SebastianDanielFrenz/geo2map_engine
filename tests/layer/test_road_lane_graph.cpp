@@ -482,3 +482,17 @@ TEST_CASE("L9 lane graph: independent of the arm order and of way reversal", "[l
         CHECK(lane_graph_class_name(fwd) == lane_graph_class_name(rev));
     }
 }
+
+TEST_CASE("L13 lane graph: a node that three one-way arms only leave (or only enter) gives Begin (End) lanes, no fork tokens (Hessen bake crash)", "[layer][lane_graph][roads]") {
+    // Hessen trial bake: a node of three one-way ways that all start there read the fork tokens of an in arm that does not exist.
+    for (const bool leave : {true, false}) {
+        const auto g = leave ? graph_of({{1, {-200, 50}}, {2, {0, 0}}, {3, {200, 0}}, {4, {0, -200}}},
+                                         {way(10, {2, 1}, oneway(1)), way(11, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1))})
+                             : graph_of({{1, {-200, 50}}, {2, {0, 0}}, {3, {200, 0}}, {4, {0, -200}}},
+                                         {way(10, {1, 2}, oneway(1)), way(11, {3, 2}, oneway(2)), way(12, {4, 2}, oneway(1))});
+        const auto r = match(g, 2);
+        CHECK((r.flags & kLgOneSideEmpty) != 0);
+        CHECK(r.links.size() == 4);
+        CHECK(count(r, leave ? LaneLinkKind::Begin : LaneLinkKind::End) == 4);
+    }
+}
