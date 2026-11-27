@@ -1096,6 +1096,26 @@ g3c call the builder with lane surfaces off). Two goldens now pin both paths ove
 switch-off path (encoding 10), new G3xs11 the default (encoding 11, the real `RoadGeomDeriver{}` through the server
 protocol, which also checks that the switch-off deriver gives G3xs's builder bytes).
 
+R6 bake (ROADS ruling, 2026-11-27): the first full home bake with the default failed 8 halo tiles. Two causes, both fixed:
+- Dependency union: the lane-surface ring walk (`closure_dependencies`, `derive_road_geom.cpp`) is not monotone: a later round
+  runs on a grown context and can name fewer tiles than an earlier one. The server keeps every input it was ever told about, so
+  returning the last round's set made the deriver's own count check fail ("incomplete dependency set", 6 tiles). The closure now
+  returns the union of every round. Tile bytes elsewhere do not move: a tile whose rounds never shrank gets the same set.
+- Format limits as a fallback: two tiles failed "roads.geom section 9: gore polygon" (514 and 714 vertices over the 512 limit,
+  long legitimate secondary gores). Every section-9 limit (`LaneSurfaceLimits`: parts, knots, knot values, open intervals and
+  their nodes, boundaries, runs, gore points and width, record components) is now checked in `solve_lane_surfaces` per solved
+  component (`lane_surface_over_limit`) before encoding. A component over any limit is served through the existing single
+  fallback (kind 0, encoding 10's ribbons) with the new reason `ProfileFallback::OverLimit` (`over_limit` in the census fallback
+  table). The check reads only the component's own whole-way data as an upper bound of every entry's record (an entry keeps a
+  subset of the parts, knots, open intervals and runs; `keep_join_ramps` adds at most one part per free end and band and one
+  offset part per open interval), so every tile that serves the component decides alike; a way in two solved components sums
+  both components' parts and runs. Leaving a component out changes the shared gore / open lists of its neighbours, so the check
+  repeats until the over set stops growing. No encoder limit can fail a tile any more. `max_gore_points` is 2048 (was 512,
+  [assumed]: 1 m sampling covers gores up to about 1 km; the home-box maximum is 714). Rejected: a per-tile fallback decided at
+  encode time (tile-variant: two tiles serving one component could disagree). Test SV6 in `test_road_lane_serving.cpp` shrinks
+  each limit in turn: the component falls back, the tile builds, encodes and validates against the shrunk limits; sabotage SB2
+  (the check always passes) fails it.
+
 Open R6 residuals (accepted for the default switch, each listed with its census quantity):
 - Item 10: 231 symmetric d_last' arcs put the centre more than `frame_corridor_m` off the reference in [d_last',
   d_last' + T] (deviation tolerance vs corridor, not decided).

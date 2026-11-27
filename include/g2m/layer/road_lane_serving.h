@@ -20,6 +20,7 @@
 #include "g2m/layer/road_surface_plan.h"
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace g2m {
@@ -119,7 +120,18 @@ void apply_open_extensions(SurfacePlan& plan, std::span<const ServedLaneSurfaces
 // ROADS C2 ruling (2026-11-26): every solved component's own gore and counted open stretches (ComponentMarkings::gore_stretches,
 // open_stretches), merged and sorted - the per-way lists each component's markings read (LaneProfileSolver::markings `shared`).
 // The census calls it too.
-WayEdgeStretches way_edge_stretches(const LaneProfileSolver& solver, const MergedProfiles& mp, const MarkingTable& table);
+// `skip` (indexed like mp.components, empty = none): components left out, as a fallback component is (the OverLimit components of
+// solve_lane_surfaces).
+WayEdgeStretches way_edge_stretches(const LaneProfileSolver& solver, const MergedProfiles& mp, const MarkingTable& table,
+                                    std::span<const char> skip = {});
+
+// ROADS R6 bake ruling (2026-11-27): whether a solved component's section-9 data can exceed a format limit in any record or gore of
+// any tile that serves it. Read from the component's own whole-way data (markings `mk`, open intervals with its junction nodes
+// `closed`) as an upper bound of every entry's record: an entry keeps a subset of the whole way's parts, knots, open intervals and
+// runs; keep_join_ramps adds at most one part per free end and band, and one offset part per open interval. Returns the first
+// limit it exceeds ("" when none). solve_lane_surfaces serves such a component as a fallback (ProfileFallback::OverLimit).
+std::string lane_surface_over_limit(const LaneProfileSolver& solver, const ComponentProfile& cp, const ComponentMarkings& mk,
+                                    const std::vector<std::int64_t>& closed, const LaneSurfaceLimits& limits);
 
 Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneSurfaceRules& rules = {},
                                                std::span<const TileKey> absent_graph_tiles = {});

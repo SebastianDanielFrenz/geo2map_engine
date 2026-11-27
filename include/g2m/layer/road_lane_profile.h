@@ -193,7 +193,11 @@ struct WayProfile {
 // Rule 4: a way's length budget over its anchored parts (see road_lane_profile.cpp). False: fallback `length`. Exposed for tests.
 bool apply_length_budget(WayProfile& p);
 
-enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11, Length = 12, Mesh = 13, NoseOutsideComponent = 14 };
+enum class ProfileFallback : std::uint8_t { None = 0, Plan = 1, Geometry = 2, I1 = 3, I2 = 4, I3 = 5, I4 = 6, I5 = 7, Rate = 8, Knots = 9, Angle = 10, Shear = 11, Length = 12, Mesh = 13, NoseOutsideComponent = 14,
+                                       // ROADS R6 bake ruling (2026-11-27): the component's section-9 data exceeds a format limit
+                                       // (LaneSurfaceLimits); decided in solve_lane_surfaces from the component's own data, so the
+                                       // same in every tile that serves it
+                                       OverLimit = 15 };
 const char* profile_fallback_name(ProfileFallback f);
 // Which of its three sources made a component fallback `plan` (R6 list, ROADS 2026-11-26). Not serialized: the served tile keeps
 // ProfileFallback::Plan alone, so tile bytes do not depend on it. SurfacePlan: the surface plan already declined the component

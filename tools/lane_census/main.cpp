@@ -2765,6 +2765,9 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
 // and elev.base inputs read from it. Reported per box: the adding passes (a closure round that names a new graph tile costs one pass,
 // so every closure's rounds are at most the passes), the input count (kMaxInputHashes), the input bytes (kMaxBodyRawSize, the
 // deriver's budget), the roads.graph tiles pulled, and the largest OverExtent component of the region plan (the ring stops there).
+// ROADS R6 bake ruling (2026-11-27): after the discovery loop each tile is derived from exactly those inputs (elev.base with its
+// body), so a derive failure the replay cannot see (the dependency count check, a section-9 encode limit) is counted: one HFAIL line
+// per failing tile and GSUM headroom_derive_errors.
 constexpr int kClosureRounds = 256;   // = kRoadClosureMaxRounds (src/layer/derive_road_geom.cpp); de.json at R6
 int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const TileKey& k1) {
     using Clock = std::chrono::steady_clock;
@@ -2826,7 +2829,7 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
         std::lock_guard lock(mu);
         return cache.emplace(ref, c).first->second;
     };
-    struct Row { std::size_t passes = 0, inputs = 0, graph = 0; std::uint64_t bytes = 0; bool stage_cap = false; std::string error; };
+    struct Row { std::size_t passes = 0, inputs = 0, graph = 0; std::uint64_t bytes = 0; bool stage_cap = false; std::string error, derive_error; };
     std::vector<TileKey> keys;
     for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
         for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) { TileKey key = k0; key.x = tx; key.y = ty; keys.push_back(key); }
@@ -2859,6 +2862,23 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
                 if (added) ++row.passes;
             }
             row.stage_cap = added;   // the last allowed stage still named new tiles: the served derive would fail
+            if (row.error.empty() && !row.stage_cap) {
+                std::vector<InputTile> inputs;
+                for (const auto& h : held) {
+                    InputTile x = *h;
+                    if (x.ref.layer != kRoadGraphLayer && x.header) {   // the cache holds elev.base headers only: read the body here
+                        auto tile = store.get({scope, x.ref.layer, x.ref.key});
+                        if (!tile) { row.derive_error = tile.error().message; break; }
+                        if (*tile) { x.header = std::move((*tile)->header); x.body = std::move((*tile)->body); }
+                    }
+                    inputs.push_back(std::move(x));
+                }
+                if (row.derive_error.empty()) {
+                    std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) { return a.ref < b.ref; });
+                    const auto derived = deriver.derive({keys[i], 0, inputs});
+                    if (!derived) row.derive_error = derived.error().message;
+                }
+            }
             row.inputs = held.size();
             for (const auto& h : held) {
                 if (h->header) row.bytes += h->header->body_size;
@@ -2870,13 +2890,17 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
     const unsigned n = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
     for (unsigned k = 0; k < n; ++k) pool.emplace_back(work);
     for (auto& th : pool) th.join();
-    Row mx; std::size_t errors = 0, capped = 0, half = 0, considered = 0;
+    Row mx; std::size_t errors = 0, capped = 0, half = 0, considered = 0, derive_errors = 0;
     std::size_t at_passes = 0, at_inputs = 0, at_bytes = 0, at_graph = 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto& r = rows[i];
         if (!r.error.empty()) { if (r.error != "no graph tile") { ++errors; if (errors <= 5) std::fprintf(stderr, "tile %d/%d: %s\n", keys[i].x, keys[i].y, r.error.c_str()); } continue; }
         ++considered;
         if (r.stage_cap) ++capped;
+        if (!r.derive_error.empty()) {
+            ++derive_errors;
+            std::printf("HFAIL %d/%d \"%s\"\n", keys[i].x, keys[i].y, r.derive_error.c_str());
+        }
         if (r.passes > mx.passes) { mx.passes = r.passes; at_passes = i; }
         if (r.inputs > mx.inputs) { mx.inputs = r.inputs; at_inputs = i; }
         if (r.bytes > mx.bytes) { mx.bytes = r.bytes; at_bytes = i; }
@@ -2886,6 +2910,7 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
     }
     const auto at = [&](std::size_t i) { return std::to_string(keys[i].x) + "/" + std::to_string(keys[i].y); };
     std::printf("GSUM headroom_tiles %zu errors %zu stage_cap_hits %zu over_half_a_cap %zu\n", considered, errors, capped, half);
+    std::printf("GSUM headroom_derive_errors %zu\n", derive_errors);
     std::printf("GSUM headroom_adding_passes_max %zu (tile %s; cap %zu discovery stages; every closure's rounds <= passes, cap %d rounds)\n",
                 mx.passes, at(at_passes).c_str(), max_stages, kClosureRounds);
     std::printf("GSUM headroom_inputs_max %zu (tile %s; cap %zu)\n", mx.inputs, at(at_inputs).c_str(), kMaxInputHashes);

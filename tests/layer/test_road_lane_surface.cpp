@@ -240,7 +240,7 @@ TEST_CASE("LS6 every format bound and quantisation step comes from the limits da
     const auto& L = builtin_lane_surface_limits_de();
     CHECK(L.max_knots == 128);
     CHECK(L.max_parts == 64); CHECK(L.max_open == 64); CHECK(L.max_open_nodes == 16); CHECK(L.max_boundaries == 64);
-    CHECK(L.max_runs == 1024); CHECK(L.max_gore_points == 512); CHECK(L.max_record_components == 2);
+    CHECK(L.max_runs == 1024); CHECK(L.max_gore_points == 2048); CHECK(L.max_record_components == 2);
     CHECK(L.max_value_mm == 100000); CHECK(L.max_length_mm == 100000000);
     CHECK(L.station_step_mm == 1); CHECK(L.value_step_mm == 1); CHECK(L.slope_step_nm_per_m == 1);
 

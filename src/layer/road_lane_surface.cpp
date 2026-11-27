@@ -107,7 +107,7 @@ Result<void> validate_lane_surface_section(const LaneSurfaceSection& section, st
     if (section.entries.size() != shapes.size()) return bad("entry count");
     for (std::size_t c = 0; c < section.components.size(); ++c) {
         const auto f = static_cast<unsigned>(section.components[c].fallback);
-        if (f > static_cast<unsigned>(ProfileFallback::NoseOutsideComponent)) return bad("component fallback");
+        if (f > static_cast<unsigned>(ProfileFallback::OverLimit)) return bad("component fallback");
         if (c > 0 && section.components[c].id <= section.components[c - 1].id) return bad("component order");
     }
     for (std::size_t e = 0; e < shapes.size(); ++e) {
@@ -214,7 +214,7 @@ Result<LaneSurfaceSection> decode_lane_surface_section(std::span<const std::uint
     std::int64_t last = 0;
     for (std::uint64_t i = 0; i < comps; ++i) {
         LaneComponentRecord c; c.id = last + r.svarint(); last = c.id;
-        const auto f = r.u8(); if (!r.ok() || f > static_cast<unsigned>(ProfileFallback::NoseOutsideComponent)) return bad("component fallback");
+        const auto f = r.u8(); if (!r.ok() || f > static_cast<unsigned>(ProfileFallback::OverLimit)) return bad("component fallback");
         c.fallback = static_cast<ProfileFallback>(f); s.components.push_back(c);
     }
     const auto entries = r.varint(); if (!r.ok() || entries != shapes.size()) return bad("entry count");
