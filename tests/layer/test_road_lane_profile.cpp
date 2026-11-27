@@ -2057,3 +2057,59 @@ TEST_CASE("B lane profile: an overlap closing before the first nose_step_m sampl
         CHECK(na->g1_dev_m == nb->g1_dev_m);
     }
 }
+
+// ROADS R6 item 10 ruling B: two tertiary forks whose symmetric d_last' arc uses its tolerance to the full and so takes the centre
+// past frame_corridor_m beyond d_last' where the plain corner is inside it. In the first the corridor-limited symmetric arc
+// (T 4.25 -> 1.75 m) keeps its 2 m break at or below landing_corridor_break_max_deg and replaces it; in the second the
+// corridor-limited arc (T 1.25 m, break 19.2 deg) would exceed the key, so the arc stays as it was. With the key at 0 both forks
+// keep their arcs.
+// Recorded sabotage SA57: the break gate ignored (every corridor-limited arc taken) - the second fork takes the T 1.25 m arc, its
+// break rises to 19.16 deg and the "unchanged" and "at most the key" CHECKs fail.
+TEST_CASE("B lane profile: a symmetric d_last' arc is limited to the frame corridor when its break stays low (ROADS R6 item 10)", "[layer][lane_profile][roads]") {
+    const auto fork = [](int x5, int y5) {
+        return graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {x5, y5}}, {4, {400, -150}}},
+            {way(11, {1, 2}, oneway(2)), way(10, {2, 3}, oneway(1)), way(12, {2, 5, 4}, oneway(1, "tertiary"))});
+    };
+    const auto rules = builtin_lane_profile_rules_de();
+    REQUIRE(rules.landing_corridor_break_max_deg == 10.0);
+    auto off = rules;
+    off.landing_corridor_break_max_deg = 0.0;
+    auto any = rules;
+    any.landing_corridor_break_max_deg = 45.0;
+    const auto note = [](const RoadGraph& g, const LaneProfileRules& r) {
+        const auto s = solve_with(g, 12, r);
+        REQUIRE(s);
+        const auto* n = note_of(s->cp, 2, 12);
+        REQUIRE(n);
+        return *n;
+    };
+    {   // applied: the corridor-limited arc's break stays within the key
+        const auto g = fork(30, -10);
+        const auto a = note(g, off), b = note(g, rules);
+        CAPTURE(a.arc_t_m, a.arc_r_m, a.brk_deg, b.arc_t_m, b.arc_r_m, b.brk_deg);
+        REQUIRE(a.arc_status == 2);
+        REQUIRE(b.arc_status == 2);
+        const double d1 = a.arc_lo_m + a.arc_t_m;
+        CHECK(b.arc_t_m < a.arc_t_m - 1.0);
+        CHECK(std::abs(b.arc_lo_m - (d1 - b.arc_t_m)) < 1e-9);   // still symmetric about d_last'
+        CHECK(std::abs(b.arc_hi_m - (d1 + b.arc_t_m)) < 1e-9);
+        CHECK(b.arc_r_m < a.arc_r_m);
+        CHECK(b.arc_r_m >= rules.landing_arc_floor_radius_m);
+        CHECK(b.arc_dev_m <= b.arc_tol_m + 1e-12);
+        CHECK(b.brk_deg <= rules.landing_corridor_break_max_deg);
+        CHECK(b.brk_deg > a.brk_deg);                             // the price: a tighter arc
+    }
+    {   // kept: the corridor-limited arc would break above the key
+        const auto g = fork(20, -10);
+        const auto a = note(g, off), b = note(g, rules), c = note(g, any);
+        CAPTURE(a.arc_t_m, a.brk_deg, b.arc_t_m, b.brk_deg, c.arc_t_m, c.brk_deg);
+        REQUIRE(a.arc_status == 2);
+        CHECK(b.arc_t_m == a.arc_t_m);
+        CHECK(b.arc_lo_m == a.arc_lo_m);
+        CHECK(b.arc_hi_m == a.arc_hi_m);
+        CHECK(b.brk_deg == a.brk_deg);
+        CHECK(b.brk_deg <= rules.landing_corridor_break_max_deg);
+        CHECK(c.arc_t_m < a.arc_t_m);                             // the gate's own effect: a 45 deg key takes the corridor arc
+        CHECK(c.brk_deg > rules.landing_corridor_break_max_deg);
+    }
+}

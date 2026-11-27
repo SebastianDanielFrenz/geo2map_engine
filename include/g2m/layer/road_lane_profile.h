@@ -92,6 +92,11 @@ struct LaneProfileRules {
     // free length and short of its next junction node, and - ruling (i) - the centre inside frame_corridor_m beyond d_last'
     // wherever the plain corner is inside it); the largest radius (Ta + Tb) / 2 / tan(beta / 2) wins, else the symmetric arc stays
     double landing_arc_lengthen_below_t_m = 0;
+    // ROADS R6 item 10 (ruling B, 2026-11-27): a symmetric d_last' arc is limited to frame_corridor_m (the centre inside it beyond
+    // d_last' wherever the plain corner is inside it, as ruling (i)) only when that corridor-limited arc's largest 2 m heading break
+    // over every 2 m window touching today's arc or the new one (0.25 m grid from station 0) stays at or below this many degrees; else, or with no arc inside the corridor, the arc stays.
+    // 0 = off
+    double landing_corridor_break_max_deg = 0;
     // test / census A/B only (no rules-file key): false drops the corridor condition of the lengthened arc (before ruling (i))
     bool landing_arc_lengthen_corridor = true;
     // census A/B only (no rules-file key): false keeps the d_last' corner as built before ruling B
