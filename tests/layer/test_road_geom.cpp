@@ -233,3 +233,29 @@ TEST_CASE("Dependency caps share one error: LimitExceeded with the cap marker", 
     CHECK_FALSE(is_dependency_cap_error(make_error(ErrorCode::InvalidArgument, e.message)));   // the code is part of the identity
     CHECK_FALSE(is_dependency_cap_error(make_error(ErrorCode::LimitExceeded, "roads.geom: input byte budget")));
 }
+TEST_CASE("roads.geom dependency closure keeps every tile an earlier round named (R6 bake)", "[layer][road_geom]") {
+    // ROADS R6 bake, 2026-11-27: six home tiles failed "incomplete dependency set" - the lane ring's second round, over a larger
+    // context, named one roads.graph tile fewer than the first, which the server had already resolved. Here round 1 names A and
+    // B, every later round only A. Sabotage SB1 (return the last round's refs): the result is {A} and the check below fails.
+    RoadGraphTile tile; tile.key = TileKey{zone, 2, 0, 0};
+    InputTileRef a{std::string(kRoadGraphLayer), TileKey{zone, 2, 1, 0}};
+    InputTileRef b{std::string(kRoadGraphLayer), TileKey{zone, 2, 2, 0}};
+    std::vector<InputTile> inputs(2); inputs[0].ref = a; inputs[1].ref = b;   // resolved, explicitly absent (no header)
+    int round = 0;
+    const auto step = [&](const RoadGraph&) -> Result<std::vector<InputTileRef>> {
+        return ++round == 1 ? std::vector<InputTileRef>{a, b} : std::vector<InputTileRef>{a};
+    };
+    bool complete = true;
+    const auto refs = road_dependency_closure_for_test(tile, inputs, {}, &complete, step);
+    REQUIRE(refs);
+    CHECK(complete);
+    CHECK(round == 2);
+    CHECK(*refs == std::vector<InputTileRef>{a, b});
+    // a tile not resolved yet: the closure asks for it and is incomplete
+    round = 0;
+    const std::vector<InputTile> only_a(inputs.begin(), inputs.begin() + 1);
+    const auto partial = road_dependency_closure_for_test(tile, only_a, {}, &complete, step);
+    REQUIRE(partial);
+    CHECK_FALSE(complete);
+    CHECK(*partial == std::vector<InputTileRef>{a, b});
+}

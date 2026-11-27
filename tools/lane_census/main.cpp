@@ -2069,6 +2069,9 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     using Key = std::tuple<std::int64_t, std::uint32_t, std::uint32_t>;
     Col all, inner;
     std::size_t roundtrip_bad = 0, tiles_missing = 0, encode_fail = 0, tile_messages = 0;
+    // ROADS R6 bake (2026-11-27): a tile served on one side only, or failing on both for a reason other than coverage, is named
+    // (GFAIL) and the on side's failures are a hard gate; before, tiles_missing_one_side only counted them
+    std::size_t on_failed = 0, off_failed = 0;
     std::map<Key, LaneSurfaceRecord> first_record;   // one way's record in every tile: the first one seen
     std::size_t record_checks = 0, record_mismatch = 0;
     std::set<Key> compared;                          // served vs solver once per (way, stretch)
@@ -2138,6 +2141,12 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
             const auto off = offs[i].value(), on = ons[i].value();
             if (!off || !on) {
                 if (bool(off) != bool(on)) ++tiles_missing;
+                const auto failed = [](auto& t, bool ok) { return !ok && t.message() != "outside coverage"; };
+                const bool fail_off = failed(offs[i], bool(off)), fail_on = failed(ons[i], bool(on));
+                if (fail_off) ++off_failed;
+                if (fail_on) ++on_failed;
+                if (fail_off || fail_on)
+                    std::printf("GFAIL %d/%d off \"%s\" on \"%s\"\n", tx, ty, off ? "ok" : offs[i].message().c_str(), on ? "ok" : ons[i].message().c_str());
                 if (tile_messages < 5)   // the first few reasons, so an empty release is not silent
                     std::fprintf(stderr, "tile %d/%d: off state %d \"%s\", on state %d \"%s\"\n", tx, ty, static_cast<int>(offs[i].state()),
                                  offs[i].message().c_str(), static_cast<int>(ons[i].state()), ons[i].message().c_str());
@@ -2478,6 +2487,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     cols("all", all);
     cols("inner", inner);
     std::printf("GSUM tiles_missing_one_side %zu\nGSUM encode_failures %zu\nGSUM roundtrip_mismatch_tiles %zu\n", tiles_missing, encode_fail, roundtrip_bad);
+    std::printf("GSUM tiles_failed off %zu on %zu\n", off_failed, on_failed);
     std::printf("GSUM record_cross_tile_checks %zu\nGSUM record_cross_tile_mismatch %zu\n", record_checks, record_mismatch);
     std::printf("GSUM region_solved_components %zu\nGSUM region_fallback_components %zu\nGSUM tile_fallback_components_seen %zu\n",
                 solved_components, fallback_components, tile_fallback_components.size());
@@ -2744,7 +2754,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     // hard gates (ROADS 2026-11-25): tile independence of the reference line, the free ends' dropped / kept / clipped rule
     const bool gates_ok = cross_diff == 0 && ref_inner_diff == 0 && inner_n_over == 0 && free_class_disagree == 0 && dropped_centre_diff == 0 && kept_surface_diff <= static_cast<double>(L.value_step_mm) &&
                           clipped_open_diff <= static_cast<double>(L.value_step_mm) && clipped_solved_diff == 0 && owned_piece_diff == 0 &&
-                          piece_disagree == 0 && clip_step_over == 0 && fallback_gate_ok && landing_gates_ok;
+                          piece_disagree == 0 && clip_step_over == 0 && fallback_gate_ok && landing_gates_ok && on_failed == 0;
     std::printf("GSUM hard_gates %s\n", gates_ok ? "pass" : "FAIL");
     return gates_ok ? 0 : 2;
 }

@@ -136,6 +136,8 @@ Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::strin
         for (int level = options.min_level; level <= options.max_level; ++level) {
             if (!has_level(rl->desc.levels, level)) continue;
             std::vector<TileKey> targets = targets_at_level(*l2_tiles, level);
+            if (!options.only_keys.empty())
+                std::erase_if(targets, [&](const TileKey& t) { return std::find(options.only_keys.begin(), options.only_keys.end(), t) == options.only_keys.end(); });
             std::sort(targets.begin(), targets.end(), [](const TileKey& a, const TileKey& b) {
                 const TileKey pa = ancestor_at(a, kRawTileLevel);
                 const TileKey pb = ancestor_at(b, kRawTileLevel);

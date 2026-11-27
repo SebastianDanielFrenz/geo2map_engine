@@ -90,13 +90,20 @@ Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& grap
         auto tile = decode_graph_input(*found); if (!tile) return tile.error();
         tiles.push_back(std::move(*tile));
     }
-    std::vector<InputTileRef> refs;
+    // Every ref any round named (ROADS R6 bake, 2026-11-27): a round over a larger context may name fewer tiles than the one before
+    // (the surface plan's components change as the context grows), but the server has resolved every tile an earlier round named
+    // and the context below already holds its graph; returning only the last round's refs made the derive's expected set one
+    // short of the inputs ("incomplete dependency set"). The union is what the walk read, and equals the last round's refs
+    // whenever the rounds only grow.
+    std::set<InputTileRef> named;
+    const auto all_named = [&]() { return std::vector<InputTileRef>(named.begin(), named.end()); };
     for (int round = 0; round < kRoadClosureMaxRounds; ++round) {
         std::vector<const RoadGraph*> graphs{&graph.graph};
         for (const auto& tile : tiles) graphs.push_back(&tile.graph);
         const auto context = merge_road_graphs(graphs); if (!context) return context.error();
         auto step = step_of(*context); if (!step) return step.error();
-        refs = std::move(*step);
+        const auto refs = std::move(*step);
+        named.insert(refs.begin(), refs.end());
         bool progress = false, missing = false;
         for (const auto& ref : refs) {
             if (ref.layer != kRoadGraphLayer || !known.insert(ref).second) continue;
@@ -108,8 +115,8 @@ Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& grap
             auto tile = decode_graph_input(*found); if (!tile) return tile.error();
             tiles.push_back(std::move(*tile));
         }
-        if (missing) { *complete = false; return refs; }
-        if (!progress) return refs;
+        if (missing) { *complete = false; return all_named(); }
+        if (!progress) return all_named();
     }
     return dependency_cap_error("roads.geom", "closure rounds", std::string(what) + " closure did not converge");
 }
@@ -161,6 +168,10 @@ Result<std::vector<InputTileRef>> all_dependencies(const RoadGraphTile& graph, g
     std::sort(deps->begin(), deps->end()); deps->erase(std::unique(deps->begin(), deps->end()), deps->end());
     return deps;
 }
+}
+Result<std::vector<InputTileRef>> road_dependency_closure_for_test(const RoadGraphTile& graph, std::span<const InputTile> inputs,
+    std::span<const InputTileRef> stage_context, bool* complete, const std::function<Result<std::vector<InputTileRef>>(const RoadGraph&)>& step) {
+    return closure_dependencies(graph, inputs, stage_context, complete, step, "test");
 }
 LayerDesc road_geom_desc() {
     return {{std::string(kRoadGeomLayer), 1}, LayerKind::Baked, kRoadGeomEncoding, 1, level_bit(2),

@@ -4,6 +4,7 @@
 #include "g2m/layer/road_profile.h"
 #include "g2m/layer/road_geom_records.h"
 #include "g2m/layer/road_lane_surface.h"
+#include <functional>
 #include <optional>
 #include <span>
 namespace g2m {
@@ -311,6 +312,10 @@ struct RoadGeomDeriverOptions {
 };
 // The text RoadGeomDeriver hashes into its config hash (design 9.3); with lane_surfaces it adds the lane rule files' hashes.
 std::string road_geom_config_text(const RoadGeomDeriverOptions& options = {});
+// Test hook (ROADS R6 bake, 2026-11-27): the dependency closure of the tunnel walk and the lane ring with a caller's round
+// function; returns every ref any round named (a later round may name fewer).
+Result<std::vector<InputTileRef>> road_dependency_closure_for_test(const RoadGraphTile& graph, std::span<const InputTile> inputs,
+    std::span<const InputTileRef> stage_context, bool* complete, const std::function<Result<std::vector<InputTileRef>>(const RoadGraph&)>& step);
 class RoadGeomDeriver final : public IDeriver {
 public:
     explicit RoadGeomDeriver(RoadGeomDeriverOptions options = {}) : desc_(road_geom_desc()), options_(options) {}
