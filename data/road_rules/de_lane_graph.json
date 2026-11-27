@@ -34,6 +34,17 @@
     "shared_min_cos":         { "value": 0.5,  "source": "[assumed] ROADS R3 ruling A, 2026-11-22: below cos(theta) 0.5 (60 deg) between the secondary and the primary at an overlapping sample the node has no shared surface (fallback reason angle); to be set from the census theta distribution. ROADS ruling P2, 2026-11-23: moved from the profile block; the plan reads it at the node (an end below it is a junction, no shared interval) and the lane profile's rule 3 reads the same value" },
     "component_max_ways":     { "value": 64,   "source": "[assumed] go criterion: a surface component solved as one unit holds at most this many ways" },
     "component_max_extent_m": { "value": 1500, "source": "[assumed] go criterion: a component's claimed geometry fits a 1500 m bbox diagonal, about one L2 tile (1024 m) plus half a tile of context" }
+,
+    "aux_lane": {
+      "groups": [
+        { "highway": ["motorway"], "lane_mm": 3250, "shoulder_mm": 750,
+          "source": "[assumed] ROADS R6 item 9: an added (merge.add) or dropped (fork.drop) motorway lane at its class-default width; the owner's marking at merge 4000567 measures the lane at 2.6-3.2 m (3.11 / 3.15 m at s 30-40) against the solver's 3.6-3.8 m, and its paved edge lies under 1 m outside the marking, so no 2.5 m Standstreifen is carried along it: the RAA Randstreifen 0.75 m (de.json motorway_lanes_shoulders). A lane or shoulder width tag wins" },
+        { "highway": ["trunk"], "lane_mm": 3250, "shoulder_mm": 500,
+          "source": "[assumed] ROADS R6 item 9: the motorway lane value for a trunk's added / dropped lane (no trunk measurement yet); the shoulder stays the class default 0.5 m" }
+      ],
+      "walk_max_m": { "value": 600, "source": "[assumed] ROADS R6 item 9: a way is an aux-lane way when it is the single arm of a merge.add / fork.drop node or reaches one over plain degree-two joins of the same highway value within this length; longer than a German exit/entry lane (RAA ~250 m) plus its taper, well inside the lane-surface dependency ring (2 x component_max_extent_m + shared_max_m)" },
+      "source": "[assumed] ROADS R6 item 9 (2026-11-26): auxiliary-lane widths, read only on the lane_surfaces path (encoding 11)"
+    }
   },
   "profile": {
     "max_shift_per_m":   { "value": 0.167, "source": "[assumed] ROADS R3 ruling Q2, 2026-11-22: the I4 (ii) bound on |dc/ds| (I4 (i) uses shift_max_m_per_m, ruling K1), 2 / relax_m_per_m (the peak slope of the relax smooth step); outside shared-overlap stretches; inside them it bounds the facing edge's lateral rate in the primary's frame (ruling A, 2026-11-22)" },

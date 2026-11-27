@@ -192,6 +192,18 @@ const LaneComponentRecord* component_in(const RoadGeomTile& tile, std::int64_t i
 }
 } // namespace
 
+// The solver's own parts of a kind-1 record: the join ramps kept at a free end (ROADS ruling 1 and its R6 item 9 amendment, an
+// aux lane ramping back to encoding 10's width) are added at storage only, so they are removed before comparing with the solve.
+LaneSurfaceRecord solver_parts(LaneSurfaceRecord r, const ServedLaneWay& sw) {
+    const auto kept = [&](const LanePartRecord& p) {
+        return (sw.start_free && p.node_id == sw.start_node) || (sw.end_free && p.node_id == sw.end_node);
+    };
+    const auto strip = [&](std::vector<LanePartRecord>& v) { v.erase(std::remove_if(v.begin(), v.end(), kept), v.end()); };
+    strip(r.offset);
+    for (auto& band : r.width) strip(band);
+    return r;
+}
+
 TEST_CASE("SV1 the lane-surface pass off builds the tile as before; on, a tile without linked ends differs only in its encoding", "[layer][roads][lane_surface]") {
     // a single way: no node shared by two ways, so no component and every entry kind 0
     const auto g = graph_of({{1, {-400, 0}}, {2, {400, 0}}}, {way(10, {1, 2}, oneway(2))});
@@ -240,15 +252,16 @@ TEST_CASE("SV2 a solved way's entries are its whole-way solve cut at the stretch
         CAPTURE(e.way_id, cut);
         // section 3 holds the free cross-section
         CHECK(e.cross_section->bands == sw->profile.free.bands);
-        REQUIRE(rec->width.size() == sw->profile.width.size());
+        const auto own = solver_parts(*rec, *sw);
+        REQUIRE(own.width.size() == sw->profile.width.size());
         double worst = 0;
         for (double s = 0; s <= ref->length_m; s += 1.0) {
             double off = 0;
-            for (const auto& p : rec->offset) off += lane_part_function(p).at(s);
+            for (const auto& p : own.offset) off += lane_part_function(p).at(s);
             worst = std::max(worst, std::abs(off - sw->profile.offset_m(s + cut)));
-            for (std::size_t band = 0; band < rec->width.size(); ++band) {
+            for (std::size_t band = 0; band < own.width.size(); ++band) {
                 double w = 0;
-                for (const auto& p : rec->width[band]) w += lane_part_function(p).at(s);
+                for (const auto& p : own.width[band]) w += lane_part_function(p).at(s);
                 double want = 0;
                 for (const auto& p : sw->profile.width[band]) want += p.f.at(s + cut);
                 worst = std::max(worst, std::abs(w - want));
@@ -290,8 +303,8 @@ TEST_CASE("E8 the consumer API on a kind-1 entry is the solver's served_boundari
         for (std::size_t j = 0; j < i; ++j) if (tile->entries[j].way_id == e.way_id) cut += tile->entries[j].profile->reference.length_m;
         const auto& xs = *e.cross_section;
         const std::size_t n = xs.bands.size();
-        const auto& ev = *rec;
-        auto shut = *rec; shut.open.clear();   // the recorded sabotage: open sides ignored
+        const auto ev = solver_parts(*rec, *sw);
+        auto shut = ev; shut.open.clear();   // the recorded sabotage: open sides ignored
         std::vector<double> got(n + 1), want(n + 1), closed(n + 1);
         CAPTURE(e.way_id, cut);
         for (double s = 0; s <= e.profile->reference.length_m; s += 0.25) {
@@ -442,6 +455,80 @@ TEST_CASE("E6 a mixed tile: a solved way's free end keeps encoding 10's join ram
     CHECK(kept >= 1);
     CHECK(worst <= 0.001);
     CHECK(worst_blind > 0.01);
+}
+
+TEST_CASE("E6c an aux lane at a free end without an encoding-10 ramp ramps back to encoding 10's width over the relax length, outer edge only", "[layer][roads][lane_surface]") {
+    // fork_graph: way 11 (3 trunk lanes) is the single arm of the fork at node 2, its right lane continues into the link (fork.drop),
+    // so that lane takes the aux width (surface.aux_lane); its start node 1 is a dead end: free, and encoding 10 has no ramp there
+    const auto g = fork_graph();
+    const auto ten = build(g, false), eleven = build(g, true); REQUIRE(ten); REQUIRE(eleven);
+    const auto first_of = [](const RoadGeomTile& t, std::int64_t id) {
+        for (std::size_t i = 0; i < t.entries.size(); ++i) if (t.entries[i].way_id == id) return i;
+        return t.entries.size();
+    };
+    const std::size_t i = first_of(*ten, 11), j = first_of(*eleven, 11);
+    REQUIRE(i < ten->entries.size()); REQUIRE(j < eleven->entries.size());
+    const auto& e10 = ten->entries[i]; const auto& e11 = eleven->entries[j];
+    REQUIRE(e10.cross_section); REQUIRE(e11.cross_section); REQUIRE(e11.profile);
+    REQUIRE(eleven->lane_surfaces.entries[j]);
+    const auto& rec = *eleven->lane_surfaces.entries[j];
+    const auto& x10 = *e10.cross_section; const auto& x11 = *e11.cross_section;
+    REQUIRE(x10.bands.size() == x11.bands.size());
+    // the aux lane: the one counted band whose served width differs (3.75 m encoding 10, 3.25 m aux); no ramp at node 1 in encoding 10
+    std::size_t aux = x10.bands.size();
+    for (std::size_t k = 0; k < x10.bands.size(); ++k)
+        if (x10.bands[k].counted && x10.bands[k].width_mm != x11.bands[k].width_mm) { CHECK(aux == x10.bands.size()); aux = k; }
+    REQUIRE(aux < x10.bands.size());
+    const auto& sr = builtin_surface_plan_rules_de();
+    const auto* grp = sr.aux_lane_group("trunk"); REQUIRE(grp);
+    CHECK(x11.bands[aux].width_mm == grp->lane_mm);
+    CHECK(x10.bands[aux].start.length_mm == 0);
+    {
+        const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+        const auto served = solve_lane_surfaces(*b, builtin_road_rules_de()); REQUIRE(served);
+        const auto* sw = served->find(11); REQUIRE(sw); CHECK(sw->start_free);
+    }
+    // the record without its node-1 parts: the recorded sabotage (no amendment: the aux width stands at the free end)
+    auto bare = rec;
+    std::size_t stripped = 0;
+    const auto strip = [&](std::vector<LanePartRecord>& v) {
+        const auto n = v.size();
+        v.erase(std::remove_if(v.begin(), v.end(), [](const LanePartRecord& p) { return p.node_id == 1; }), v.end());
+        stripped += n - v.size();
+    };
+    strip(bare.offset); for (auto& band : bare.width) strip(band);
+    CHECK(stripped >= 1);
+    const std::size_t n = x11.bands.size();
+    std::vector<double> want(n + 1), got(n + 1), blind(n + 1);
+    REQUIRE(x10.boundaries_at(0.0, want));
+    REQUIRE(lane_surface_boundaries(x11, rec, 0.0, got));
+    REQUIRE(lane_surface_boundaries(x11, bare, 0.0, blind));
+    double worst = 0, worst_blind = 0;
+    // every band width at the free end is encoding 10's (the centre there is the solve's offset, so widths, not positions, are compared)
+    for (std::size_t k = 0; k < n; ++k) {
+        const double w10 = want[k] - want[k + 1];
+        worst = std::max(worst, std::abs((got[k] - got[k + 1]) - w10));
+        worst_blind = std::max(worst_blind, std::abs((blind[k] - blind[k + 1]) - w10));
+    }
+    // along the entry: the kept ramp moves only the boundaries outward of the aux lane (its inner boundary and every boundary on the
+    // through side stay where the solve put them), and it is spent at the relax length: relax_m_per_m |d| clamped, 0.5 m -> relax_min_m
+    const bool right = aux + 1 < n && x11.anchor.band < aux;
+    double inner_moved = 0, beyond = 0;
+    const double a = std::clamp(static_cast<double>(sr.relax_m_per_m) * 0.5, static_cast<double>(sr.relax_min_m), static_cast<double>(sr.relax_max_m));
+    for (double s = 0; s <= e11.profile->reference.length_m; s += 1.0) {
+        REQUIRE(lane_surface_boundaries(x11, rec, s, got));
+        REQUIRE(lane_surface_boundaries(x11, bare, s, blind));
+        for (std::size_t k = 0; k <= n; ++k) {
+            const bool outward = right ? k > aux : k <= aux;
+            if (!outward) inner_moved = std::max(inner_moved, std::abs(got[k] - blind[k]));
+            if (s >= a) beyond = std::max(beyond, std::abs(got[k] - blind[k]));
+        }
+    }
+    CAPTURE(aux, worst, worst_blind, inner_moved, beyond, a);
+    CHECK(worst <= 0.001);
+    CHECK(worst_blind > 0.4);
+    CHECK(inner_moved <= 1e-9);
+    CHECK(beyond <= 1e-9);
 }
 
 TEST_CASE("E6b the terrain carve merges each entry's record with it and reads kind-1 entries with their solved edges", "[layer][roads][lane_surface]") {

@@ -151,9 +151,15 @@ struct KeptJoinRamps {
     std::vector<HoldPiece> pieces;          // the open pieces of a kept / clipped Hold or Transition, ascending
     std::size_t solver_owned_pieces = 0;    // pieces dropped because the solver's offset is nonzero there
     std::size_t band_mismatches = 0;
+    // ROADS ruling 1 amendment (R6 item 9, 2026-11-26): a band whose served width (`served`, the stored base) differs from encoding
+    // 10's (an aux lane or its shoulder) ramps from the served width to encoding 10's end width, d = encoding-10 end width - served
+    // width, so the free end meets the kind-0 neighbours exactly. Length: encoding 10's ramp where it has one, else relax_m_per_m |d|
+    // clamped to [relax_min_m, relax_max_m] (`surface`), capped by the entry length (counted in aux_capped).
+    std::size_t aux_ramps = 0, aux_capped = 0;
 };
 KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection& ramped, bool at_start, bool at_end, std::int64_t start_node,
-                              std::int64_t end_node, double length_m, const LaneSurfaceLimits& limits);
+                              std::int64_t end_node, double length_m, const LaneSurfaceLimits& limits,
+                              const RoadCrossSection* served = nullptr, const SurfacePlanRules* surface = nullptr);
 
 // One round of the deriver's lane-surface ring walk (R5 D2, design 2.5). Every tile holding a way must see the same solve of its
 // component, so the context must hold, completely (every way incident to every node of their ways), the component of each tile way

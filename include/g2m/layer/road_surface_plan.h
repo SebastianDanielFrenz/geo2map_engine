@@ -11,8 +11,12 @@
 #include "g2m/layer/road_lane_graph.h"
 #include "g2m/layer/road_reference.h"
 #include "g2m/layer/road_rules.h"
+#include "g2m/layer/road_cross_section.h"
 #include <cstdint>
+#include <functional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace g2m {
@@ -31,6 +35,18 @@ struct SurfacePlanRules {
     // ROADS ruling P2' (2026-11-23): an end whose free tangents at the node meet below this cosine is flagged a junction (kept as is);
     // the same value bounds the lane profile's rule-3 angle check (moved here from the profile block, one number)
     double shared_min_cos = 0;
+    // ROADS R6 item 9 (2026-11-26, owner reference 4000567): the counted lane a merge.add / fork.drop adds or drops on its single arm
+    // (and on the plain degree-2 continuation of that arm within aux_lane_walk_max_m, see aux_lane_bands) takes lane_mm instead of
+    // the class default (outer_lane_mm), and the shoulder band next to it on its outer side takes shoulder_mm, where the way's tags
+    // set neither width (provenance Inferred). Per class group: the first group listing the way's highway value; none = unchanged.
+    struct AuxLaneGroup {
+        std::vector<std::string> highways;   // exact highway values, ascending
+        std::int32_t lane_mm = 0, shoulder_mm = 0;
+        friend bool operator==(const AuxLaneGroup&, const AuxLaneGroup&) = default;
+    };
+    std::vector<AuxLaneGroup> aux_lane_groups;
+    std::int32_t aux_lane_walk_max_m = 0;
+    const AuxLaneGroup* aux_lane_group(std::string_view highway) const noexcept;
     ContentHash content_sha256{};
     friend bool operator==(const SurfacePlanRules&, const SurfacePlanRules&) = default;
 };
@@ -161,6 +177,22 @@ struct SurfacePlan {
 // intervals on one side of a way that overlap are merged, keeping every owning node. plan_road_surfaces builds the same intervals;
 // solve_lane_surfaces calls this after ROADS rule c changed primary_open_m.
 void rebuild_open_intervals(SurfacePlan& plan);
+
+// ROADS R6 item 9: the bands of `way_id`'s counted lanes that a merge.add / fork.drop node adds or drops (ascending). The way is the
+// single arm at such a node N (one arm on one side, two on the other, exactly one secondary arm, every link of the secondary's lanes
+// a Continue): its lanes linked to the secondary's lanes are the auxiliary lanes. Or N is reached from one of the way's two end
+// nodes across plain degree-2 joints (two ends, every link a Continue, the next way with the same highway value), the ways walked
+// in between at most aux_lane_walk_max_m long in total; the lanes are carried through each joint's links. Empty unless the way's
+// highway value has an aux_lane group. graph_of gives the lane graph of a node (the caller's cache; the solver's is coverage-aware).
+std::vector<std::uint8_t> aux_lane_bands(const RoadReferenceBuilder& builder, std::int64_t way_id, const SurfacePlanRules& rules,
+                                         const std::function<const NodeLaneGraph&(std::int64_t)>& graph_of);
+// The way's base cross-section (resolve_cross_section_base) with the aux_lane widths applied to `bands`: a counted lane among them
+// whose width is Inferred takes the group's lane_mm, and the Shoulder band beside it on the carriageway's outer side (the next band
+// outward when the lane is the outermost counted lane of that side) whose kind is Inferred takes shoulder_mm. Only the lane-surface
+// path (encoding 11) calls it: with lane_surfaces off nothing reads it, so encoding-10 tiles are unchanged.
+Result<CrossSectionBase> resolve_lane_cross_section_base(const RoadReferenceBuilder& builder, const RoadGraphWay& way, const RoadRules& road_rules,
+                                                         const SurfacePlanRules& rules,
+                                                         const std::function<const NodeLaneGraph&(std::int64_t)>& graph_of);
 
 // The shared interval of `secondary` at node `graph` (match_node_lanes' result there).
 SharedInterval measure_shared_interval(const RoadReferenceBuilder& builder, const NodeLaneGraph& graph, const LaneGraphEnd& secondary,

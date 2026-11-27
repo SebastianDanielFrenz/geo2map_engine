@@ -283,7 +283,8 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
 }
 
 KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection& ramped, bool at_start, bool at_end, std::int64_t start_node,
-                              std::int64_t end_node, double length_m, const LaneSurfaceLimits& L) {
+                              std::int64_t end_node, double length_m, const LaneSurfaceLimits& L, const RoadCrossSection* served,
+                              const SurfacePlanRules* surface) {
     KeptJoinRamps k;
     if (!at_start && !at_end) return k;
     const std::int64_t len_mm = std::llround(length_m * 1000.0 / static_cast<double>(L.station_step_mm)) * L.station_step_mm;
@@ -386,10 +387,29 @@ KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection&
         }
     }
     if (ramped.bands.size() != record.width.size()) { ++k.band_mismatches; return k; }
+    const bool same_bands = served && served->bands.size() == ramped.bands.size();
     for (std::size_t i = 0; i < ramped.bands.size(); ++i) {
         const auto& b = ramped.bands[i];
-        if (at_start && add(record.width[i], true, b.start.from_width_mm - b.width_mm, b.start.length_mm)) ++k.width_ramps;
-        if (at_end && add(record.width[i], false, b.end.from_width_mm - b.width_mm, b.end.length_mm)) ++k.width_ramps;
+        const std::int64_t base = same_bands ? served->bands[i].width_mm : b.width_mm;
+        for (const bool start : {true, false}) {
+            if (!(start ? at_start : at_end)) continue;
+            const auto& r = start ? b.start : b.end;
+            const std::int64_t e = r.length_mm > 0 ? r.from_width_mm : b.width_mm;   // encoding 10's width at this end
+            const std::int64_t d = e - base;
+            std::int64_t a = r.length_mm;
+            const bool aux = base != b.width_mm;   // no aux lane: d and a are encoding 10's own ramp, bit for bit
+            if (aux && d != 0) {
+                if (a <= 0 && surface) {
+                    const std::int64_t st = L.station_step_mm;
+                    a = std::clamp<std::int64_t>(static_cast<std::int64_t>(surface->relax_m_per_m) * std::abs(d),
+                                                 static_cast<std::int64_t>(surface->relax_min_m) * 1000,
+                                                 static_cast<std::int64_t>(surface->relax_max_m) * 1000);
+                    a = (a + st - 1) / st * st;
+                }
+                if (a > len_mm) { a = len_mm; ++k.aux_capped; }
+            }
+            if (add(record.width[i], start, d, a)) { ++k.width_ramps; if (aux) ++k.aux_ramps; }
+        }
     }
     return k;
 }
