@@ -2767,11 +2767,28 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
 // deriver's budget), the roads.graph tiles pulled, and the largest OverExtent component of the region plan (the ring stops there).
 // ROADS R6 bake ruling (2026-11-27): after the discovery loop each tile is derived from exactly those inputs (elev.base with its
 // body), so a derive failure the replay cannot see (the dependency count check, a section-9 encode limit) is counted: one HFAIL line
-// per failing tile and GSUM headroom_derive_errors.
+// per failing tile and GSUM headroom_derive_errors. A roads.graph or elev.base tile outside the release's coverage (the manifest
+// of a terrain service opened on the store, as the server decides it) is an absent input with outside_coverage, as served.
+// elev.base is a derived layer: a tile the source store does not hold comes from that service (raw_tile), as the bake derives it.
 constexpr int kClosureRounds = 256;   // = kRoadClosureMaxRounds (src/layer/derive_road_geom.cpp); de.json at R6
-int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const TileKey& k1) {
+int run_headroom(TileStore& store, const std::string& store_dir, const char* scope, const TileKey& k0, const TileKey& k1) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
+    g2m::world::TerrainServiceConfig svc_cfg;   // the release manifest (coverage) and the elev.base tiles the source store does not hold (derived, as served)
+    svc_cfg.stores.source_dir = store_dir;
+    svc_cfg.stores.source_scope = scope;
+    svc_cfg.stores.source_read_only = true;
+    svc_cfg.stores.derived_dir = (std::filesystem::temp_directory_path() / "g2m_lane_census_headroom").string();
+    svc_cfg.layers.lane_surfaces = true;
+    svc_cfg.zone = k0.zone;
+    auto svc = g2m::world::TerrainService::open(svc_cfg);
+    if (!svc) { std::cerr << "open: " << svc.error().message << '\n'; return 1; }
+    const ReleaseLayer* graph_cov = (*svc)->manifest().find_layer(std::string(kRoadGraphLayer));
+    const ReleaseLayer* elev_cov = (*svc)->manifest().find_layer(std::string(kElevBaseLayer));
+    const auto outside = [&](const InputTileRef& ref) {   // = server.cpp outside_coverage
+        const ReleaseLayer* l = ref.layer == kRoadGraphLayer ? graph_cov : ref.layer == kElevBaseLayer ? elev_cov : nullptr;
+        return l && l->availability != Availability::Unavailable && !l->coverage.covers(ref.key);
+    };
     {   // the largest over-extent component the ring walk follows to its extent bound
         std::vector<RoadGraph> graphs;
         for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
@@ -2800,12 +2817,13 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
     const RoadGeomDeriver deriver(opts);
     const std::size_t max_stages = std::clamp<std::size_t>(deriver.discovery_stages(), 1, IDeriver::kMaxDiscoveryStages);
     std::mutex mu;
-    std::map<InputTileRef, std::shared_ptr<const InputTile>> cache;   // graph tiles with body, elev.base tiles header only
+    std::map<InputTileRef, std::shared_ptr<const InputTile>> cache;   // graph and elev.base tiles with body
     const auto fetch = [&](const InputTileRef& ref) -> Result<std::shared_ptr<const InputTile>> {
         { std::lock_guard lock(mu); const auto it = cache.find(ref); if (it != cache.end()) return it->second; }
         auto in = std::make_shared<InputTile>();
         in->ref = ref;
-        if (ref.layer == kRoadGraphLayer) {
+        if (outside(ref)) in->outside_coverage = true;   // absent: no header
+        else if (ref.layer == kRoadGraphLayer) {
             RoadGraphDeriver gd;
             std::vector<InputTile> gin;
             for (const auto& r : gd.inputs_for(ref.key)) {
@@ -2823,7 +2841,15 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
         } else {
             auto tile = store.get({scope, ref.layer, ref.key});
             if (!tile) return tile.error();
-            if (*tile) { in->header = std::move((*tile)->header); in->header->body_size = (*tile)->body.size(); }   // the body is never read
+            if (*tile) { in->header = std::move((*tile)->header); in->body = std::move((*tile)->body); in->header->body_size = in->body.size(); }
+            else if (ref.layer == kElevBaseLayer) {   // a derived layer the source store may not hold: the service derives it, as served
+                auto t = (*svc)->raw_tile(ref.layer, ref.key, g2m::world::Priority::Gate);
+                t.wait_for(std::chrono::minutes(60));
+                const auto raw = t.value();
+                if (!raw) return Error{ErrorCode::NotFound, "elev.base " + std::to_string(ref.key.x) + "/" + std::to_string(ref.key.y) + ": " + t.message()};
+                in->header = raw->header;
+                in->body.assign(raw->container.end() - static_cast<std::ptrdiff_t>(raw->header.body_size), raw->container.end());
+            }
         }
         std::shared_ptr<const InputTile> c = in;
         std::lock_guard lock(mu);
@@ -2865,18 +2891,19 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
             if (row.error.empty() && !row.stage_cap) {
                 std::vector<InputTile> inputs;
                 for (const auto& h : held) {
-                    InputTile x = *h;
-                    if (x.ref.layer != kRoadGraphLayer && x.header) {   // the cache holds elev.base headers only: read the body here
-                        auto tile = store.get({scope, x.ref.layer, x.ref.key});
-                        if (!tile) { row.derive_error = tile.error().message; break; }
-                        if (*tile) { x.header = std::move((*tile)->header); x.body = std::move((*tile)->body); }
-                    }
-                    inputs.push_back(std::move(x));
+                    inputs.push_back(*h);
                 }
                 if (row.derive_error.empty()) {
                     std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) { return a.ref < b.ref; });
                     const auto derived = deriver.derive({keys[i], 0, inputs});
-                    if (!derived) row.derive_error = derived.error().message;
+                    if (!derived) {
+                        row.derive_error = derived.error().message;
+                        for (const auto& x : inputs)   // name the first input the deriver may call absent
+                            if (!x.header && !x.outside_coverage) {
+                                row.derive_error += " (first header-less input " + x.ref.layer + " " + std::to_string(x.ref.key.x) + "/" + std::to_string(x.ref.key.y) + ")";
+                                break;
+                            }
+                    }
                 }
             }
             row.inputs = held.size();
@@ -2988,7 +3015,7 @@ int main(int argc, char** argv) {
         cache.emplace(std::make_pair(k.y, k.x), ptr);
         return ptr;
     };
-    if (headroom) return run_headroom(**store, scope.c_str(), *k0, *k1);
+    if (headroom) return run_headroom(**store, store_dir, scope.c_str(), *k0, *k1);
     if (!gates_dir.empty()) return run_gates(**store, store_dir, scope.c_str(), *k0, *k1, gates_dir);
     if (profiles) return run_profiles(**store, scope.c_str(), *k0, *k1, geom ? gbox : nullptr);
     if (surfaces) return run_surfaces(**store, scope.c_str(), *k0, *k1, geom ? gbox : nullptr);
