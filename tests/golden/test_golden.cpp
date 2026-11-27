@@ -88,6 +88,12 @@ TEST_CASE("G3xs golden hashes match testdata/golden/g3xs_golden.txt", "[golden][
     check_against("g3xs_golden.txt", g2m_golden::compute_g3xs());
 }
 
+// ROADS R6: roads.geom as served by default (lane surfaces on, encoding 11) over the same fixtures (golden_g3xs11.cpp); G3xs
+// above stays the switch-off (encoding 10) pin. [long] (43 s release): tools/ci.ps1 dumps and compares it on every leg anyway.
+TEST_CASE("G3xs11 golden hashes match testdata/golden/g3xs11_golden.txt", "[golden][road_cross_section][lane_surface][long]") {
+    check_against("g3xs11_golden.txt", g2m_golden::compute_g3xs11());
+}
+
 // Street fidelity P2 slice 8: the junction, furniture and provenance sections of encoding 7 (golden_g3j.cpp).
 TEST_CASE("G3j golden hashes match testdata/golden/g3j_golden.txt", "[golden][road_junction][niche]") {
     check_against("g3j_golden.txt", g2m_golden::compute_g3j());

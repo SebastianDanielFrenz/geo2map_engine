@@ -68,6 +68,10 @@ std::vector<Entry> compute_g2paint();
 // committed frankfurt_hoechst and hoechst_a66 OSM fixtures - per-tile encoded bodies plus every stretch's
 // band count, join kinds and boundary values; testdata/golden/g3xs_golden.txt.
 std::vector<Entry> compute_g3xs();
+// G3xs11 (golden_g3xs11.cpp, ROADS R6): roads.geom as served by default (RoadGeomDeriver{}, lane surfaces on, encoding 11)
+// through the server protocol over the G3xs fixtures; checks that the switch-off deriver equals the G3xs builder bytes.
+// testdata/golden/g3xs11_golden.txt.
+std::vector<Entry> compute_g3xs11();
 
 // G3j (golden_g3j.cpp, street fidelity P2 slice 8): the junction, furniture and provenance sections of roads.geom
 // encoding 7 over the same two fixtures (raw section hashes per tile, record-level hashes per fixture);

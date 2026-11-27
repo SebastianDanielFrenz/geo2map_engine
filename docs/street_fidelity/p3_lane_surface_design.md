@@ -1,7 +1,8 @@
 # Street fidelity P3: lanes and paved surfaces (rewrite of the road join logic)
 
-Status: design, R0. Branch `claude/road-rewrite` (from main 86ae54a). Nothing in this document is built yet; the
-served path (roads.geom encoding 10) stays the default until phase R6. Decision record: vault G2M-037.
+Status: R6 default switch done (2026-11-27). Branch `claude/road-rewrite` (from main 86ae54a). roads.geom encoding 11
+(lane surfaces) is the default; `lane_surfaces` off still serves encoding 10 bit for bit (section 2.9). Decision record:
+vault G2M-037.
 
 ## 1. Why
 
@@ -1084,6 +1085,26 @@ Evolution of the entry, not a new product:
    corridor at a break above about 28.6 deg. Needs a look at which is the right bound for a landing arc, the tolerance
    or the corridor (applying the corridor to every arc would shorten or remove some of these 231).
 
+### 2.9 R6: default on (ROADS, 2026-11-27)
+
+`lane_surfaces` is on by default: `RoadGeomDeriverOptions{}` and `LayerOptIn{}` (both true, a `static_assert` in
+`terrain_service.cpp` keeps them equal; `BakeOptions::lane_surfaces` likewise in `bake.cpp`). The switch stays, so off
+reproduces encoding 10 (`g2m_tiler bake --no-lane-surfaces`, `g2m_server --no-lane-surfaces`); the join code of
+section 3 therefore stays until the off path is retired. No existing golden moved: none goes through the deriver
+default (g2 is terrain-only, g2roads / g2paint hash the OSM paint raster and never build roads.geom, g3xs / g3j / g3d /
+g3c call the builder with lane surfaces off). Two goldens now pin both paths over the committed OSM fixtures: G3xs the
+switch-off path (encoding 10), new G3xs11 the default (encoding 11, the real `RoadGeomDeriver{}` through the server
+protocol, which also checks that the switch-off deriver gives G3xs's builder bytes).
+
+Open R6 residuals (accepted for the default switch, each listed with its census quantity):
+- Item 10: 231 symmetric d_last' arcs put the centre more than `frame_corridor_m` off the reference in [d_last',
+  d_last' + T] (deviation tolerance vs corridor, not decided).
+- Item 6: 392776649 / way 34248410, a zero overlap part (every overlap target in [0, d_last'] is 0), h0 10.5 deg; the
+  other 7 h0 rows over 1 deg have a data end.
+- Item 7: 26 tight-arc landings still break over 20 deg (19 corridor, 6 K1 cap, 1 at the node; item 7's Done paragraph).
+- Item 8: 3158544185 stays clipped (a tertiary leaves on the facing side).
+- Item 9: the trunk auxiliary lane width (3.25 m / 0.5 m shoulder) is [assumed] and not measured.
+
 ## 3. What stays, what goes
 
 Stays: road graph, reference fitting, profiles / completion / DEM, bridges, tunnels, underpasses, structures, the
@@ -1117,7 +1138,7 @@ same `RoadReferenceBuilder` the join resolve takes.
 | R3 | knot functions, the construction, I1-I5 census, fallback | Opus worker, tests by a Sonnet session | I1-I5 hold on >= 99 % of region components, no worse than encoding 10 on the stage 16 acceptance set |
 | R4 | marking table and gore areas | Sonnet session, reviewed | A1, A2 views correct |
 | R5 | encoding 11, consumer API on knot lists, ribbons from marking runs, racing_game pin | Opus worker (encoding), Sonnet (ribbons, game side) | goldens re-recorded once, CI all legs |
-| R6 | switch default, delete the join code and rule block, re-bake both stores | Opus worker | owner drive |
+| R6 | switch default, delete the join code and rule block, re-bake both stores | Opus worker | owner drive; default switch done 2026-11-27 (2.9), join code kept while the off path is served, re-bake open |
 
 Until R6 both paths build; `g2m_lane_census` compares them.
 

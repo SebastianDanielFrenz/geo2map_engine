@@ -307,7 +307,10 @@ TEST_CASE("roads.geom encoding 6 over a real tile of the Hoechst A 66 fixture ro
 }
 
 TEST_CASE("roads.geom config hash and release id carry the cross-section encoding and the rules", "[layer][road_geom_xs][release]") {
-    const RoadGeomDeriver deriver;
+    // The encoding-10 text (lane_surfaces off, the default until ROADS R6) is pinned literally; the default text adds the
+    // lane suffix (checked below).
+    const RoadGeomDeriverOptions off{false};
+    const RoadGeomDeriver deriver(off);
     const std::string before = "g2m.roads.geom/1 class-policy-2026-10-02 spacing=5 max-samples=2048 iterations=4096 curvature-exceptions=true "
         "sloping-plane-r3 approach=32 height-correction=.25 merge-agreement=.5 incline-soft=5 dependency-margin=65 coverage=graph join-bisector=1 context=nodes";
     CHECK(deriver.config_hash() != Sha256::of(before));
@@ -366,34 +369,38 @@ TEST_CASE("roads.geom config hash and release id carry the cross-section encodin
     CHECK(deriver.config_hash() != Sha256::of(d65));
     // Phase 7a-1 (portal and join continuity): a tunnel floor end and the ground stretch meeting it share one portal plane.
     const std::string after = d65 + " portal-anchor=7a1";
-    CHECK(road_geom_config_text() != after);   // the 7a-1 text is no longer served
+    CHECK(road_geom_config_text(off) != after);   // the 7a-1 text is no longer served
     // Phase 7a-2: the tunnel floor is the design floor of the connected component (de.json structure block, road column).
     const std::string design = after + " tunnel-design-floor=7a2/4.7000000000000002/1/0.050000000000000003/reach:0.9 component-walk=1";
-    CHECK(road_geom_config_text() != design);   // G2M-032 is served on top of it
+    CHECK(road_geom_config_text(off) != design);   // G2M-032 is served on top of it
     const std::string g30 = design + " merge-lane-full=G2M-032 landing-widths=ROADS-3c merge-taper=ROADS-6r";
-    CHECK(road_geom_config_text() != g30);   // ROADS 7b is served on top of it
+    CHECK(road_geom_config_text(off) != g30);   // ROADS 7b is served on top of it
     const std::string g31 = g30 + " non-link-arms=ROADS-7b";
-    CHECK(road_geom_config_text() != g31);   // ROADS 8a is served on top of it
+    CHECK(road_geom_config_text(off) != g31);   // ROADS 8a is served on top of it
     const std::string g32 = g31 + " taper-bed=ROADS-8a";
-    CHECK(road_geom_config_text() != g32);   // ROADS 8a-3 is served on top of it
+    CHECK(road_geom_config_text(off) != g32);   // ROADS 8a-3 is served on top of it
     const std::string g33 = g32 + " landing-curv=ROADS-8a3";
-    CHECK(road_geom_config_text() != g33);   // ROADS 8a-4 is served on top of it
+    CHECK(road_geom_config_text(off) != g33);   // ROADS 8a-4 is served on top of it
     const std::string g34 = g33 + " ramp-side-join=ROADS-8a4";
-    CHECK(road_geom_config_text() != g34);   // ROADS 9 is served on top of it
+    CHECK(road_geom_config_text(off) != g34);   // ROADS 9 is served on top of it
     const std::string g35 = g34 + " hint-gap=ROADS-9";
-    CHECK(road_geom_config_text() != g35);   // ROADS 10 is served on top of it
+    CHECK(road_geom_config_text(off) != g35);   // ROADS 10 is served on top of it
     const std::string g36 = g35 + " fork-role=ROADS-10r";
-    CHECK(road_geom_config_text() != g36);   // ROADS 12 is served on top of it
+    CHECK(road_geom_config_text(off) != g36);   // ROADS 12 is served on top of it
     // Stage 12: DEM tiles outside coverage decline the stretch, closed loops keep their shared node, max_band_mm.
     const std::string g37 = g36 + " geom-edge=ROADS-12";
-    CHECK(road_geom_config_text() != g37);   // ROADS 14 is served on top of it
+    CHECK(road_geom_config_text(off) != g37);   // ROADS 14 is served on top of it
     // Stage 14: at a landed lane-add node the through pair's residual counts the added lanes at full width (gap-checked).
     const std::string g38 = g37 + " landed-align=ROADS-14";
-    CHECK(road_geom_config_text() != g38);   // ROADS 16 is served on top of it
+    CHECK(road_geom_config_text(off) != g38);   // ROADS 16 is served on top of it
     // Stage 16: a landing's centre correction on a stretch whose ramps are scaled uses the served lengths (gap-checked).
     const std::string g39 = g38 + " landed-centre=ROADS-16";
-    CHECK(road_geom_config_text() == g39);
+    CHECK(road_geom_config_text(off) == g39);
     CHECK(deriver.config_hash() == Sha256::of(g39));
+    // ROADS R6: the default is lane_surfaces on (encoding 11): the encoding-10 text plus the lane rule files' hashes.
+    CHECK(road_geom_config_text() == road_geom_config_text(RoadGeomDeriverOptions{true}));
+    CHECK(road_geom_config_text().starts_with(g39 + " lane-surfaces=R5 lane-graph="));
+    CHECK(RoadGeomDeriver{}.config_hash() == Sha256::of(road_geom_config_text()));
     CHECK(road_geom_desc().encoding == 10);
     // The text is built from served_road_completion_options(): pin those values, so a changed default fails here and
     // in the literal text above together.
