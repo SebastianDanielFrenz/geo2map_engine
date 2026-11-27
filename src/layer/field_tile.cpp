@@ -42,8 +42,10 @@ bool get_ring(ByteReader& r, geom::Ring& ring, std::size_t& vertex_budget) {
     for (std::uint64_t i = 0; i < n; ++i) {
         const auto dx = r.svarint(), dy = r.svarint();
         if (!r.ok()) return false;
-        PointMm p{i == 0 ? dx : prev.x + dx, i == 0 ? dy : prev.y + dy};
         constexpr auto bound = std::int64_t{1} << 40;
+        // |prev| < bound, so a delta inside (-2 bound, 2 bound) cannot overflow the add; a larger one is invalid anyway.
+        if (dx <= -2 * bound || dx >= 2 * bound || dy <= -2 * bound || dy >= 2 * bound) return false;
+        PointMm p{i == 0 ? dx : prev.x + dx, i == 0 ? dy : prev.y + dy};
         if (p.x <= -bound || p.x >= bound || p.y <= -bound || p.y >= bound) return false;
         ring.push_back(p); prev = p;
     }
