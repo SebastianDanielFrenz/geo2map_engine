@@ -116,8 +116,11 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
             ServedLaneSurfaces::OpenExtension e;
             e.node_id = si.node_id; e.secondary_way = si.secondary.way_id;
             e.old_m = si.primary_open_m; e.need_m = it->second;
-            e.clipped = want > si.primary_chain_m;
-            e.new_m = std::max(si.primary_open_m, std::min(want, si.primary_chain_m));
+            // ROADS R6 item 8 (2026-11-27): at an at-grade chain stop with a carry leg (SharedInterval::primary_carry) the open
+            // length may run past the chain's end onto the continuation, up to the carry leg's end; elsewhere the chain's end clips it
+            const double limit = si.primary_carry.empty() ? si.primary_chain_m : si.primary_carry.back().to_m;
+            e.clipped = want > limit;
+            e.new_m = std::max(si.primary_open_m, std::min(want, limit));
             out.open_extensions.push_back(e);
         }
         apply_open_extensions(plan, out.open_extensions);

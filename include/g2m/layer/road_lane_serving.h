@@ -94,8 +94,9 @@ struct ServedLaneSurfaces {
     std::size_t two_component_ways = 0;                       // served ways with two solved components
     std::vector<SplitDisagreement> split_disagreements;       // ascending way id
     // ROADS rule c (2026-11-25): a landing whose secondary point at d_last' projects past the primary's open interval. The primary's
-    // open length is extended to that station (need_m), rounded up to the station step, clipped at the primary chain's end
-    // (clipped: the rest stays uncovered, listed). One entry per affected interval, ascending (node, secondary way).
+    // open length is extended to that station (need_m), rounded up to the station step, clipped at the primary chain's end - or, at
+    // an at-grade chain stop with a carry leg (R6 item 8, SharedInterval::primary_carry), at the carry leg's end (clipped: the rest
+    // stays uncovered, listed). One entry per affected interval, ascending (node, secondary way).
     struct OpenExtension {
         std::int64_t node_id = 0, secondary_way = 0;
         double old_m = 0, need_m = 0, new_m = 0;

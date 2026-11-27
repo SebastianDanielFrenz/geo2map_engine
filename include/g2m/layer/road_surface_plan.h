@@ -35,6 +35,9 @@ struct SurfacePlanRules {
     // ROADS ruling P2' (2026-11-23): an end whose free tangents at the node meet below this cosine is flagged a junction (kept as is);
     // the same value bounds the lane profile's rule-3 angle check (moved here from the profile block, one number)
     double shared_min_cos = 0;
+    // ROADS R6 item 8 (2026-11-27): the longest stretch ROADS rule c may carry a primary's open interval across an at-grade chain stop
+    // onto the primary's continuation (SharedInterval::primary_carry); a rounding remainder, not a junction opening
+    double at_grade_carry_max_m = 0;
     // ROADS R6 item 9 (2026-11-26, owner reference 4000567): the counted lane a merge.add / fork.drop adds or drops on its single arm
     // (and on the plain degree-2 continuation of that arm within aux_lane_walk_max_m, see aux_lane_bands) takes lane_mm instead of
     // the class default (outer_lane_mm), and the shoulder band next to it on its outer side takes shoulder_mm, where the way's tags
@@ -101,6 +104,12 @@ struct SharedInterval {
     std::int64_t secondary_stop_node = 0, primary_stop_node = 0;
     ChainStop secondary_stop = ChainStop::Limit, primary_stop = ChainStop::Limit;
     std::vector<ChainLeg> secondary_legs, primary_legs;
+    // ROADS R6 item 8 (2026-11-27): where the primary chain stops at an at-grade node, the leg the open interval may be carried onto:
+    // the continuation - the same way through the node, else the one arm whose direction meets the walk direction at or above
+    // shared_min_cos - provided no other arm at the node leaves on the facing side. from_m = primary_chain_m, to_m = from_m + the
+    // shorter of at_grade_carry_max_m and the continuation's length to its next node. Empty otherwise. Only ROADS rule c's
+    // extension reads it (the open interval reaches it only when primary_open_m exceeds primary_chain_m).
+    std::vector<ChainLeg> primary_carry;
     // N1 rule 3: how far along each chain the facing side is open (nose, or the rejoin for a lane group; 0 when neither).
     double secondary_open_m = 0, primary_open_m = 0;
     // N1 rule 4: nose-search samples whose gap is below -(primary paved width): invalid projections.

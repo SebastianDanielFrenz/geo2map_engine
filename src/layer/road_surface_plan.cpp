@@ -94,7 +94,7 @@ Result<SurfacePlanRules> load_surface_plan_rules(std::span<const std::byte> byte
     const auto* s = rd.field(j, "root", "surface"); if (!s) return fail();
     if (!rd.keys(*s, "surface", {"nose_gap_m", "nose_step_m", "nose_gap_excess_max_m", "shared_max_m", "relax_m_per_m", "relax_min_m", "relax_max_m",
             "relax_zero_offset_mm", "component_max_ways", "component_max_extent_m", "projection_invalid_max_fraction",
-            "shared_min_cos", "aux_lane"})) return fail();
+            "shared_min_cos", "at_grade_carry_max_m", "aux_lane"})) return fail();
     SurfacePlanRules r;
     if (!real_entry(rd, *s, "nose_gap_m", 0.1, 50.0, r.nose_gap_m) || !int_entry(rd, *s, "nose_step_m", 1, 100, r.nose_step_m) ||
         !real_entry(rd, *s, "nose_gap_excess_max_m", 0.0, 50.0, r.nose_gap_excess_max_m) ||
@@ -104,7 +104,8 @@ Result<SurfacePlanRules> load_surface_plan_rules(std::span<const std::byte> byte
         !int_entry(rd, *s, "component_max_ways", 1, 100000, r.component_max_ways) ||
         !int_entry(rd, *s, "component_max_extent_m", 1, 1000000, r.component_max_extent_m) ||
         !real_entry(rd, *s, "projection_invalid_max_fraction", 0.0, 1.0, r.projection_invalid_max_fraction) ||
-        !real_entry(rd, *s, "shared_min_cos", 0.0, 1.0, r.shared_min_cos) || !aux_lane_entry(rd, *s, r))
+        !real_entry(rd, *s, "shared_min_cos", 0.0, 1.0, r.shared_min_cos) ||
+        !real_entry(rd, *s, "at_grade_carry_max_m", 0.0, 50.0, r.at_grade_carry_max_m) || !aux_lane_entry(rd, *s, r))
         return fail();
     if (r.relax_min_m > r.relax_max_m) { rd.fail("surface: relax_min_m <= relax_max_m required"); return fail(); }
     r.content_sha256 = Sha256::of(bytes);
@@ -349,6 +350,90 @@ std::vector<std::int64_t> chain_ways(const Chain& c) {
 
 void push_unique(std::vector<std::int64_t>& v, std::int64_t w) { if (v.empty() || v.back() != w) v.push_back(w); }
 
+// The unit direction of a way end leaving `node`, read as the lane graph reads an arm (read_arm): the chord to the first node at least
+// direction_probe_m away along the way (its last node if it ends sooner). nullopt: no node or no distinct position.
+std::optional<std::pair<double, double>> end_direction(const RoadGraph& g, const RoadGraphNode& node, const LaneGraphEnd& e, double probe) {
+    const auto* w = find_way(g, e.way_id);
+    if (!w) return std::nullopt;
+    const std::ptrdiff_t step = e.leaves_node ? 1 : -1;
+    std::optional<geom::PointMm> far;
+    for (auto k = static_cast<std::ptrdiff_t>(e.ref) + step; k >= 0 && k < static_cast<std::ptrdiff_t>(w->node_ids.size()); k += step) {
+        const auto* n = find_node(g, w->node_ids[static_cast<std::size_t>(k)]);
+        if (!n) return std::nullopt;
+        if (n->position == node.position) continue;
+        far = n->position;
+        const double fx = mm(far->x - node.position.x), fy = mm(far->y - node.position.y);
+        if (std::sqrt(fx * fx + fy * fy) >= probe) break;
+    }
+    if (!far) return std::nullopt;
+    const double fx = mm(far->x - node.position.x), fy = mm(far->y - node.position.y), fl = std::sqrt(fx * fx + fy * fy);
+    if (!(fl > 0)) return std::nullopt;
+    return std::make_pair(fx / fl, fy / fl);
+}
+
+// ROADS R6 item 8 (2026-11-27): the leg a primary chain stopped at an at-grade node may carry its open interval onto (see
+// SharedInterval::primary_carry). The walk arrived on the chain's last leg; the continuation is that way's end leaving the node in the
+// walk direction, else the single other arm meeting the walk direction at or above shared_min_cos (two or more such arms: none).
+// Every remaining arm must leave on the far side (cross product sign in the walk frame); facing_left: the primary's facing side is
+// left of the walk. Reads only the node's own arms and their probe geometry, as the lane graph that flagged the node at-grade did.
+std::optional<ChainLeg> at_grade_carry(const RoadReferenceBuilder& b, const NodeLaneGraph& g, const ChainLeg& last, double chain_m,
+                                       bool facing_left, const LaneGraphRules& lg, const SurfacePlanRules& rules) {
+    if (!(rules.at_grade_carry_max_m > 0)) return std::nullopt;
+    const RoadGraph& gr = b.graph();
+    const auto* node = find_node(gr, g.node_id);
+    if (!node) return std::nullopt;
+    // the arriving end: the last leg's way, arriving at the node, the nearest ref past the leg's entry ref in the walk direction
+    const LaneGraphEnd* in = nullptr;
+    for (const auto& e : g.ends) {
+        if (e.way_id != last.way_id || e.leaves_node == last.leaves) continue;
+        if (last.leaves ? e.ref <= last.ref : e.ref >= last.ref) continue;
+        if (!in || (last.leaves ? e.ref < in->ref : e.ref > in->ref)) in = &e;
+    }
+    if (!in) return std::nullopt;
+    const double probe = static_cast<double>(lg.direction_probe_m);
+    const auto din = end_direction(gr, *node, *in, probe);
+    if (!din) return std::nullopt;
+    const double wx = -din->first, wy = -din->second;   // walk direction at the node
+    const LaneGraphEnd* cont = nullptr;
+    for (const auto& e : g.ends)
+        if (e.way_id == in->way_id && e.ref == in->ref && e.leaves_node != in->leaves_node) { cont = &e; break; }
+    struct Other { const LaneGraphEnd* e; double cos, cross; };
+    std::vector<Other> others;
+    for (const auto& e : g.ends) {
+        if (&e == in || &e == cont) continue;
+        const auto d = end_direction(gr, *node, e, probe);
+        if (!d) return std::nullopt;   // an arm whose side cannot be read: no carry
+        others.push_back({&e, wx * d->first + wy * d->second, wx * d->second - wy * d->first});
+    }
+    if (!cont) {
+        std::size_t hits = 0;
+        for (const auto& o : others) if (o.cos >= rules.shared_min_cos) { ++hits; cont = o.e; }
+        if (hits != 1) return std::nullopt;
+    }
+    for (const auto& o : others) {
+        if (o.e == cont) continue;
+        if (facing_left ? o.cross > 0 : o.cross < 0) return std::nullopt;   // an arm leaves on the facing side: the junction owns it
+    }
+    // the continuation's length to its next node (the stretch it starts at the node)
+    const auto st = stretch_at(b, cont->way_id, cont->ref, cont->leaves_node);
+    const auto* cw = find_way(gr, cont->way_id);
+    if (!st || !cw) return std::nullopt;
+    double len = 0;
+    for (std::uint32_t k = st->start_ref + 1; k <= st->end_ref && k < cw->node_ids.size(); ++k) {
+        const auto* p = find_node(gr, cw->node_ids[k - 1]);
+        const auto* q = find_node(gr, cw->node_ids[k]);
+        if (!p || !q) return std::nullopt;
+        const double dx = mm(q->position.x - p->position.x), dy = mm(q->position.y - p->position.y);
+        len += std::sqrt(dx * dx + dy * dy);
+    }
+    if (!(len > 0)) return std::nullopt;
+    ChainLeg leg;
+    leg.way_id = cont->way_id; leg.ref = cont->ref; leg.leaves = cont->leaves_node;
+    leg.from_m = chain_m;
+    leg.to_m = chain_m + std::min(rules.at_grade_carry_max_m, len);
+    return leg;
+}
+
 SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, const LaneGraphEnd& sec, const RoadRules& rr,
                        const LaneGraphRules& lg, const SurfacePlanRules& rules, GraphCache& cache, const XsOf& xs_of) {
     SharedInterval r;
@@ -389,6 +474,9 @@ SharedInterval measure(const RoadReferenceBuilder& b, const NodeLaneGraph& g, co
     r.primary_stop = cp.stop;
     r.secondary_legs = cs.legs;
     r.primary_legs = cp.legs;
+    if (cp.stop == ChainStop::AtGrade && !cp.legs.empty() && cp.stop_node != 0)
+        if (const auto c = at_grade_carry(b, graph_at(cache, b, cp.stop_node, rr, lg), cp.legs.back(), r.primary_chain_m, r.secondary_left, lg, rules))
+            r.primary_carry.push_back(*c);
     if (cs.s.empty() || cp.s.empty()) { r.no_partner = cs.s.empty() || cp.s.empty(); return r; }
     // The free facing gap at secondary chain station d (chain samples are 1 m apart): the secondary's facing edge projected onto the
     // nearest primary chain sample among the first d + 101
@@ -646,11 +734,15 @@ void build_open(const std::vector<SharedInterval>& intervals, const Live& live, 
     for (const auto& si : intervals) {
         if (!live(si) || (si.secondary_open_m <= 0 && si.primary_open_m <= 0)) continue;
         for (int which = 0; which < 2; ++which) {
-            const auto& legs = which == 0 ? si.secondary_legs : si.primary_legs;
             const double open = which == 0 ? si.secondary_open_m : si.primary_open_m;
             // facing side in the walk frame: the secondary faces right when it lies left of the primary
             const bool facing_walk_left = which == 0 ? !si.secondary_left : si.secondary_left;
-            for (const auto& leg : legs) {
+            // the primary's legs, then its at-grade carry leg (R6 item 8; reached only when rule c opened past the chain's end)
+            std::vector<const ChainLeg*> legs;
+            for (const auto& leg : which == 0 ? si.secondary_legs : si.primary_legs) legs.push_back(&leg);
+            if (which == 1) for (const auto& leg : si.primary_carry) legs.push_back(&leg);
+            for (const ChainLeg* lp : legs) {
+                const ChainLeg& leg = *lp;
                 if (leg.from_m >= open) break;
                 const SurfaceWay* w = way_of(leg.way_id);
                 if (!w) continue;
@@ -911,7 +1003,7 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
             return s;
         };
         for (auto& si : plan.intervals)
-            for (auto* legs : {&si.secondary_legs, &si.primary_legs})
+            for (auto* legs : {&si.secondary_legs, &si.primary_legs, &si.primary_carry})
                 for (auto& leg : *legs)
                     if (const std::size_t wi = way_index(leg.way_id); wi < nways) leg.ref_m = ref_station(wi, leg.ref);
         build_open(plan.intervals, live, [&](std::int64_t id) -> SurfaceWay* {

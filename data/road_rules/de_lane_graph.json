@@ -33,6 +33,7 @@
     "projection_invalid_max_fraction": { "value": 0.2, "source": "[assumed] ROADS N1 rule 4, 2026-11-22: a nose-search sample whose gap is below minus the primary and secondary paved widths (R2d ruling P1) projects onto the wrong part of the primary chain; a node with more than this share of such samples falls back (bad_projection)" },
     "shared_min_cos":         { "value": 0.5,  "source": "[assumed] ROADS R3 ruling A, 2026-11-22: below cos(theta) 0.5 (60 deg) between the secondary and the primary at an overlapping sample the node has no shared surface (fallback reason angle); to be set from the census theta distribution. ROADS ruling P2, 2026-11-23: moved from the profile block; the plan reads it at the node (an end below it is a junction, no shared interval) and the lane profile's rule 3 reads the same value" },
     "component_max_ways":     { "value": 64,   "source": "[assumed] go criterion: a surface component solved as one unit holds at most this many ways" },
+    "at_grade_carry_max_m":   { "value": 1.0,  "source": "[assumed] ROADS R6 item 8, 2026-11-27: ROADS rule c carries a primary's open interval across an at-grade chain stop onto its continuation by at most this; the home-box remainders clipped at such stops are 0.149-0.401 m (roads-1_chainstop4), so this covers a rounding remainder and never opens a junction mouth" },
     "component_max_extent_m": { "value": 1500, "source": "[assumed] go criterion: a component's claimed geometry fits a 1500 m bbox diagonal, about one L2 tile (1024 m) plus half a tile of context" }
 ,
     "aux_lane": {

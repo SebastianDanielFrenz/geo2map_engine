@@ -1005,6 +1005,18 @@ Evolution of the entry, not a new product:
    - no other arm at the stop node leaves on the facing side (the junction surface owns a facing-side mouth).
    The decision reads only the stop node's arms, so it is tile-invariant; the carried part goes into the continuation
    way's own list. Expected: 3 of the 4 nodes gain, 3158544185 stays clipped (a tertiary leaves on the facing side).
+   Done (ROADS R6 item 8, 2026-11-27): `SharedInterval::primary_carry` (`road_surface_plan.h`) holds the carry leg the
+   plan finds when the primary chain stops `AtGrade`: the arriving end is the chain's last way at the stop node, the
+   continuation is that way's end leaving the node, else the single other arm whose direction meets the walk direction at
+   or above `shared_min_cos`; every other arm must leave on the far side (cross-product sign in the walk frame). Arm
+   directions are read as the lane graph reads them (chord to the first node `direction_probe_m` away). The leg runs from
+   `primary_chain_m` to `primary_chain_m + min(at_grade_carry_max_m, the continuation's length to its next node)`; the
+   new key `surface.at_grade_carry_max_m` (`de_lane_graph.json`, 1.0 m, [assumed]: the home-box remainders are
+   0.149-0.401 m) bounds it, 0 switches it off. Only rule c reads it: `solve_lane_surfaces` clips an extension at the
+   carry leg's end instead of the chain's end, and `build_open` lets the opened primary interval run onto the leg. Home
+   box: the landings at 27240578, 2876845018 and 267009406 go from a listed g2 remainder of 0.149 / 0.304 / 0.401 m to
+   0; 3158544185 keeps 0.180 m (arm on the facing side); no other landing row changes. Test P10 in
+   `test_road_surface_plan.cpp`.
 
 9. **Auxiliary lane width and shoulder on a motorway/trunk primary (accepted for R6).** An auxiliary (added or
    dropped) lane on a motorway or trunk primary without width tags takes its lane width and shoulder from new
