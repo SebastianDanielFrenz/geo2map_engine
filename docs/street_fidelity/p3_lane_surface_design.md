@@ -1084,6 +1084,21 @@ Evolution of the entry, not a new product:
    min(`landing_arc_dev_mm_per_deg` 17.5 mm/deg x beta, `landing_arc_dev_max_mm` 600 mm), which is larger than the 0.5 m
    corridor at a break above about 28.6 deg. Needs a look at which is the right bound for a landing arc, the tolerance
    or the corridor (applying the corridor to every arc would shorten or remove some of these 231).
+   Done (ROADS R6 item 10, ruling B, 2026-11-27): the set is 234 of 712 symmetric arcs on d4aae57 (the 231 were counted on
+   an older tree). The tolerance is measured from the plain corner, the corridor from the OSM line, so the arc's deviation
+   stacks on the plain offset (215 of the 234 are over only because of the arc). Applying the corridor to every arc (option
+   A) would cost 76 more landings with a 2 m break over 20 deg and 30 lost arcs, so the corridor applies only where the
+   heading stays good: a symmetric arc (not lengthened by item 7) is replaced by the largest symmetric arc that passes item
+   7 (i)'s corridor check (K1 strict) when that arc's largest 2 m heading break of the centre (overlap part + d_p part), over
+   every 2 m window on a 0.25 m grid touching today's arc or the new one, is at most `landing_corridor_break_max_deg`
+   (`de_lane_graph.json`, 10 deg, [assumed]: half item 7's 20 deg defect level; 0 = off); with no arc inside the corridor,
+   or a larger break, today's arc stays. The windows cover today's arc too because a shorter arc can expose a plain corner
+   near the node: checking only the new arc's windows changed 68 rows and pushed one landing to a 22.4 deg break. Home
+   box: 64 landing rows change, all in the 234 set, none outside; their 2 m break median 5.38 -> 6.93 deg, max 13.48 ->
+   13.48; landings over 20 deg unchanged (37 arc rows, 59 in all); hard gates pass. The other 170 of the 234 keep today's arc:
+   corridor and heading genuinely conflict there (accepted, residual list below). G3xs11 moves (5 tiles of hoechst_a66,
+   re-recorded); G3xs does not (lane surfaces off). Test "B lane profile: a symmetric d_last' arc is limited to the frame
+   corridor when its break stays low (ROADS R6 item 10)" (sabotage SA57: the break gate ignored).
 
 ### 2.9 R6: default on (ROADS, 2026-11-27)
 
@@ -1117,8 +1132,9 @@ R6 bake (ROADS ruling, 2026-11-27): the first full home bake with the default fa
   (the check always passes) fails it.
 
 Open R6 residuals (accepted for the default switch, each listed with its census quantity):
-- Item 10: 231 symmetric d_last' arcs put the centre more than `frame_corridor_m` off the reference in [d_last',
-  d_last' + T] (deviation tolerance vs corridor, not decided).
+- Item 10: of the 234 symmetric d_last' arcs that put the centre more than `frame_corridor_m` off the reference in
+  [d_last', d_last' + T], 64 are corridor-limited; the rest keep their arc because the corridor-limited one would break
+  more than `landing_corridor_break_max_deg` (or none fits), excess up to 0.47 m (item 10's Done paragraph).
 - Item 6: 392776649 / way 34248410, a zero overlap part (every overlap target in [0, d_last'] is 0), h0 10.5 deg; the
   other 7 h0 rows over 1 deg have a data end.
 - Item 7: 26 tight-arc landings still break over 20 deg (19 corridor, 6 K1 cap, 1 at the node; item 7's Done paragraph).
