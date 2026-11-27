@@ -1074,3 +1074,54 @@ TEST_CASE("SV5 rule c: the primary's open interval covers the secondary's d_last
     REQUIRE(w12);
     for (const auto& o : w12->open) CHECK(o.to_m <= si->secondary_open_m + 1e-9);
 }
+
+TEST_CASE("SV6 a component over a section-9 format limit is served as a fallback (over_limit), never a tile error (ROADS R6 bake)", "[layer][roads][lane_surface]") {
+    // ROADS R6 bake ruling (2026-11-27): two home tiles failed "roads.geom section 9: gore polygon" (514 and 714 vertices over the 512
+    // limit). Every format limit is now checked per component before encoding. Each case shrinks one limit below what the fork fixture
+    // needs: the pass still succeeds, the component falls back with reason over_limit, and the tile builds and encodes. Sabotage SB2
+    // (lane_surface_over_limit returns "" always) fails every case: no component falls back and the built section breaks the shrunk limit.
+    const auto world = fork_graph();
+    const auto builder = RoadReferenceBuilder::make(world); REQUIRE(builder);
+    const auto base = solve_lane_surfaces(*builder, builtin_road_rules_de()); REQUIRE(base);
+    std::size_t solved = 0;
+    for (const auto& c : base->components) if (c.fallback == ProfileFallback::None) ++solved;
+    REQUIRE(solved > 0);
+    REQUIRE_FALSE(base->gores.empty());
+    REQUIRE_FALSE(base->ways.empty());
+    struct Case { const char* name; void (*shrink)(LaneSurfaceLimits&); };
+    const Case cases[] = {
+        {"gore points", [](LaneSurfaceLimits& L) { L.max_gore_points = 3; }},
+        {"runs", [](LaneSurfaceLimits& L) { L.max_runs = 1; }},
+        {"parts", [](LaneSurfaceLimits& L) { L.max_parts = 2; }},
+        {"knots", [](LaneSurfaceLimits& L) { L.max_knots = 1; }},
+        {"boundaries", [](LaneSurfaceLimits& L) { L.max_boundaries = 0; }},
+    };
+    for (const auto& cs : cases) {
+        INFO(cs.name);
+        LaneSurfaceLimits L = builtin_lane_surface_limits_de();
+        cs.shrink(L);
+        LaneSurfaceRules rules; rules.limits = &L;
+        const auto served = solve_lane_surfaces(*builder, builtin_road_rules_de(), rules); REQUIRE(served);
+        std::size_t over = 0;
+        for (const auto& c : served->components) if (c.fallback == ProfileFallback::OverLimit) ++over;
+        CHECK(over > 0);
+        for (const auto& w : served->ways)
+            for (const auto id : w.components) CHECK(served->component(id)->fallback == ProfileFallback::None);
+        // the tile through the deriver's build path
+        const TileKey key{zone, 2, 0, 0};
+        auto in = g2m_test::road_geom_inputs(world, key, true); REQUIRE(in);
+        std::vector<HeightTile> heights(in->dem_keys.size());
+        std::vector<const HeightTile*> views;
+        for (std::size_t i = 0; i < heights.size(); ++i) { heights[i].key = in->dem_keys[i]; g2m_test::fill_dem(heights[i], {}); views.push_back(&heights[i]); }
+        const auto dem = RoadDemSampler::make(views); REQUIRE(dem);
+        RoadProfileLimits limits; limits.reference.allow_curvature_exceptions = true;
+        RoadLaneSurfaceOptions options; options.enabled = true; options.rules = &rules;
+        const auto tile = build_road_geom_tile(in->tile, *dem, limits, &in->context, builtin_road_rules_de(), {}, nullptr, {}, options);
+        REQUIRE(tile);
+        CHECK(encode_road_geom(*tile));
+        // the section as the encoder checks it, against the limits in force (production: the same rule set builds and encodes)
+        CHECK(validate_lane_surface_section(tile->lane_surfaces, lane_surface_shapes(*tile), L));
+    }
+    // the shipped limits: nothing over (the check is an upper bound, not a new fallback of today's data)
+    for (const auto& c : base->components) CHECK(c.fallback != ProfileFallback::OverLimit);
+}

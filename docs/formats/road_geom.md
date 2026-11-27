@@ -308,7 +308,7 @@ Validation (hard errors, `tests/layer/test_road_lane_surface.cpp` LS3, LS6, LS7)
 - Components: a record lists 1..`max_record_components` (2) components, distinct,
   each listed with fallback 0; the section's component list is ascending and
   unique.
-- Gores: 3..`max_gore_points` (512) vertices, 0 <= widest <= `max_length_mm`, ascending and unique by (node,
+- Gores: 3..`max_gore_points` (2048, was 512 until the ROADS R6 bake ruling) vertices, 0 <= widest <= `max_length_mm`, ascending and unique by (node,
   secondary way).
 - The section has no trailing bytes.
 

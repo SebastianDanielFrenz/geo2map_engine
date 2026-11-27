@@ -64,10 +64,11 @@ void apply_open_extensions(SurfacePlan& plan, std::span<const ServedLaneSurfaces
     if (changed) rebuild_open_intervals(plan);
 }
 
-WayEdgeStretches way_edge_stretches(const LaneProfileSolver& solver, const MergedProfiles& mp, const MarkingTable& table) {
+WayEdgeStretches way_edge_stretches(const LaneProfileSolver& solver, const MergedProfiles& mp, const MarkingTable& table,
+                                    std::span<const char> skip) {
     WayEdgeStretches out;
     for (std::size_t i = 0; i < mp.components.size(); ++i) {
-        if (mp.profiles[i].fallback != ProfileFallback::None) continue;
+        if (mp.profiles[i].fallback != ProfileFallback::None || (i < skip.size() && skip[i])) continue;
         const ComponentMarkings mk = solver.markings(mp.components[i], mp.profiles[i], table);
         out.gore.insert(out.gore.end(), mk.gore_stretches.begin(), mk.gore_stretches.end());
         out.open.insert(out.open.end(), mk.open_stretches.begin(), mk.open_stretches.end());
@@ -80,6 +81,41 @@ WayEdgeStretches way_edge_stretches(const LaneProfileSolver& solver, const Merge
         v->erase(std::unique(v->begin(), v->end()), v->end());
     }
     return out;
+}
+
+std::string lane_surface_over_limit(const LaneProfileSolver& solver, const ComponentProfile& cp, const ComponentMarkings& mk,
+                                    const std::vector<std::int64_t>& closed, const LaneSurfaceLimits& L) {
+    const auto size_over = [](std::size_t n, std::int64_t limit) { return n > static_cast<std::size_t>(std::max<std::int64_t>(limit, 0)); };
+    const auto parts_over = [&](const std::vector<ProfilePart>& parts, std::size_t extra) -> const char* {
+        if (size_over(parts.size() + extra, L.max_parts)) return "part count";
+        for (const auto& p : parts) {
+            if (size_over(p.f.knots.size(), L.max_knots)) return "knot count";
+            for (const auto& k : p.f.knots) if (std::llround(std::abs(k.v_m) * 1000.0) > L.max_value_mm) return "knot value";
+        }
+        return nullptr;
+    };
+    if (size_over(1, L.max_record_components)) return "record component count";
+    for (const auto& p : cp.ways) {
+        const auto open = solver.served_open(p.way_id, closed);
+        if (size_over(open.size(), L.max_open)) return "open count";
+        std::size_t nodes[2] = {0, 0};   // an entry may merge the intervals of one side: their nodes together bound any merged interval
+        for (const auto& o : open) nodes[o.left ? 1 : 0] += o.nodes.size();
+        if (size_over(nodes[0], L.max_open_nodes) || size_over(nodes[1], L.max_open_nodes)) return "open nodes";
+        if (const char* e = parts_over(p.offset, 2 + open.size())) return e;
+        for (const auto& band : p.width) if (const char* e = parts_over(band, 2)) return e;
+        std::size_t boundaries = 0;
+        for (const auto& b : mk.boundaries) {
+            if (b.way_id != p.way_id) continue;
+            ++boundaries;
+            if (size_over(b.runs.size(), L.max_runs)) return "run count";
+        }
+        if (size_over(boundaries, L.max_boundaries)) return "boundary count";
+    }
+    for (const auto& g : mk.gores) {
+        if (size_over(g.polygon.size(), L.max_gore_points)) return "gore polygon";
+        if (std::llround(g.widest_m * 1000.0) > L.max_length_mm) return "gore width";
+    }
+    return {};
 }
 
 Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& builder, const RoadRules& road_rules, const LaneSurfaceRules& rules,
@@ -136,15 +172,61 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
     std::vector<Piece> pieces;
     // ROADS C2 ruling (2026-11-26): the gore stretch list is a property of the way - built once from each landing's owning
     // component, read by every component that contains the way
-    const WayEdgeStretches shared_edges = rules.share_way_edges ? way_edge_stretches(solver, mp, rules.marking_table()) : WayEdgeStretches{};
+    // ROADS R6 bake ruling (2026-11-27): a solved component whose section-9 data exceeds a format limit (lane_surface_over_limit) is
+    // served as a fallback (OverLimit), never a tile error. The check reads the component's own whole-way data, so every tile that
+    // serves the component decides alike. A way in two solved components sums both components' parts and runs per function. The
+    // shared gore / open lists leave such components out (as any fallback), which can change other components' markings, so the
+    // check repeats until no further component is added (the set only grows: at most one pass per component).
+    const auto& L = rules.surface_limits();
+    const std::size_t nc = mp.components.size();
+    std::vector<char> over(nc, 0);
+    std::vector<std::vector<std::int64_t>> closed_of(nc);
+    std::vector<ComponentMarkings> marks(nc);
+    for (std::size_t i = 0; i < nc; ++i) if (mp.profiles[i].fallback == ProfileFallback::None) closed_of[i] = solver.junction_nodes(mp.profiles[i]);
+    for (std::size_t pass = 0; pass <= nc; ++pass) {
+        const WayEdgeStretches shared_edges = rules.share_way_edges ? way_edge_stretches(solver, mp, rules.marking_table(), over) : WayEdgeStretches{};
+        bool added = false;
+        for (std::size_t i = 0; i < nc; ++i) {
+            if (mp.profiles[i].fallback != ProfileFallback::None || over[i]) continue;
+            marks[i] = solver.markings(mp.components[i], mp.profiles[i], rules.marking_table(), rules.share_way_edges ? &shared_edges : nullptr);
+            if (!lane_surface_over_limit(solver, mp.profiles[i], marks[i], closed_of[i], L).empty()) { over[i] = 1; added = true; }
+        }
+        // a way in two solved components: both components' parts per function and runs per boundary together
+        std::map<std::int64_t, std::vector<std::size_t>> owners;
+        for (std::size_t i = 0; i < nc; ++i)
+            if (mp.profiles[i].fallback == ProfileFallback::None && !over[i])
+                for (const auto& p : mp.profiles[i].ways) owners[p.way_id].push_back(i);
+        for (const auto& [way_id, idx] : owners) {
+            if (idx.size() != 2) continue;
+            const auto profile_of = [&](std::size_t i) -> const WayProfile* {
+                for (const auto& p : mp.profiles[i].ways) if (p.way_id == way_id) return &p;
+                return nullptr;
+            };
+            const WayProfile* a = profile_of(idx[0]); const WayProfile* b = profile_of(idx[1]);
+            if (!a || !b || a->width.size() != b->width.size()) continue;   // the frame check below reports it
+            std::vector<std::int64_t> closed = closed_of[idx[0]];
+            closed.insert(closed.end(), closed_of[idx[1]].begin(), closed_of[idx[1]].end());
+            std::sort(closed.begin(), closed.end()); closed.erase(std::unique(closed.begin(), closed.end()), closed.end());
+            const std::size_t open = solver.served_open(way_id, closed).size();
+            bool o = a->offset.size() + b->offset.size() + 2 + open > static_cast<std::size_t>(std::max<std::int64_t>(L.max_parts, 0));
+            for (std::size_t band = 0; band < a->width.size() && !o; ++band)
+                o = a->width[band].size() + b->width[band].size() + 2 > static_cast<std::size_t>(std::max<std::int64_t>(L.max_parts, 0));
+            std::map<std::uint16_t, std::size_t> runs;
+            for (const std::size_t i : idx) for (const auto& bm : marks[i].boundaries) if (bm.way_id == way_id) runs[bm.boundary] += bm.runs.size();
+            for (const auto& [bd, n] : runs) o = o || n > static_cast<std::size_t>(std::max<std::int64_t>(L.max_runs, 0));
+            o = o || 2 > L.max_record_components;
+            if (o) { over[idx[0]] = over[idx[1]] = 1; added = true; }
+        }
+        if (!added) break;
+    }
     for (std::size_t i = 0; i < mp.components.size(); ++i) {
         const auto& c = mp.components[i];
         const auto& cp = mp.profiles[i];
-        out.components.push_back({c.id, cp.fallback});
+        out.components.push_back({c.id, over[i] ? ProfileFallback::OverLimit : cp.fallback});
         for (const auto w : c.ways) out.way_component.push_back({w, c.id});
-        if (cp.fallback != ProfileFallback::None) continue;
-        const std::vector<std::int64_t> closed = solver.junction_nodes(cp);
-        ComponentMarkings mk = solver.markings(c, cp, rules.marking_table(), rules.share_way_edges ? &shared_edges : nullptr);
+        if (cp.fallback != ProfileFallback::None || over[i]) continue;
+        const std::vector<std::int64_t>& closed = closed_of[i];
+        ComponentMarkings& mk = marks[i];
         for (const auto& p : cp.ways) {
             Piece piece; piece.way_id = p.way_id; piece.component = c.id; piece.index = i; piece.profile = &p; piece.closed = closed;
             for (auto& b : mk.boundaries) if (b.way_id == p.way_id) piece.boundaries.push_back(std::move(b));

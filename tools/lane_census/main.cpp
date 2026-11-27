@@ -2069,6 +2069,9 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     using Key = std::tuple<std::int64_t, std::uint32_t, std::uint32_t>;
     Col all, inner;
     std::size_t roundtrip_bad = 0, tiles_missing = 0, encode_fail = 0, tile_messages = 0;
+    // ROADS R6 bake (2026-11-27): a tile served on one side only, or failing on both for a reason other than coverage, is named
+    // (GFAIL) and the on side's failures are a hard gate; before, tiles_missing_one_side only counted them
+    std::size_t on_failed = 0, off_failed = 0;
     std::map<Key, LaneSurfaceRecord> first_record;   // one way's record in every tile: the first one seen
     std::size_t record_checks = 0, record_mismatch = 0;
     std::set<Key> compared;                          // served vs solver once per (way, stretch)
@@ -2138,6 +2141,12 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
             const auto off = offs[i].value(), on = ons[i].value();
             if (!off || !on) {
                 if (bool(off) != bool(on)) ++tiles_missing;
+                const auto failed = [](auto& t, bool ok) { return !ok && t.message() != "outside coverage"; };
+                const bool fail_off = failed(offs[i], bool(off)), fail_on = failed(ons[i], bool(on));
+                if (fail_off) ++off_failed;
+                if (fail_on) ++on_failed;
+                if (fail_off || fail_on)
+                    std::printf("GFAIL %d/%d off \"%s\" on \"%s\"\n", tx, ty, off ? "ok" : offs[i].message().c_str(), on ? "ok" : ons[i].message().c_str());
                 if (tile_messages < 5)   // the first few reasons, so an empty release is not silent
                     std::fprintf(stderr, "tile %d/%d: off state %d \"%s\", on state %d \"%s\"\n", tx, ty, static_cast<int>(offs[i].state()),
                                  offs[i].message().c_str(), static_cast<int>(ons[i].state()), ons[i].message().c_str());
@@ -2478,6 +2487,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     cols("all", all);
     cols("inner", inner);
     std::printf("GSUM tiles_missing_one_side %zu\nGSUM encode_failures %zu\nGSUM roundtrip_mismatch_tiles %zu\n", tiles_missing, encode_fail, roundtrip_bad);
+    std::printf("GSUM tiles_failed off %zu on %zu\n", off_failed, on_failed);
     std::printf("GSUM record_cross_tile_checks %zu\nGSUM record_cross_tile_mismatch %zu\n", record_checks, record_mismatch);
     std::printf("GSUM region_solved_components %zu\nGSUM region_fallback_components %zu\nGSUM tile_fallback_components_seen %zu\n",
                 solved_components, fallback_components, tile_fallback_components.size());
@@ -2744,7 +2754,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     // hard gates (ROADS 2026-11-25): tile independence of the reference line, the free ends' dropped / kept / clipped rule
     const bool gates_ok = cross_diff == 0 && ref_inner_diff == 0 && inner_n_over == 0 && free_class_disagree == 0 && dropped_centre_diff == 0 && kept_surface_diff <= static_cast<double>(L.value_step_mm) &&
                           clipped_open_diff <= static_cast<double>(L.value_step_mm) && clipped_solved_diff == 0 && owned_piece_diff == 0 &&
-                          piece_disagree == 0 && clip_step_over == 0 && fallback_gate_ok && landing_gates_ok;
+                          piece_disagree == 0 && clip_step_over == 0 && fallback_gate_ok && landing_gates_ok && on_failed == 0;
     std::printf("GSUM hard_gates %s\n", gates_ok ? "pass" : "FAIL");
     return gates_ok ? 0 : 2;
 }
@@ -2755,10 +2765,30 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
 // and elev.base inputs read from it. Reported per box: the adding passes (a closure round that names a new graph tile costs one pass,
 // so every closure's rounds are at most the passes), the input count (kMaxInputHashes), the input bytes (kMaxBodyRawSize, the
 // deriver's budget), the roads.graph tiles pulled, and the largest OverExtent component of the region plan (the ring stops there).
+// ROADS R6 bake ruling (2026-11-27): after the discovery loop each tile is derived from exactly those inputs (elev.base with its
+// body), so a derive failure the replay cannot see (the dependency count check, a section-9 encode limit) is counted: one HFAIL line
+// per failing tile and GSUM headroom_derive_errors. A roads.graph or elev.base tile outside the release's coverage (the manifest
+// of a terrain service opened on the store, as the server decides it) is an absent input with outside_coverage, as served.
+// elev.base is a derived layer: a tile the source store does not hold comes from that service (raw_tile), as the bake derives it.
 constexpr int kClosureRounds = 256;   // = kRoadClosureMaxRounds (src/layer/derive_road_geom.cpp); de.json at R6
-int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const TileKey& k1) {
+int run_headroom(TileStore& store, const std::string& store_dir, const char* scope, const TileKey& k0, const TileKey& k1) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
+    g2m::world::TerrainServiceConfig svc_cfg;   // the release manifest (coverage) and the elev.base tiles the source store does not hold (derived, as served)
+    svc_cfg.stores.source_dir = store_dir;
+    svc_cfg.stores.source_scope = scope;
+    svc_cfg.stores.source_read_only = true;
+    svc_cfg.stores.derived_dir = (std::filesystem::temp_directory_path() / "g2m_lane_census_headroom").string();
+    svc_cfg.layers.lane_surfaces = true;
+    svc_cfg.zone = k0.zone;
+    auto svc = g2m::world::TerrainService::open(svc_cfg);
+    if (!svc) { std::cerr << "open: " << svc.error().message << '\n'; return 1; }
+    const ReleaseLayer* graph_cov = (*svc)->manifest().find_layer(std::string(kRoadGraphLayer));
+    const ReleaseLayer* elev_cov = (*svc)->manifest().find_layer(std::string(kElevBaseLayer));
+    const auto outside = [&](const InputTileRef& ref) {   // = server.cpp outside_coverage
+        const ReleaseLayer* l = ref.layer == kRoadGraphLayer ? graph_cov : ref.layer == kElevBaseLayer ? elev_cov : nullptr;
+        return l && l->availability != Availability::Unavailable && !l->coverage.covers(ref.key);
+    };
     {   // the largest over-extent component the ring walk follows to its extent bound
         std::vector<RoadGraph> graphs;
         for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
@@ -2787,12 +2817,13 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
     const RoadGeomDeriver deriver(opts);
     const std::size_t max_stages = std::clamp<std::size_t>(deriver.discovery_stages(), 1, IDeriver::kMaxDiscoveryStages);
     std::mutex mu;
-    std::map<InputTileRef, std::shared_ptr<const InputTile>> cache;   // graph tiles with body, elev.base tiles header only
+    std::map<InputTileRef, std::shared_ptr<const InputTile>> cache;   // graph and elev.base tiles with body
     const auto fetch = [&](const InputTileRef& ref) -> Result<std::shared_ptr<const InputTile>> {
         { std::lock_guard lock(mu); const auto it = cache.find(ref); if (it != cache.end()) return it->second; }
         auto in = std::make_shared<InputTile>();
         in->ref = ref;
-        if (ref.layer == kRoadGraphLayer) {
+        if (outside(ref)) in->outside_coverage = true;   // absent: no header
+        else if (ref.layer == kRoadGraphLayer) {
             RoadGraphDeriver gd;
             std::vector<InputTile> gin;
             for (const auto& r : gd.inputs_for(ref.key)) {
@@ -2810,13 +2841,21 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
         } else {
             auto tile = store.get({scope, ref.layer, ref.key});
             if (!tile) return tile.error();
-            if (*tile) { in->header = std::move((*tile)->header); in->header->body_size = (*tile)->body.size(); }   // the body is never read
+            if (*tile) { in->header = std::move((*tile)->header); in->body = std::move((*tile)->body); in->header->body_size = in->body.size(); }
+            else if (ref.layer == kElevBaseLayer) {   // a derived layer the source store may not hold: the service derives it, as served
+                auto t = (*svc)->raw_tile(ref.layer, ref.key, g2m::world::Priority::Gate);
+                t.wait_for(std::chrono::minutes(60));
+                const auto raw = t.value();
+                if (!raw) return Error{ErrorCode::NotFound, "elev.base " + std::to_string(ref.key.x) + "/" + std::to_string(ref.key.y) + ": " + t.message()};
+                in->header = raw->header;
+                in->body.assign(raw->container.end() - static_cast<std::ptrdiff_t>(raw->header.body_size), raw->container.end());
+            }
         }
         std::shared_ptr<const InputTile> c = in;
         std::lock_guard lock(mu);
         return cache.emplace(ref, c).first->second;
     };
-    struct Row { std::size_t passes = 0, inputs = 0, graph = 0; std::uint64_t bytes = 0; bool stage_cap = false; std::string error; };
+    struct Row { std::size_t passes = 0, inputs = 0, graph = 0; std::uint64_t bytes = 0; bool stage_cap = false; std::string error, derive_error; };
     std::vector<TileKey> keys;
     for (std::int32_t ty = k0.y; ty <= k1.y; ++ty)
         for (std::int32_t tx = k0.x; tx <= k1.x; ++tx) { TileKey key = k0; key.x = tx; key.y = ty; keys.push_back(key); }
@@ -2849,6 +2888,24 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
                 if (added) ++row.passes;
             }
             row.stage_cap = added;   // the last allowed stage still named new tiles: the served derive would fail
+            if (row.error.empty() && !row.stage_cap) {
+                std::vector<InputTile> inputs;
+                for (const auto& h : held) {
+                    inputs.push_back(*h);
+                }
+                if (row.derive_error.empty()) {
+                    std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) { return a.ref < b.ref; });
+                    const auto derived = deriver.derive({keys[i], 0, inputs});
+                    if (!derived) {
+                        row.derive_error = derived.error().message;
+                        for (const auto& x : inputs)   // name the first input the deriver may call absent
+                            if (!x.header && !x.outside_coverage) {
+                                row.derive_error += " (first header-less input " + x.ref.layer + " " + std::to_string(x.ref.key.x) + "/" + std::to_string(x.ref.key.y) + ")";
+                                break;
+                            }
+                    }
+                }
+            }
             row.inputs = held.size();
             for (const auto& h : held) {
                 if (h->header) row.bytes += h->header->body_size;
@@ -2860,13 +2917,17 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
     const unsigned n = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
     for (unsigned k = 0; k < n; ++k) pool.emplace_back(work);
     for (auto& th : pool) th.join();
-    Row mx; std::size_t errors = 0, capped = 0, half = 0, considered = 0;
+    Row mx; std::size_t errors = 0, capped = 0, half = 0, considered = 0, derive_errors = 0;
     std::size_t at_passes = 0, at_inputs = 0, at_bytes = 0, at_graph = 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto& r = rows[i];
         if (!r.error.empty()) { if (r.error != "no graph tile") { ++errors; if (errors <= 5) std::fprintf(stderr, "tile %d/%d: %s\n", keys[i].x, keys[i].y, r.error.c_str()); } continue; }
         ++considered;
         if (r.stage_cap) ++capped;
+        if (!r.derive_error.empty()) {
+            ++derive_errors;
+            std::printf("HFAIL %d/%d \"%s\"\n", keys[i].x, keys[i].y, r.derive_error.c_str());
+        }
         if (r.passes > mx.passes) { mx.passes = r.passes; at_passes = i; }
         if (r.inputs > mx.inputs) { mx.inputs = r.inputs; at_inputs = i; }
         if (r.bytes > mx.bytes) { mx.bytes = r.bytes; at_bytes = i; }
@@ -2876,6 +2937,7 @@ int run_headroom(TileStore& store, const char* scope, const TileKey& k0, const T
     }
     const auto at = [&](std::size_t i) { return std::to_string(keys[i].x) + "/" + std::to_string(keys[i].y); };
     std::printf("GSUM headroom_tiles %zu errors %zu stage_cap_hits %zu over_half_a_cap %zu\n", considered, errors, capped, half);
+    std::printf("GSUM headroom_derive_errors %zu\n", derive_errors);
     std::printf("GSUM headroom_adding_passes_max %zu (tile %s; cap %zu discovery stages; every closure's rounds <= passes, cap %d rounds)\n",
                 mx.passes, at(at_passes).c_str(), max_stages, kClosureRounds);
     std::printf("GSUM headroom_inputs_max %zu (tile %s; cap %zu)\n", mx.inputs, at(at_inputs).c_str(), kMaxInputHashes);
@@ -2953,7 +3015,7 @@ int main(int argc, char** argv) {
         cache.emplace(std::make_pair(k.y, k.x), ptr);
         return ptr;
     };
-    if (headroom) return run_headroom(**store, scope.c_str(), *k0, *k1);
+    if (headroom) return run_headroom(**store, store_dir, scope.c_str(), *k0, *k1);
     if (!gates_dir.empty()) return run_gates(**store, store_dir, scope.c_str(), *k0, *k1, gates_dir);
     if (profiles) return run_profiles(**store, scope.c_str(), *k0, *k1, geom ? gbox : nullptr);
     if (surfaces) return run_surfaces(**store, scope.c_str(), *k0, *k1, geom ? gbox : nullptr);

@@ -49,6 +49,9 @@ struct BakeOptions {
     // The roads.geom deriver's lane surfaces (RoadGeomDeriverOptions::lane_surfaces; encoding 11, on by default since
     // ROADS R6 - bake.cpp checks the defaults agree). false bakes encoding 10 (g2m_tiler bake --no-lane-surfaces).
     bool lane_surfaces = true;
+    // Only these tiles (any level; a target of another tile is skipped), empty = every tile of the coverage. A reproduction and
+    // regression aid (g2m_tiler bake --keys): a failing tile of a full bake is re-derived alone through the same server path.
+    std::vector<TileKey> only_keys;
 };
 
 struct BakeLevelReport {

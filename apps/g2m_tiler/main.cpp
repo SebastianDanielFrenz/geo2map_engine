@@ -46,7 +46,7 @@
 //          needed this. --interior-only restricts to the region's interior
 //          tiles and fails (exit 1) if any of them carry NoData)
 //   bake --store DIR --scope SCOPE --derived DIR --layers L[,L...]
-//        [--levels LO-HI] [--jobs N] [--pin] [--keep-going] [--no-lane-surfaces]
+//        [--levels LO-HI] [--jobs N] [--pin] [--keep-going] [--no-lane-surfaces] [--keys K1,K2,...]
 //        (--no-lane-surfaces: roads.geom without lane surfaces, encoding 10;
 //        the default is on since ROADS R6)
 //        (--keep-going: a failing tile is listed in the report's
@@ -253,7 +253,7 @@ int usage() {
                  "  diff-scopes --a DIR:SCOPE --b DIR:SCOPE\n"
                  "  check-dem-nodata --store DIR --scope SCOPE --resolved PATH [--interior-only]\n"
                  "  bake --store DIR --scope SCOPE --derived DIR --layers L[,L...]\n"
-                 "       [--levels LO-HI] [--jobs N] [--pin] [--keep-going] [--no-lane-surfaces]\n";
+                 "       [--levels LO-HI] [--jobs N] [--pin] [--keep-going] [--no-lane-surfaces] [--keys K1,K2,...]\n";
     return 1;
 }
 
@@ -1319,6 +1319,17 @@ int cmd_bake(const Args& args) {
     options.pin = args.flag("pin");
     options.keep_going = args.flag("keep-going");
     options.lane_surfaces = !args.flag("no-lane-surfaces");
+    // --keys: only these packed tile keys (as a bake report lists them), to re-derive failing tiles alone
+    if (const auto keys = args.get("keys")) {
+        std::size_t at = 0;
+        while (at <= keys->size()) {
+            const std::size_t end = std::min(keys->find(',', at), keys->size());
+            const auto key = g2m::TileKey::unpack(std::stoull(keys->substr(at, end - at)));
+            if (!key) { std::cerr << "g2m_tiler bake: invalid --keys entry\n"; return 1; }
+            options.only_keys.push_back(*key);
+            at = end + 1;
+        }
+    }
 
     // Opened read_only (PLAN.md G2.0's TileStoreConfig::read_only): a bake
     // source is a finished, --pin'd release scope (never a store still

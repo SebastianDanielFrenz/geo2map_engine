@@ -81,7 +81,7 @@
     "max_boundaries":   { "value": 64,     "source": "[assumed] ROADS R5 addition a: marked interior boundaries per section-9 entry, lane_graph.max_lanes_per_side on both sides" },
     "max_runs":         { "value": 1024,   "source": "[assumed] ROADS R5 addition a: marking runs per boundary (the R4 census has fewer than 20 on any boundary)" },
     "max_record_components": { "value": 2, "source": "[assumed] ROADS ruling D2 (2026-11-25): solved components per section-9 record; a way has two ends and anchors exist only at way ends, so a way lies in at most two components" },
-    "max_gore_points":  { "value": 512,    "source": "[assumed] ROADS R5 addition a: vertices per gore polygon (1 m samples on both facing edges up to the open end)" },
+    "max_gore_points":  { "value": 2048,   "source": "[assumed] ROADS R5 addition a, raised by the ROADS R6 bake ruling 2026-11-27 (was 512): vertices per gore polygon, 1 m samples on both facing edges up to the open end, so gores up to about 1 km; the home-box maximum is 714 (a 358 m secondary gore). A component whose gore exceeds it is served as a fallback (over_limit)" },
     "max_value_mm":     { "value": 100000, "source": "[assumed] ROADS R5 addition a: |knot value| of an offset or width part, 100 m" },
     "max_length_mm":    { "value": 100000000, "source": "[assumed] ROADS R5 addition a: an entry's length, a knot station delta, a run, a gore's widest, 100 km = the reference fitter's max_length_m" },
     "station_step_mm":  { "value": 1,      "source": "[assumed] ROADS R5 addition a: quantisation of stored stations, open ends and runs (design 2.7: integer mm)" },

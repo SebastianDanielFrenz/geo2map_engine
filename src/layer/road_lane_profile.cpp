@@ -186,6 +186,7 @@ const char* profile_fallback_name(ProfileFallback f) {
     case ProfileFallback::Shear: return "shear";
     case ProfileFallback::Mesh: return "mesh";
     case ProfileFallback::NoseOutsideComponent: return "nose_outside_component";
+    case ProfileFallback::OverLimit: return "over_limit";
     case ProfileFallback::Length: return "length";
     }
     return "?";
