@@ -15,6 +15,9 @@
 #include <set>
 #include <utility>
 
+static_assert(g2m::import::BakeOptions{}.lane_surfaces == g2m::RoadGeomDeriverOptions{}.lane_surfaces,
+              "BakeOptions::lane_surfaces and RoadGeomDeriverOptions::lane_surfaces must have the same default");
+
 namespace g2m::import {
 namespace {
 
@@ -100,6 +103,7 @@ Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::strin
     const bool include_fields = std::find(options.layers.begin(), options.layers.end(), std::string(kFieldsGeomLayer)) != options.layers.end();
     const bool include_soil = std::find(options.layers.begin(), options.layers.end(), std::string(kSoilGridLayer)) != options.layers.end();
     BuiltinTerrainDerivers derivers;
+    derivers.geometry = RoadGeomDeriver(RoadGeomDeriverOptions{options.lane_surfaces});
     LocalReleaseParams params = builtin_local_release_params(scope, derivers, /*sources=*/{}, include_roads, include_geometry, include_carved, include_classes, include_rail, include_fields, include_soil);
     Result<ReleaseManifest> manifest_r = make_local_release(sources, params);
     if (!manifest_r) return manifest_r.error();

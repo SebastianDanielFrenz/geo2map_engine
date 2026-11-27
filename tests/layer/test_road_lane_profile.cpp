@@ -1476,12 +1476,21 @@ TEST_CASE("V1 lane profile: an interval-order cycle is solved by sweeps", "[laye
     CHECK(base.order_max_sweeps == 4);
     const auto s = v1_cycle_component(base);
     REQUIRE(s);
-    // PINNED (ROADS ruling on V1, 2026-11-24): the fixture fails I5, the secondary's node-push c0 not decayed at the located nose
-    // (way 105, s 9.79), the residual accepted with ruling Z4 (552866 / 558215 / 1038636375 in the region). When that residual is
-    // fixed this check fails and is updated deliberately.
-    CHECK(s->cp.fallback == ProfileFallback::I5);
-    CHECK(s->cp.report.margin[4] > -0.40);
-    CHECK(s->cp.report.margin[4] < -0.30);
+    // PINNED (ROADS ruling on V1, 2026-11-24; re-pinned with ROADS R6 item 6, 2026-11-27): the fixture failed I5, the secondary's
+    // node-push c0 not decayed at the located nose (way 105, s 9.79), the residual accepted with ruling Z4 (552866 / 558215 /
+    // 1038636375 in the region). Its free overlap closes before the first nose_step_m sample; with the fine data end
+    // (landing_fine_data_end) the overlap part keeps a data stretch and I5 passes. The old pin is the switch-off control below.
+    CHECK(s->cp.fallback == ProfileFallback::None);
+    CHECK(s->cp.report.margin[4] >= 0.0);
+    {
+        auto nofine = base;
+        nofine.landing_fine_data_end = false;
+        const auto so = v1_cycle_component(nofine);
+        REQUIRE(so);
+        CHECK(so->cp.fallback == ProfileFallback::I5);
+        CHECK(so->cp.report.margin[4] > -0.40);
+        CHECK(so->cp.report.margin[4] < -0.30);
+    }
     CHECK(s->cp.order_sweeps >= 2);
     CHECK(s->cp.order_sweeps <= 3);
     CHECK(s->cp.order_change_m >= 0.0);
@@ -1981,5 +1990,70 @@ TEST_CASE("B lane profile: a tight d_last' arc lengthens its ramp-out side, gate
         CHECK(b.arc_r_m < c.arc_r_m);
         CHECK(b.arc_r_m > a.arc_r_m);
         CHECK(b.brk_deg < a.brk_deg);
+    }
+}
+
+// ROADS R6 item 6 ruling B: a lane-linked fork whose single-lane branch leaves at 30 deg, so the free overlap closes at 4.56 m, before
+// the first nose_step_m sample. Without a coarse data end the overlap part is the one-knot curve with node slope 0: the centre leaves
+// the node 29.95 deg off the linked lane and I5 falls back. With the d_last' search anchored at the node, d_last' is the 4 m sample,
+// the node slope is the lane's and the gates hold. A 20 deg fork of the same roads (overlap closing at 7.32 m, a coarse data end at
+// 5 m) is the control: byte-identical with the switch on or off.
+// Recorded sabotage SA56: the fine search disabled (its condition never true) - d_last_loc stays -1, h0 29.95 deg, fallback I5, and
+// five CHECKs on the 30 deg fork fail (fallback, d_last_coarse, d_last_loc > 0, h0 <= 1 deg, g1 measured).
+TEST_CASE("B lane profile: an overlap closing before the first nose_step_m sample ends its data on the fine samples (ROADS R6 item 6)", "[layer][lane_profile][roads]") {
+    const auto fork = [](int x5, int y5) {
+        return graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {x5, y5}}, {4, {x5 + 400, y5 - 150}}},
+            {way(11, {1, 2}, oneway(2)), way(10, {2, 3}, oneway(1)), way(12, {2, 5, 4}, oneway(1, "tertiary"))});
+    };
+    const auto rules = builtin_lane_profile_rules_de();
+    REQUIRE(rules.landing_fine_data_end);
+    const double nose = static_cast<double>(builtin_surface_plan_rules_de().nose_step_m);
+    auto old = rules;
+    old.landing_fine_data_end = false;
+    {   // 30 deg: the overlap closes at 4.56 m
+        const auto g = fork(26, -15);
+        const auto s = solve_with(g, 12, rules);
+        REQUIRE(s);
+        const auto* n = note_of(s->cp, 2, 12);
+        REQUIRE(n);
+        CAPTURE(n->open_m, n->d_last_coarse, n->d_last_loc, n->h0_deg, n->g1_dev_m, n->node_slope_source, profile_fallback_name(s->cp.fallback));
+        CHECK(n->open_m < nose);
+        CHECK(s->cp.fallback == ProfileFallback::None);
+        CHECK(n->d_last_coarse == 0.0);
+        CHECK(n->d_last_loc > 0.0);
+        CHECK(n->d_last_loc < nose);
+        CHECK(n->node_slope_source == 1);
+        CHECK(n->h0_deg >= 0.0);
+        CHECK(n->h0_deg <= 1.0);
+        CHECK(n->g1_dev_m >= 0.0);
+        CHECK(n->g1_dev_m <= 0.05);
+        const auto so = solve_with(g, 12, old);
+        REQUIRE(so);
+        const auto* no = note_of(so->cp, 2, 12);
+        REQUIRE(no);
+        CAPTURE(no->d_last_loc, no->h0_deg, profile_fallback_name(so->cp.fallback));
+        CHECK(no->d_last_loc < 0.0);                                  // control: no data end, the one-knot curve
+        CHECK(no->h0_deg > rules.landing_node_heading_tol_deg);
+    }
+    {   // 20 deg: a coarse data end exists, the ruling does not apply
+        const auto g = fork(28, -10);
+        const auto a = solve_with(g, 12, rules), b = solve_with(g, 12, old);
+        REQUIRE(a);
+        REQUIRE(b);
+        const auto* na = note_of(a->cp, 2, 12);
+        const auto* nb = note_of(b->cp, 2, 12);
+        REQUIRE(na);
+        REQUIRE(nb);
+        CAPTURE(na->open_m, na->d_last_coarse, na->d_last_loc);
+        CHECK(na->d_last_coarse >= nose);
+        CHECK(a->cp.fallback == b->cp.fallback);
+        REQUIRE(a->cp.ways.size() == b->cp.ways.size());
+        for (std::size_t i = 0; i < a->cp.ways.size(); ++i) {
+            CHECK(a->cp.ways[i].way_id == b->cp.ways[i].way_id);
+            CHECK(a->cp.ways[i].offset == b->cp.ways[i].offset);
+        }
+        CHECK(na->d_last_loc == nb->d_last_loc);
+        CHECK(na->h0_deg == nb->h0_deg);
+        CHECK(na->g1_dev_m == nb->g1_dev_m);
     }
 }

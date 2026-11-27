@@ -599,11 +599,12 @@ TEST_CASE("E6b the terrain carve merges each entry's record with it and reads ki
 TEST_CASE("E7 the same way from two tiles gives identical bytes: the ring walk fetches the component's far tile", "[layer][roads][lane_surface]") {
     const auto world = rejoin_graph();
     const TileKey t0{zone, 2, 0, 0}, t1{zone, 2, 1, 0}, t2{zone, 2, 2, 0};
-    // off: the deriver is as before
-    CHECK(RoadGeomDeriver{}.discovery_stages() == 24);
+    // off: the deriver is as before (on is the default since ROADS R6)
+    CHECK(RoadGeomDeriver(RoadGeomDeriverOptions{false}).discovery_stages() == 24);
     CHECK(RoadGeomDeriver(RoadGeomDeriverOptions{true}).discovery_stages() == 48);
-    CHECK(road_geom_config_text() == road_geom_config_text(RoadGeomDeriverOptions{false}));
-    CHECK(road_geom_config_text(RoadGeomDeriverOptions{true}) != road_geom_config_text());
+    CHECK(RoadGeomDeriver{}.discovery_stages() == 48);
+    CHECK(road_geom_config_text() == road_geom_config_text(RoadGeomDeriverOptions{true}));
+    CHECK(road_geom_config_text(RoadGeomDeriverOptions{false}) != road_geom_config_text());
     std::vector<TileKey> read_off, read_on;
     const auto off = derive_tile(world, t0, false, &read_off);
     CHECK(off.encoding < kRoadGeomEncodingLaneSurfaces);

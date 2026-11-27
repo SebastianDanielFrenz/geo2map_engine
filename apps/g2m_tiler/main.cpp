@@ -46,7 +46,9 @@
 //          needed this. --interior-only restricts to the region's interior
 //          tiles and fails (exit 1) if any of them carry NoData)
 //   bake --store DIR --scope SCOPE --derived DIR --layers L[,L...]
-//        [--levels LO-HI] [--jobs N] [--pin] [--keep-going]
+//        [--levels LO-HI] [--jobs N] [--pin] [--keep-going] [--no-lane-surfaces]
+//        (--no-lane-surfaces: roads.geom without lane surfaces, encoding 10;
+//        the default is on since ROADS R6)
 //        (--keep-going: a failing tile is listed in the report's
 //        "failures" and on stderr, the bake goes on, exit 3 if any failed)
 //        (PLAN.md G2.2: prebakes one or more built-in terrain layers -
@@ -251,7 +253,7 @@ int usage() {
                  "  diff-scopes --a DIR:SCOPE --b DIR:SCOPE\n"
                  "  check-dem-nodata --store DIR --scope SCOPE --resolved PATH [--interior-only]\n"
                  "  bake --store DIR --scope SCOPE --derived DIR --layers L[,L...]\n"
-                 "       [--levels LO-HI] [--jobs N] [--pin] [--keep-going]\n";
+                 "       [--levels LO-HI] [--jobs N] [--pin] [--keep-going] [--no-lane-surfaces]\n";
     return 1;
 }
 
@@ -1316,6 +1318,7 @@ int cmd_bake(const Args& args) {
     }
     options.pin = args.flag("pin");
     options.keep_going = args.flag("keep-going");
+    options.lane_surfaces = !args.flag("no-lane-surfaces");
 
     // Opened read_only (PLAN.md G2.0's TileStoreConfig::read_only): a bake
     // source is a finished, --pin'd release scope (never a store still
@@ -1393,7 +1396,7 @@ int cmd_bake(const Args& args) {
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     const std::string command = argv[1];
-    const Args args = g2m_tiler::parse_args(argc, argv, 2, {"pin", "interior-only", "keep-going"});
+    const Args args = g2m_tiler::parse_args(argc, argv, 2, {"pin", "interior-only", "keep-going", "no-lane-surfaces"});
 
     if (command == "find-admin") return cmd_find_admin(args);
     if (command == "resolve") return cmd_resolve(args);

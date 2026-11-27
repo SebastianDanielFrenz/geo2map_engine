@@ -101,7 +101,8 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
                                     "shift_max_m_per_m", "frame_corridor_m", "join_floor_break_deg",
                                     "landing_target_tol_mm", "landing_residual_list_mm", "split_shifted_edge_max_mm",
                                     "landing_node_heading_tol_deg", "landing_arc_floor_radius_m", "landing_arc_dev_mm_per_deg",
-                                    "landing_arc_dev_max_mm", "landing_arc_lengthen_below_t_m"})) return fail();
+                                    "landing_arc_dev_max_mm", "landing_arc_lengthen_below_t_m",
+                                    "landing_fine_data_end"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
@@ -125,6 +126,13 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
         !int_entry(rd, *p, "landing_arc_dev_max_mm", 0, 10000, r.landing_arc_dev_max_mm) ||
         !real_entry(rd, *p, "landing_arc_lengthen_below_t_m", 0.0, 100.0, r.landing_arc_lengthen_below_t_m))
         return fail();
+    {
+        const std::string path = "profile.landing_fine_data_end";
+        const auto* e = rd.field(*p, "profile", "landing_fine_data_end");
+        if (!e || !rd.keys(*e, path, {"value", "source"}) || !rd.boolean(*e, path, "value", r.landing_fine_data_end) ||
+            !source_ok(rd, *e, path))
+            return fail();
+    }
     if (r.min_lane_mm > r.max_lane_mm) { rd.fail("profile: min_lane_mm <= max_lane_mm required"); return fail(); }
     if (!shift_max_entry(rd, *p, r)) return fail();
     r.content_sha256 = Sha256::of(bytes);
@@ -1518,10 +1526,31 @@ struct LaneProfileSolver::Impl {
         // one a steep sample after the node set above
         if (open_fast || si.angle_junction) { out.junction = true; out.angle = false; unscale(); return out; }
         if (node_angle) out.angle = true;
+        // ROADS R6 item 6 (2026-11-27): a lane-linked end whose free overlap closes before the first nose_step_m sample has no coarse
+        // data end (the node sample is no data sample there, ruling 4a). The d_last' search then runs from the node: d_last' is the
+        // last shared_knot_min_step_m sample with g_free < 0 before the next nose_step_m sample, the node is the coarse anchor
+        // (d_first = d_last = 0); undone below when every overlap-part target in [0, d_last'] is 0 (nothing to carry the turn)
+        bool fine_end = false;
+        if (rules.landing_fine_data_end && out.node_target && d_last < 0 && ga0.valid && ga0.g_free < 0 && ds.size() > 1) {
+            double xl = -1;
+            for (auto i = std::int64_t{1};; ++i) {
+                const double x = static_cast<double>(i) * hf;
+                if (x >= ds[1] - 1e-9) break;
+                const GapAt gf = gap_at(si, pc, x, pr);
+                if (!gf.valid) continue;
+                if (gf.g_free >= 0) break;
+                xl = x;
+            }
+            if (xl > 0.0) {
+                fine_end = true;
+                d_first = 0; d_last = 0; d_last_loc = xl;
+                out.d_last_coarse = 0; out.d_last_loc = xl; out.push_coarse = vo[0];
+            }
+        }
         // ROADS ruling 3: monotone cubic Hermite (Fritsch-Carlson) through the samples. Node slope: the overlap part 0, the d_p part the
         // primary facing edge's own profile slope (so the total follows the linked lane; 0 when free). The last sample and the ramp-out
         // knot carry slope 0: the ramp-out is one cubic from the last sample to 0 over the class length (peak rate 0.75 / shift_m_per_m).
-        const double d1 = std::max(d_last_loc, 0.0);
+        double d1 = std::max(d_last_loc, 0.0);
         // ROADS ruling Q-a: the targets at shared_knot_min_step_m samples (same per-sample law as above, no test reads them); the knots
         // start at the nose_step_m samples and a segment whose Hermite misses a target sample by more than shared_fit_tol_mm is split at
         // its worst sample (tie: the smaller station), never closer than the min step, until every segment fits or the knot cap is hit
@@ -1561,6 +1590,14 @@ struct LaneProfileSolver::Impl {
                     if (ga.g_free < 0 && ga.g_cur < 0 && ga.cos_theta >= min_cos) o = -ga.g_cur / ga.cos_theta;
                 } else o = lo;
                 fx.push_back(dd); fo.push_back(o); fp.push_back(p); fa.push_back(ga.valid ? ga.a_sol : -1.0);
+            }
+        }
+        if (fine_end) {   // R6 item 6 guard: an all-zero overlap target keeps the end without a data end (as before)
+            bool any = false;
+            for (std::size_t j = 0; j < fx.size() && fx[j] <= d1 + 1e-9; ++j) if (fo[j] != 0.0) { any = true; break; }
+            if (!any) {
+                d_first = -1; d_last = -1; d_last_loc = -1; d1 = 0.0;
+                out.d_last_coarse = -1; out.d_last_loc = -1; out.push_coarse = 0;
             }
         }
         // located: the overlap part's data stretch ends at d_last' (a data knot from the fine targets when it is no nose_step_m

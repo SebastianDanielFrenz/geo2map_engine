@@ -46,6 +46,9 @@ struct BakeOptions {
     // decides what a non-empty failure list means (g2m_tiler bake
     // --keep-going exits 3).
     bool keep_going = false;
+    // The roads.geom deriver's lane surfaces (RoadGeomDeriverOptions::lane_surfaces; encoding 11, on by default since
+    // ROADS R6 - bake.cpp checks the defaults agree). false bakes encoding 10 (g2m_tiler bake --no-lane-surfaces).
+    bool lane_surfaces = true;
 };
 
 struct BakeLevelReport {

@@ -303,9 +303,11 @@ Result<RoadGeomTile> decode_road_geom(const TileBody& body);
 LayerDesc road_geom_desc();
 // The deriver's switches. lane_surfaces (street fidelity P3 phase R5): the lane-surface ring walk (lane_surface_dependencies,
 // one discovery stage per round after the tunnel walk) and build_road_geom_tile's lane-surface pass with the built-in rule
-// sets (encoding 11). Off: the deriver, its config text and every tile are exactly as before.
+// sets (encoding 11). Off: the deriver, its config text and every tile are exactly as before (encoding 10). On by default
+// since ROADS R6 (2026-11-27); the default must equal LayerOptIn::lane_surfaces (terrain_service.h, static_assert in
+// terrain_service.cpp).
 struct RoadGeomDeriverOptions {
-    bool lane_surfaces = false;
+    bool lane_surfaces = true;
 };
 // The text RoadGeomDeriver hashes into its config hash (design 9.3); with lane_surfaces it adds the lane rule files' hashes.
 std::string road_geom_config_text(const RoadGeomDeriverOptions& options = {});

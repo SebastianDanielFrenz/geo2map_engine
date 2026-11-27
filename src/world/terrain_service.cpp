@@ -34,6 +34,10 @@
 
 namespace g2m::world {
 
+// ROADS R6: the lane-surface default lives in two places (the deriver option and the release opt-in); they must not disagree.
+static_assert(RoadGeomDeriverOptions{}.lane_surfaces == LayerOptIn{}.lane_surfaces,
+              "RoadGeomDeriverOptions::lane_surfaces and LayerOptIn::lane_surfaces must have the same default");
+
 using detail::ErasedOutcome;
 using detail::JobCore;
 using detail::JobKey;
@@ -572,8 +576,8 @@ Result<std::unique_ptr<TerrainService>> TerrainService::open(const TerrainServic
     if (config.e0_m % 1000 != 0 || config.n0_m % 1000 != 0)
         return bad(ErrorCode::InvalidArgument, "e0_m/n0_m must be multiples of 1000 m");
     if (config.layers.geometry && !config.layers.roads) return bad(ErrorCode::InvalidArgument, "layers.geometry needs layers.roads");
-    if (config.layers.lane_surfaces && !config.layers.geometry && !config.layers.carved && !config.layers.classes)
-        return bad(ErrorCode::InvalidArgument, "layers.lane_surfaces needs the geometry layer");
+    // layers.lane_surfaces (default on since ROADS R6) only configures the roads.geom deriver: without a layer that reads
+    // roads.geom it has no effect (it was an error while it was an opt-in).
     if (bool(config.remote_transport) != bool(config.remote_manifest))
         return bad(ErrorCode::InvalidArgument, "remote transport and manifest must be supplied together");
     if (!config.remote_transport && config.stores.source_scope.empty()) return bad(ErrorCode::InvalidArgument, "stores.source_scope is empty");
