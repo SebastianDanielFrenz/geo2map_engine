@@ -997,6 +997,19 @@ Evolution of the entry, not a new product:
    Since item 4 (x) one of them is landing 2137219249 (secondary_link fork, d_last 7 m): the arcs with T 1.0-2.75 m
    miss the slope cap beyond d_last' (mh <= max(k1, mp)) by only 0.003-0.02, so only T 0.75 m fits (R 2.44 m) and the
    far half breaks 34.5 deg. With node slope 0 it had fit at T 2.75 m, 0.0005 inside the cap.
+   Done (ROADS R6 item 7, rulings (b') and (i), 2026-11-27): when the symmetric search's best T is at most
+   `landing_arc_lengthen_below_t_m` (`de_lane_graph.json`, 1.0 m, [assumed], 0 = off), a second search tries asymmetric
+   arcs from d_last' - Ta to d_last' + Tb (Ta up to d_last' - 1 m, Tb from Ta up to the ramp-out room, the way's free
+   length and its next junction node (three or more ends), each less one knot step; grid h/4), with every check of the
+   symmetric arc, R = (Ta + Tb) / 2 / tan(beta / 2). A lengthened candidate is admissible only if its centre stays inside
+   `frame_corridor_m` at every sample of [d_last', d_last' + Tb] where the plain corner is inside; among admissible ones
+   the largest radius wins, else the symmetric arc stays. Home box (46 tight arcs): 18 improve, 0 worse; breaks over
+   20 deg 40 -> 26; median break 35.7 -> 27.2 deg (without the corridor check it was 36 improved, 7 over 20 deg, median
+   10.7, but 25 landings left the corridor where the plain corner was inside). No other landing row changes (780 rows, 0
+   diffs outside the tight set). Residuals over 20 deg: 19 corridor (every lengthening that rounds the corner leaves the
+   corridor; 2137219249 is lengthened to 22.6 deg), 6 K1 cap (558227, 27240581, 671472398, 119662524, 4889611717 with no
+   lengthened fit, 1166985788 lengthened to 21.0 deg), 1 node (295710017: the break lies at the node, 20.8 deg). Test
+   "B lane profile: a tight d_last' arc lengthens its ramp-out side" (sabotages SA54 gate, SA55 corridor check).
 
 8. **Open interval clipped at an at-grade chain stop (accepted for R6).** At 4 landings the needed open interval ends
    at an at-grade stop node, 0.15-0.40 m short. Rule: carry the interval across the stop node onto the primary's
@@ -1039,6 +1052,14 @@ Evolution of the entry, not a new product:
    g2 0, tile conflicts 0, cross-tile record mismatches 0); no landing row outside the 398 components holding an aux way
    changes (216 change, all inside). Free ends: amendment B to ruling 1 (section R5 D3 step 2).
    Test E6c.
+
+10. **Symmetric d_last' arcs leaving the frame corridor (open for R6, ROADS ruling (i) item 3).** The corridor check of
+   item 7 applies to lengthened arcs only. Of the 751 committed symmetric arcs in the home box, 231 already put the centre
+   more than `frame_corridor_m` (0.5 m) off the way's reference somewhere in [d_last', d_last' + T] where the plain corner
+   is inside. The deviation tolerance lets this happen: an arc may deviate away from the primary by up to
+   min(`landing_arc_dev_mm_per_deg` 17.5 mm/deg x beta, `landing_arc_dev_max_mm` 600 mm), which is larger than the 0.5 m
+   corridor at a break above about 28.6 deg. Needs a look at which is the right bound for a landing arc, the tolerance
+   or the corridor (applying the corridor to every arc would shorten or remove some of these 231).
 
 ## 3. What stays, what goes
 

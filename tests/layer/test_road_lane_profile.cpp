@@ -1906,3 +1906,80 @@ TEST_CASE("B lane profile: a free node end leaves along the target's data slope 
     CHECK(no->node_slope_source == 0);
     CHECK(no->brk_node_deg > 10.0);   // control: node slope 0 puts the heading difference into the first data knot
 }
+
+// ROADS R6 item 7 ruling (b'): a fork whose single-lane branch bends hard close to the node. The symmetric d_last' arc fits only
+// T = 0.75 m (wider ones exceed the K1 cap beyond d_last'); lengthening the ramp-out side (Ta < Tb) keeps every check, K1 strict, and
+// gives a much larger radius and a far smaller break. A second fork whose symmetric arc already has T = 4.5 m (over the gate) stays as
+// it is; the gate is what keeps it: with the gate dropped the lengthened search re-picks it (and its break grows, 4.93 -> 5.48 deg).
+// Recorded sabotage SA54: the gate test removed (every arc may lengthen) - the control fork's arc changes and its CHECKs fail.
+// Recorded sabotage SA55: the corridor condition of the lengthened arc removed - the third fork takes the long arc and its
+// "shorter than without the corridor" CHECKs fail.
+TEST_CASE("B lane profile: a tight d_last' arc lengthens its ramp-out side, gated by its symmetric T (ROADS R6 item 7 (b'))", "[layer][lane_profile][roads]") {
+    const auto fork = [](int lanes, int x5, int y5, int x4, int y4) {
+        return graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {x5, y5}}, {4, {x4, y4}}},
+            {way(11, {1, 2}, oneway(lanes)), way(10, {2, 3}, oneway(lanes - 1)), way(12, {2, 5, 4}, oneway(1, "trunk_link"))});
+    };
+    const auto rules = builtin_lane_profile_rules_de();
+    REQUIRE(rules.landing_arc_lengthen_below_t_m > 0.0);
+    auto off = rules;
+    off.landing_arc_lengthen_below_t_m = 0.0;
+    const auto note = [](const RoadGraph& g, const LaneProfileRules& r) {
+        const auto s = solve_with(g, 12, r);
+        REQUIRE(s);
+        const auto* n = note_of(s->cp, 2, 12);
+        REQUIRE(n);
+        return *n;
+    };
+    const double k1 = rules.shift_max_m_per_m("trunk_link");
+    {   // the tight arc
+        const auto g = fork(3, 30, -4, 400, -300);
+        const auto a = note(g, off), b = note(g, rules);
+        CAPTURE(a.arc_t_m, a.arc_lo_m, a.arc_hi_m, a.arc_r_m, a.brk_deg, b.arc_t_m, b.arc_lo_m, b.arc_hi_m, b.arc_r_m, b.brk_deg, k1);
+        REQUIRE(a.arc_status == 2);
+        REQUIRE(b.arc_status == 2);
+        CHECK(a.arc_t_m <= rules.landing_arc_lengthen_below_t_m);
+        const double d1 = a.arc_lo_m + a.arc_t_m;                 // d_last': the symmetric arc is centred on it
+        CHECK(std::abs(a.arc_hi_m - d1 - a.arc_t_m) < 1e-9);
+        CHECK(std::abs(b.arc_lo_m - (d1 - b.arc_t_m)) < 1e-9);    // Ta on the node side
+        CHECK(b.arc_hi_m - d1 > b.arc_t_m + 1.0);                 // Tb clearly longer
+        CHECK(b.arc_r_m > 4.0 * a.arc_r_m);
+        CHECK(b.brk_deg < 0.5 * a.brk_deg);
+        CHECK(b.arc_dev_m <= b.arc_tol_m + 1e-12);
+        CHECK(b.arc_r_m >= rules.landing_arc_floor_radius_m);
+    }
+    {   // the control: symmetric T over the gate, unchanged by the ruling
+        const auto g = fork(2, 10, -4, 400, -30);
+        const auto a = note(g, off), b = note(g, rules);
+        CAPTURE(a.arc_t_m, a.arc_lo_m, a.arc_hi_m, a.brk_deg, b.arc_t_m, b.arc_lo_m, b.arc_hi_m, b.brk_deg);
+        REQUIRE(a.arc_status == 2);
+        CHECK(a.arc_t_m > rules.landing_arc_lengthen_below_t_m);
+        CHECK(b.arc_t_m == a.arc_t_m);
+        CHECK(b.arc_lo_m == a.arc_lo_m);
+        CHECK(b.arc_hi_m == a.arc_hi_m);
+        CHECK(b.brk_deg == a.brk_deg);
+        auto wide = rules;                                        // the gate's own effect: a gate above T re-picks it
+        wide.landing_arc_lengthen_below_t_m = 100.0;
+        const auto w = note(g, wide);
+        CAPTURE(w.arc_t_m, w.arc_hi_m, w.brk_deg);
+        CHECK(w.arc_hi_m != a.arc_hi_m);
+    }
+    {   // ruling (i): the longest fitting candidate would take the centre out of frame_corridor_m beyond d_last'; a shorter
+        // lengthened arc inside it is taken instead (not all-or-nothing)
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {20, -12}}, {4, {400, -300}}},
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5, 4}, oneway(1, "tertiary"))});
+        auto nocorr = rules;
+        nocorr.landing_arc_lengthen_corridor = false;
+        const auto a = note(g, off), b = note(g, rules), c = note(g, nocorr);
+        CAPTURE(a.arc_t_m, a.arc_hi_m, a.brk_deg, b.arc_t_m, b.arc_hi_m, b.arc_r_m, b.brk_deg, c.arc_t_m, c.arc_hi_m, c.arc_r_m, c.brk_deg);
+        REQUIRE(a.arc_status == 2);
+        REQUIRE(b.arc_status == 2);
+        REQUIRE(c.arc_status == 2);
+        CHECK(a.arc_t_m <= rules.landing_arc_lengthen_below_t_m);
+        const double d1 = a.arc_lo_m + a.arc_t_m;
+        CHECK(b.arc_hi_m - d1 > a.arc_t_m);        // still lengthened
+        CHECK(b.arc_hi_m < c.arc_hi_m - 1.0);      // but shorter than without the corridor
+        CHECK(b.arc_r_m < c.arc_r_m);
+        CHECK(b.arc_r_m > a.arc_r_m);
+        CHECK(b.brk_deg < a.brk_deg);
+    }
+}
