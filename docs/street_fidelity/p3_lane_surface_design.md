@@ -363,7 +363,11 @@ dependency order**, not from pairwise repair and not from a numerical optimiser:
    same bits from any tile context.
    **Data end d_last' (ROADS ruling d_last', 2026-11-23):** the overlap part's data stretch ends at d_last', the last
    `shared_knot_min_step_m` sample with g_free < 0 inside the `nose_step_m` segment that brackets the crossing (the Q-a
-   samples; a data knot like any other), not at the last 5 m sample d_last: stations are located, not quantised. On the
+   samples; a data knot like any other), not at the last 5 m sample d_last: stations are located, not quantised. At a
+   lane-linked end whose free overlap closes before the first 5 m sample there is no d_last; the search then runs from the
+   node on the same fine samples up to the first 5 m sample (ROADS R6 item 6, `landing_fine_data_end`), so the node is the
+   coarse anchor and d_last' the last fine sample with g_free < 0 (skipped when every overlap target in [0, d_last'] is 0).
+   On the
    5 m sample the ramp-out started from a push the free geometry no longer needed (region p50 0.71 m, max 7.0 m; the
    nose missed `nose_gap_m` by p50 0.40 m, max 3.0 m). The ramp-out joins at d_last' by value only: the Hermite keeps
    its data slope there, bounded to 0 .. 3 x the ramp secant (0 when its sign differs) so the ramp-out stays monotone.
@@ -987,9 +991,28 @@ Evolution of the entry, not a new product:
    has to decide who owns the interval then (the fallback's own count, or the solved neighbour's) before the switch.
 
 6. **Lane-linked landing ends without a located data end (open for R6).** Of the h0 rows over the 1 deg tolerance
-   after ruling B, 10 are ends where the target way has no located data end. The data slope is then taken from a
+   after ruling B, 9 are ends where the target way has no located data end. The data slope is then taken from a
    one-knot Hermite, which gives slope 0, so the centre does not leave parallel to the linked lane. R6 has to decide where the data
    slope comes from at such ends: a secant over the next data knots, or the linked lane's heading alone.
+   Cause: at all 9 the free overlap closes at 1.8-4.9 m, before the first `nose_step_m` sample, so there is no coarse data
+   end (the node sample is no data sample at a lane-linked end) and the overlap part is the one-knot curve.
+   Done (ROADS R6 item 6, ruling B, 2026-11-27): `landing_fine_data_end` (`de_lane_graph.json`, true, [assumed]; false =
+   the one-knot curve bit for bit) runs the d_last' search from the node at such an end: d_last' is the last
+   `shared_knot_min_step_m` sample with g_free < 0 before the first 5 m sample, the node is the coarse anchor; skipped when
+   every overlap target in [0, d_last'] is 0. The lane-linked node slope (ruling B) and the d_last' arc then apply as at
+   every other end. Rejected: the lane heading alone inside the 3 x ramp-out secant box (clipped to 0.04-0.10: h0 still
+   3.0-19.9 deg, 0.58-1.80 m off the data), and without the box (6-22 x the secant: the overlap part turns toward the
+   primary, against ruling 3); a secant over the next data knots is clipped by the same box. Accepted: the centre misses the linked lane by up to 0.31 m at 1 m
+   from the node - the data is the position truth, the lane gives only the heading. Home box: 8 of the 9 ends change
+   (h0 7.7-25.6 deg -> 0, g1 <= 0.011 m, d_last' 2-4 m, each now with a d_last' arc); the largest offset beyond d_last'
+   falls from 0.85-2.66 m to 0.24-0.81 m (the one-knot ramp-out ran 34-151 m, now 13-34 m) and no station leaves
+   `frame_corridor_m` where it was inside; the data stretch's steepest slope (0.35-0.76) passes I4 against the free rate,
+   I4 fallbacks unchanged (19). h0 over 1 deg 16 -> 8. Follow-on: three components that failed I5 at such an end now solve
+   (552866, 558215, 1038636375 - the Z4 residual pinned in V1; region I5 11 -> 8, gate_a I5 9 -> 7, five new landing
+   rows); one landing in the same component as a changed end moves (835488667, d_last 37 -> 33 m); no other landing row
+   changes. g1/g2 0, tile conflicts 0, hard gates pass. Residual: 392776649 (zero overlap part: every overlap target in
+   [0, d_last'] is 0, h0 10.5 deg, kept by the guard). Test "B lane profile: an overlap closing before the first
+   nose_step_m sample" (sabotage SA56), V1 re-pinned (its I5 now passes; the old pin is the switch-off control).
 
 7. **Tight d_last' arcs (open for R6).** 37 arcs have half-length T <= 1 m. They fit every condition but barely round
    the corner. The census summary should count them as their own quantity (GSUM, next to landing_arc.fork/merge), so

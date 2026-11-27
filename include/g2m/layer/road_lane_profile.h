@@ -73,6 +73,10 @@ struct LaneProfileRules {
     // census A/B only (no rules-file key): false restores the node slope 0 of the overlap part at an end that is not lane-linked
     // (before ROADS ruling 3 as amended 2026-11-26, item 4)
     bool landing_free_node_data_slope = true;
+    // ROADS R6 item 6 (2026-11-27): at a lane-linked landing end whose free overlap closes before the first nose_step_m sample (no
+    // coarse data end), d_last' is located on the shared_knot_min_step_m samples from the node (the d_last' search anchored at the
+    // node), unless every overlap-part target in [0, d_last'] is 0; false = no data end there (the one-knot curve, node slope 0)
+    bool landing_fine_data_end = false;
     // ROADS ruling B (2026-11-26), the d_last' end of a rule-3 landing: the corner between the data stretch and the ramp-out is
     // replaced by an arc tangent to both legs (two-sided), the largest radius that fits, at least landing_arc_floor_radius_m (the
     // 7a470b0 floor), deviating only away from the primary and by at most min(landing_arc_dev_mm_per_deg x the corner's break
