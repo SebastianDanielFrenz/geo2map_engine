@@ -378,6 +378,11 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
             Result<CrossSectionBase> xs = kind1 ? resolve_cross_section_base_of(*builder, entry.way_id, rules)
                 : resolve_cross_section(*builder, entry.way_id, entry.stretch, entry.profile->reference.length_m, rules, nullptr, &profile_limits.reference);
             if (xs && kind1 && xs->xs) xs->xs->length_m = entry.profile->reference.length_m;
+            // R6 item 9: section 9's parts are relative to the solver's free cross-section, which carries the aux-lane widths
+            // (resolve_lane_cross_section_base); store those widths. Without an aux lane they are the same numbers.
+            if (xs && kind1 && xs->xs)
+                if (const auto* sw = served->find(entry.way_id); sw && sw->profile.free.bands.size() == xs->xs->bands.size())
+                    for (std::size_t k = 0; k < xs->xs->bands.size(); ++k) xs->xs->bands[k].width_mm = sw->profile.free.bands[k].width_mm;
             if (!xs) return xs.error();
             // Stage 12-3: a band wider than the rules allow (e.g. a width tag split over too few lanes) declines the
             // stretch instead of failing the tile's validation. No format change: the existing stretch decline record.
@@ -417,7 +422,7 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
                 auto ramped = resolve_cross_section(*builder, entry.way_id, entry.stretch, ref->length_m, rules, nullptr, &profile_limits.reference);
                 if (!ramped) return ramped.error();
                 if (ramped->xs) keep_join_ramps(*record, *ramped->xs, at_start, at_end, sw->start_node, sw->end_node,
-                                                entry.profile->reference.length_m, L);
+                                                entry.profile->reference.length_m, L, &*entry.cross_section, &lane_rules.surface_rules());
             }
             section.entries[index] = std::move(*record);
         }

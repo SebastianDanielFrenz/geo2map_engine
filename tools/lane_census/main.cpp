@@ -1920,6 +1920,64 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
         std::printf("GSUM coverage_edge_depth_max_tiles %lld (way %lld) ways_deeper_than_2 %zu%s\n", static_cast<long long>(depth_max),
                     static_cast<long long>(way_at), deep, deep ? " STOP: more than a coverage-edge fringe" : "");
     }
+    // ROADS R6 item 9 (census only): the aux-lane widths. One AX row per band of a served way whose solver free width differs from
+    // resolve_cross_section_base (no aux rule): AX way highway band kind before_mm after_mm start_free end_free. One AXF row per free
+    // end of such a way where a band differs (AXC: the way's solved components): AXF way start|end band d_mm enc10_ramp_mm ramp_mm entry_mm capped (the kept ramp of
+    // the ruling 1 amendment: encoding 10's length, else relax_m_per_m |d| clamped, capped by the end entry's length).
+    {
+        const auto& sr9 = builtin_surface_plan_rules_de();
+        const auto fit9 = lane_profile_fit_limits(rr, builtin_lane_profile_rules_de());
+        std::size_t ax_ways = 0, ax_bands = 0, ax_free = 0, ax_capped = 0;
+        std::map<std::string, std::size_t> ax_by_class;
+        for (const auto& sw : served->ways) {
+            const auto it = std::lower_bound(merged->ways.begin(), merged->ways.end(), sw.way_id, [](const auto& w, std::int64_t v) { return w.osm_id < v; });
+            if (it == merged->ways.end() || it->osm_id != sw.way_id) continue;
+            const auto base = resolve_cross_section_base(*it, rr);
+            if (!base || !base->xs || base->xs->bands.size() != sw.profile.free.bands.size()) continue;
+            const auto& b0 = base->xs->bands; const auto& b1 = sw.profile.free.bands;
+            bool any = false;
+            for (std::size_t k = 0; k < b0.size(); ++k) {
+                if (b0[k].width_mm == b1[k].width_mm) continue;
+                any = true; ++ax_bands;
+                std::printf("AX %lld %s %zu %d %d %d %d %d\n", static_cast<long long>(sw.way_id), tag_of(*it, "highway").c_str(), k,
+                            static_cast<int>(b0[k].kind), b0[k].width_mm, b1[k].width_mm, sw.start_free ? 1 : 0, sw.end_free ? 1 : 0);
+            }
+            if (!any) continue;
+            ++ax_ways; ++ax_by_class[tag_of(*it, "highway")];
+            std::printf("AXC %lld", static_cast<long long>(sw.way_id));   // its solved components
+            for (const auto c : sw.components) std::printf(" %lld", static_cast<long long>(c));
+            std::printf("\n");
+            if (!sw.start_free && !sw.end_free) continue;
+            const auto fits = builder->fit_stretches(sw.way_id, fit9);
+            if (!fits || fits->empty()) continue;
+            for (const bool start : {true, false}) {
+                if (!(start ? sw.start_free : sw.end_free)) continue;
+                const auto& f = start ? fits->front() : fits->back();
+                if (!f.reference) continue;
+                const double len = f.reference->length_m;
+                const auto ramped = resolve_cross_section(*builder, sw.way_id, f.stretch, len, rr, nullptr, &fit9);
+                if (!ramped || !ramped->xs || ramped->xs->bands.size() != b1.size()) continue;
+                const std::int64_t len_mm = std::llround(len * 1000.0 / 10.0) * 10;   // the station grid is coarser; a bound only
+                for (std::size_t k = 0; k < b1.size(); ++k) {
+                    const auto& rb = ramped->xs->bands[k];
+                    if (rb.width_mm == b1[k].width_mm) continue;
+                    const auto& r = start ? rb.start : rb.end;
+                    const std::int64_t e = r.length_mm > 0 ? r.from_width_mm : rb.width_mm;
+                    const std::int64_t d = e - b1[k].width_mm;
+                    if (d == 0) continue;
+                    std::int64_t a = r.length_mm;
+                    if (a <= 0) a = std::clamp<std::int64_t>(static_cast<std::int64_t>(sr9.relax_m_per_m) * std::abs(d),
+                                                             static_cast<std::int64_t>(sr9.relax_min_m) * 1000, static_cast<std::int64_t>(sr9.relax_max_m) * 1000);
+                    const bool capped = a > len_mm;
+                    ++ax_free; ax_capped += capped;
+                    std::printf("AXF %lld %s %zu %lld %d %lld %lld %d\n", static_cast<long long>(sw.way_id), start ? "start" : "end", k,
+                                static_cast<long long>(d), r.length_mm, static_cast<long long>(capped ? len_mm : a), static_cast<long long>(len_mm), capped ? 1 : 0);
+                }
+            }
+        }
+        std::printf("GSUM aux_lane ways %zu bands %zu free_end_ramps %zu capped %zu\n", ax_ways, ax_bands, ax_free, ax_capped);
+        for (const auto& [hw, n] : ax_by_class) std::printf("GSUM aux_lane_ways.%s %zu\n", hw.c_str(), n);
+    }
     LaneProfileRules solver_profile_rules = builtin_lane_profile_rules_de();   // outlives the solver (held by reference)
     if (g_landing_old_node) {
         solver_profile_rules.landing_node_data_slope = false; solver_profile_rules.landing_arc = false;
@@ -2197,11 +2255,14 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                         else {
                             const LaneSurfaceRecord solver_cut = *rebuilt;
                             const auto k = keep_join_ramps(*rebuilt, *off->entries[oi->second].cross_section, at_start, at_end, sw->start_node,
-                                                           sw->end_node, len, L);
+                                                           sw->end_node, len, L, entry.cross_section ? &*entry.cross_section : nullptr,
+                                                           &lane_rules.surface_rules());
                             kept_total.offset_ramps += k.offset_ramps;
                             kept_total.width_ramps += k.width_ramps;
                             kept_total.untranslated_offsets += k.untranslated_offsets;
                             kept_total.band_mismatches += k.band_mismatches;
+                            kept_total.aux_ramps += k.aux_ramps;
+                            kept_total.aux_capped += k.aux_capped;
                             const auto& oxs = *off->entries[oi->second].cross_section;
                             if (oxs.offset.mode == OffsetMode::Hold || oxs.offset.mode == OffsetMode::Transition) {
                                 const std::int64_t len_mm = std::llround(len * 1000.0);
@@ -2676,8 +2737,9 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                 cross_checks, cross_multi_ways.size(), cross_diff, cross_diff_ways.size(), solved_mismatch);
     std::printf("GSUM rebuild_checks %zu\nGSUM rebuild_mismatch %zu\nGSUM rebuild_inner_mismatch %zu\nGSUM rebuild_no_encoding10_entry %zu\n",
                 rebuild_checks, rebuild_mismatch, inner_rebuild_mismatch, rebuild_no_off);
-    std::printf("GSUM free_end_entries %zu\nGSUM kept_offset_ramps %zu\nGSUM kept_width_ramps %zu\nGSUM kept_untranslated_offsets %zu\nGSUM kept_band_mismatches %zu\n",
-                free_ends, kept_total.offset_ramps, kept_total.width_ramps, kept_total.untranslated_offsets, kept_total.band_mismatches);
+    std::printf("GSUM free_end_entries %zu\nGSUM kept_offset_ramps %zu\nGSUM kept_width_ramps %zu\nGSUM kept_untranslated_offsets %zu\nGSUM kept_band_mismatches %zu\nGSUM kept_aux_ramps %zu capped %zu\n",
+                free_ends, kept_total.offset_ramps, kept_total.width_ramps, kept_total.untranslated_offsets, kept_total.band_mismatches,
+                kept_total.aux_ramps, kept_total.aux_capped);
     std::printf("GSUM seconds %.1f\n", std::chrono::duration<double>(Clock::now() - t_start).count());
     // hard gates (ROADS 2026-11-25): tile independence of the reference line, the free ends' dropped / kept / clipped rule
     const bool gates_ok = cross_diff == 0 && ref_inner_diff == 0 && inner_n_over == 0 && free_class_disagree == 0 && dropped_centre_diff == 0 && kept_surface_diff <= static_cast<double>(L.value_step_mm) &&

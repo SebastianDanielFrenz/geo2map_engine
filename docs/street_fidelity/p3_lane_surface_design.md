@@ -918,6 +918,14 @@ Evolution of the entry, not a new product:
   node included): the entry keeps encoding 10's join ramp as exact step parts (`keep_join_ramps`; Hold / Transition offsets and
   band-count mismatches counted, not translated). Test E6: mixed tile, edges at the free end identical to encoding 10 (0.0 m),
   sabotage (kept parts dropped) 1.87 m.
+  Amendment B (ROADS ruling, R6 item 9): an aux lane (`resolve_lane_cross_section_base`) makes the served base narrower than
+  encoding 10's. At a free end the kept width ramp is taken against the served base, d = encoding-10 end width - served
+  width, so the end meets the kind-0 neighbours exactly. Its length is encoding 10's ramp where it has one, else
+  relax_m_per_m x |d| clamped to [relax_min_m, relax_max_m], rounded up to the station step and capped by the entry length
+  (counted as `aux_capped`). The ramp sits on the aux band and its shoulder only, so the boundary to the through lanes does
+  not move. Without an aux lane the served width equals encoding 10's and d is today's, bit for bit. Home box: 20 kept aux ramps, 0 capped. Test E6c (a free end without an encoding-10 ramp: widths at the end
+  equal encoding 10's to 1e-15, the inner boundaries unchanged, nothing beyond the relax length; sabotage, the kept parts
+  stripped, misses by 0.5 m).
 - **R5 D3 step 3 (the other tile consumers):** furniture (`furniture_lane_groups` takes the record; crossing / signal edges;
   the decode-time line-span check reads the decoded record), signal plans, the road envelope and the terrain carve pass
   `lane_record_of`. The carve's merged tile copies each chosen entry's record (a way's record is the same in every tile, E7).
@@ -997,14 +1005,40 @@ Evolution of the entry, not a new product:
    - no other arm at the stop node leaves on the facing side (the junction surface owns a facing-side mouth).
    The decision reads only the stop node's arms, so it is tile-invariant; the carried part goes into the continuation
    way's own list. Expected: 3 of the 4 nodes gain, 3158544185 stays clipped (a tertiary leaves on the facing side).
+   Done (ROADS R6 item 8, 2026-11-27): `SharedInterval::primary_carry` (`road_surface_plan.h`) holds the carry leg the
+   plan finds when the primary chain stops `AtGrade`: the arriving end is the chain's last way at the stop node, the
+   continuation is that way's end leaving the node, else the single other arm whose direction meets the walk direction at
+   or above `shared_min_cos`; every other arm must leave on the far side (cross-product sign in the walk frame). Arm
+   directions are read as the lane graph reads them (chord to the first node `direction_probe_m` away). The leg runs from
+   `primary_chain_m` to `primary_chain_m + min(at_grade_carry_max_m, the continuation's length to its next node)`; the
+   new key `surface.at_grade_carry_max_m` (`de_lane_graph.json`, 1.0 m, [assumed]: the home-box remainders are
+   0.149-0.401 m) bounds it, 0 switches it off. Only rule c reads it: `solve_lane_surfaces` clips an extension at the
+   carry leg's end instead of the chain's end, and `build_open` lets the opened primary interval run onto the leg. Home
+   box: the landings at 27240578, 2876845018 and 267009406 go from a listed g2 remainder of 0.149 / 0.304 / 0.401 m to
+   0; 3158544185 keeps 0.180 m (arm on the facing side); no other landing row changes. Test P10 in
+   `test_road_surface_plan.cpp`.
 
 9. **Auxiliary lane width and shoulder on a motorway/trunk primary (accepted for R6).** An auxiliary (added or
    dropped) lane on a motorway or trunk primary without width tags takes its lane width and shoulder from new
    limits-data keys (`aux_lane` width, `aux_lane` shoulder), not from `outer_lane` and the full hard shoulder. Today it
    counts as a through lane: 3.75 m plus a 2.5 m hard shoulder, so the outer edge lies 3.5-5 m past the marking
    (owner reference 4000567). 104 exact cases (58 merge.add, 46 fork.drop), 179 in the wider family. The lane end
-   stays tag-driven (the lane-count tags are the truth); no marking-based taper. This changes de.json, so it goes in
-   R6 with the golden re-record.
+   stays tag-driven (the lane-count tags are the truth); no marking-based taper. Done (ROADS R6 item 9, 2026-11-27):
+   the keys live in `de_lane_graph.json` (`surface.aux_lane`: groups per highway class, motorway lane 3.25 m /
+   shoulder 0.75 m, trunk lane 3.25 m / shoulder 0.5 m, `walk_max_m` 600, all [assumed]) and are read only on the
+   lane_surfaces path, so de.json, encoding 10 and its goldens do not move. `resolve_lane_cross_section_base`
+   (`road_surface_plan.h`) is the cross-section plan, profile solver and served kind-1 entries read: the way's base with
+   the aux bands' inferred lane width set to `lane_mm` and an inferred outer shoulder next to an outermost aux lane set to
+   `shoulder_mm` (the anchor band is never changed, so the boundary to the through lanes stays where it was).
+   `aux_lane_bands` finds the aux bands: the lanes that a merge.add / fork.drop node (census predicate: one arm in, two
+   out or the reverse, every lane link into the secondary arm a Continue) links from the way's single arm into the
+   secondary arm, followed back over plain degree-two joins of the same highway within `walk_max_m`; nodes flagged
+   NotShared, ArmNoSection, NoDirection, TooManyLanes or AtGrade stop the walk. Home box: 299 ways (197 motorway, 102
+   trunk), 472 bands; of the 104 exact cases 94 landings move (median -0.255 m shift, -0.127 to -0.518 m), 9 have no
+   landing row, 1 is unchanged (the merging way is itself a motorway); of the 179, 155 move. Hard gates pass (g1 0,
+   g2 0, tile conflicts 0, cross-tile record mismatches 0); no landing row outside the 398 components holding an aux way
+   changes (216 change, all inside). Free ends: amendment B to ruling 1 (section R5 D3 step 2).
+   Test E6c.
 
 ## 3. What stays, what goes
 

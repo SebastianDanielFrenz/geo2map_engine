@@ -612,7 +612,9 @@ struct LaneProfileSolver::Impl {
         WayData d;
         d.way = find_way(b.graph(), id);
         if (d.way) {
-            const auto base = resolve_cross_section_base(*d.way, rr);
+            // R6 item 9: the plan's cross-section (aux-lane widths), read through this solver's coverage-aware graph
+            const auto base = resolve_lane_cross_section_base(b, *d.way, rr, sr,
+                [this](std::int64_t n) -> const NodeLaneGraph& { return graph(n); });
             if (base && base->xs) d.xs = *base->xs;
             d.cls = rr.find_class(way_tag(*d.way, "highway"));
             const RoadGraphNode* prev = nullptr;

@@ -116,8 +116,11 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
             ServedLaneSurfaces::OpenExtension e;
             e.node_id = si.node_id; e.secondary_way = si.secondary.way_id;
             e.old_m = si.primary_open_m; e.need_m = it->second;
-            e.clipped = want > si.primary_chain_m;
-            e.new_m = std::max(si.primary_open_m, std::min(want, si.primary_chain_m));
+            // ROADS R6 item 8 (2026-11-27): at an at-grade chain stop with a carry leg (SharedInterval::primary_carry) the open
+            // length may run past the chain's end onto the continuation, up to the carry leg's end; elsewhere the chain's end clips it
+            const double limit = si.primary_carry.empty() ? si.primary_chain_m : si.primary_carry.back().to_m;
+            e.clipped = want > limit;
+            e.new_m = std::max(si.primary_open_m, std::min(want, limit));
             out.open_extensions.push_back(e);
         }
         apply_open_extensions(plan, out.open_extensions);
@@ -283,7 +286,8 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
 }
 
 KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection& ramped, bool at_start, bool at_end, std::int64_t start_node,
-                              std::int64_t end_node, double length_m, const LaneSurfaceLimits& L) {
+                              std::int64_t end_node, double length_m, const LaneSurfaceLimits& L, const RoadCrossSection* served,
+                              const SurfacePlanRules* surface) {
     KeptJoinRamps k;
     if (!at_start && !at_end) return k;
     const std::int64_t len_mm = std::llround(length_m * 1000.0 / static_cast<double>(L.station_step_mm)) * L.station_step_mm;
@@ -386,10 +390,29 @@ KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection&
         }
     }
     if (ramped.bands.size() != record.width.size()) { ++k.band_mismatches; return k; }
+    const bool same_bands = served && served->bands.size() == ramped.bands.size();
     for (std::size_t i = 0; i < ramped.bands.size(); ++i) {
         const auto& b = ramped.bands[i];
-        if (at_start && add(record.width[i], true, b.start.from_width_mm - b.width_mm, b.start.length_mm)) ++k.width_ramps;
-        if (at_end && add(record.width[i], false, b.end.from_width_mm - b.width_mm, b.end.length_mm)) ++k.width_ramps;
+        const std::int64_t base = same_bands ? served->bands[i].width_mm : b.width_mm;
+        for (const bool start : {true, false}) {
+            if (!(start ? at_start : at_end)) continue;
+            const auto& r = start ? b.start : b.end;
+            const std::int64_t e = r.length_mm > 0 ? r.from_width_mm : b.width_mm;   // encoding 10's width at this end
+            const std::int64_t d = e - base;
+            std::int64_t a = r.length_mm;
+            const bool aux = base != b.width_mm;   // no aux lane: d and a are encoding 10's own ramp, bit for bit
+            if (aux && d != 0) {
+                if (a <= 0 && surface) {
+                    const std::int64_t st = L.station_step_mm;
+                    a = std::clamp<std::int64_t>(static_cast<std::int64_t>(surface->relax_m_per_m) * std::abs(d),
+                                                 static_cast<std::int64_t>(surface->relax_min_m) * 1000,
+                                                 static_cast<std::int64_t>(surface->relax_max_m) * 1000);
+                    a = (a + st - 1) / st * st;
+                }
+                if (a > len_mm) { a = len_mm; ++k.aux_capped; }
+            }
+            if (add(record.width[i], start, d, a)) { ++k.width_ramps; if (aux) ++k.aux_ramps; }
+        }
     }
     return k;
 }

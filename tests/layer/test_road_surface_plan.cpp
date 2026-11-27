@@ -538,6 +538,68 @@ TEST_CASE("P2 surface plan: a chain stopping at an at-grade node is a shared sur
     }
 }
 
+// ROADS R6 item 8 (2026-11-27): a primary chain stopped at an at-grade node carries its open interval onto its continuation by at
+// most at_grade_carry_max_m (SharedInterval::primary_carry), when the continuation is the walked way or the single arm within
+// shared_min_cos and no other arm leaves on the facing side. The layout is P2's "primary stops at a junction first": the branch 12
+// diverges to the right (south), the primary 10 ends at the crossing node 3 and continues as way 19. Recorded sabotage (2026-11-27):
+// with the facing-side check in at_grade_carry removed, section "an arm on the facing side" fails (a carry leg on way 19).
+TEST_CASE("P10 surface plan: an at-grade primary stop carries the open interval onto its continuation", "[layer][surface_plan][roads]") {
+    const auto& rules = builtin_surface_plan_rules_de();
+    REQUIRE(rules.at_grade_carry_max_m > 0);
+    const auto layout = [](bool south_arm, bool north_arm) {
+        std::vector<std::pair<std::int64_t, std::pair<int, int>>> nodes = {{1, {-400, 0}}, {2, {0, 0}}, {3, {40, 0}}, {9, {700, 0}},
+                                                                                  {4, {500, -40}}};
+        if (south_arm) nodes.push_back({7, {40, -200}});   // the builder rejects a node no way uses
+        if (north_arm) nodes.push_back({8, {40, 200}});
+        std::vector<RoadGraphWay> ways = {way(11, {1, 2}, oneway(2)), way(10, {2, 3}, oneway(1)), way(19, {3, 9}, oneway(1)),
+                                          way(12, {2, 4}, oneway(1, "trunk_link"))};
+        if (south_arm) ways.push_back(way(17, {7, 3}, twoway(2)));
+        if (north_arm) ways.push_back(way(18, {3, 8}, twoway(2)));
+        return std::make_pair(nodes, ways);
+    };
+    SECTION("only an arm on the far side: the carry leg runs on way 19") {
+        const auto [n, w] = layout(false, true);
+        const auto p = plan(graph_of(n, w));
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        CAPTURE(chain_stop_name(i->primary_stop), i->primary_chain_m, i->secondary_left);
+        REQUIRE(i->primary_stop == ChainStop::AtGrade);
+        CHECK_FALSE(i->secondary_left);
+        REQUIRE(i->primary_carry.size() == 1);
+        const auto& c = i->primary_carry.front();
+        CHECK(c.way_id == 19);
+        CHECK(c.ref == 0);
+        CHECK(c.leaves);
+        CHECK(c.from_m == i->primary_chain_m);
+        CHECK(std::abs(c.to_m - (i->primary_chain_m + rules.at_grade_carry_max_m)) < 1e-12);
+        // the carry never moves the plan's own lengths
+        CHECK(i->primary_open_m <= i->primary_chain_m);
+    }
+    SECTION("an arm on the facing side: no carry") {
+        for (const bool north : {false, true}) {
+            CAPTURE(north);
+            const auto [n, w] = layout(true, north);
+            const auto p = plan(graph_of(n, w));
+            const auto* i = interval_of(p, 2, 12);
+            REQUIRE(i);
+            REQUIRE(i->primary_stop == ChainStop::AtGrade);
+            CHECK(i->primary_carry.empty());
+        }
+    }
+    SECTION("the limit is data: at_grade_carry_max_m 0 switches the carry off") {
+        auto r0 = rules;
+        r0.at_grade_carry_max_m = 0;
+        const auto [n, w] = layout(false, true);
+        const auto g = graph_of(n, w);
+        const auto b = RoadReferenceBuilder::make(g);
+        REQUIRE(b);
+        const auto p = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), r0);
+        const auto* i = interval_of(p, 2, 12);
+        REQUIRE(i);
+        CHECK(i->primary_carry.empty());
+    }
+}
+
 TEST_CASE("P4 surface plan: a short way between two joins is unanchored and ties its neighbours", "[layer][surface_plan][roads]") {
     const auto g = graph_of({{1, {0, 0}}, {2, {100, 0}}, {3, {130, 0}}, {4, {300, 0}}},
         {way(21, {1, 2}, oneway(2)), way(22, {2, 3}, oneway(2)), way(23, {3, 4}, oneway(2))});
