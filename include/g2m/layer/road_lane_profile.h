@@ -83,6 +83,13 @@ struct LaneProfileRules {
     double landing_arc_floor_radius_m = 0;
     double landing_arc_dev_mm_per_deg = 0;
     std::int32_t landing_arc_dev_max_mm = 0;
+    // ROADS R6 item 7 ruling (b'): when the symmetric arc's tangent length is at most this (0 = off), the ramp-out side may be
+    // lengthened (Ta on the node side, Tb >= Ta beyond d_last', the same checks with the K1 cap strict, Tb inside the way's own
+    // free length and short of its next junction node, and - ruling (i) - the centre inside frame_corridor_m beyond d_last'
+    // wherever the plain corner is inside it); the largest radius (Ta + Tb) / 2 / tan(beta / 2) wins, else the symmetric arc stays
+    double landing_arc_lengthen_below_t_m = 0;
+    // test / census A/B only (no rules-file key): false drops the corridor condition of the lengthened arc (before ruling (i))
+    bool landing_arc_lengthen_corridor = true;
     // census A/B only (no rules-file key): false keeps the d_last' corner as built before ruling B
     bool landing_arc = true;
     ContentHash content_sha256{};

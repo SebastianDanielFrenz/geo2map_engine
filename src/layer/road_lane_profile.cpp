@@ -101,7 +101,7 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
                                     "shift_max_m_per_m", "frame_corridor_m", "join_floor_break_deg",
                                     "landing_target_tol_mm", "landing_residual_list_mm", "split_shifted_edge_max_mm",
                                     "landing_node_heading_tol_deg", "landing_arc_floor_radius_m", "landing_arc_dev_mm_per_deg",
-                                    "landing_arc_dev_max_mm"})) return fail();
+                                    "landing_arc_dev_max_mm", "landing_arc_lengthen_below_t_m"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
@@ -122,7 +122,8 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
         !real_entry(rd, *p, "landing_node_heading_tol_deg", 0.0, 90.0, r.landing_node_heading_tol_deg) ||
         !real_entry(rd, *p, "landing_arc_floor_radius_m", 0.01, 1000.0, r.landing_arc_floor_radius_m) ||
         !real_entry(rd, *p, "landing_arc_dev_mm_per_deg", 0.0, 1000.0, r.landing_arc_dev_mm_per_deg) ||
-        !int_entry(rd, *p, "landing_arc_dev_max_mm", 0, 10000, r.landing_arc_dev_max_mm))
+        !int_entry(rd, *p, "landing_arc_dev_max_mm", 0, 10000, r.landing_arc_dev_max_mm) ||
+        !real_entry(rd, *p, "landing_arc_lengthen_below_t_m", 0.0, 100.0, r.landing_arc_lengthen_below_t_m))
         return fail();
     if (r.min_lane_mm > r.max_lane_mm) { rd.fail("profile: min_lane_mm <= max_lane_mm required"); return fail(); }
     if (!shift_max_entry(rd, *p, r)) return fail();
@@ -1712,35 +1713,43 @@ struct LaneProfileSolver::Impl {
                 // class limit, so the arc may not be steeper there than that limit or the plain ramp-out already is
                 const double k1 = rules.shift_max_m_per_m(sd.cls ? sd.cls->highway : std::string());
                 bool floor_fits = false;
-                double best_r = -1, best_t = 0, best_turn = 0, best_dev = 0, best_tol = 0;
-                for (auto k = static_cast<std::int64_t>(std::floor(std::max(t_max, 0.0) / gstep + 1e-9)); k >= 1; --k) {
-                    const double T = static_cast<double>(k) * gstep, a = d1 - T, arc_b = d1 + T;
+                double best_r = -1, best_t = 0, best_tb = 0, best_turn = 0, best_dev = 0, best_tol = 0;
+                // one candidate arc from d_last' - Ta to d_last' + Tb (the symmetric search: Ta = Tb); false if any check fails
+                const auto try_arc = [&](double Ta, double Tb, bool corridor, double& R, double& turn, double& dmax, double& tol_k) {
+                    const double a = d1 - Ta, arc_b = d1 + Tb, span = Ta + Tb;
                     const ProfileKnot ka{a, Fo.at(a), std::trunc(Fo.slope_at_or_knot(a) * 1e9) / 1e9};
                     const ProfileKnot kb{arc_b, Fo.at(arc_b), std::trunc(Fo.slope_at_or_knot(arc_b) * 1e9) / 1e9};
                     const double pa = Fp.knots.empty() ? 0.0 : Fp.slope_at_or_knot(a), pb = Fp.knots.empty() ? 0.0 : Fp.slope_at_or_knot(arc_b);
-                    const double turn = std::abs(det::atan(kb.d_m + pb) - det::atan(ka.d_m + pa));
-                    if (!(turn > 0.0)) continue;
-                    const double R = T / det::tan(0.5 * turn);
-                    if (R < rules.landing_arc_floor_radius_m) continue;
+                    turn = std::abs(det::atan(kb.d_m + pb) - det::atan(ka.d_m + pa));
+                    if (!(turn > 0.0)) return false;
+                    R = 0.5 * span / det::tan(0.5 * turn);
+                    if (R < rules.landing_arc_floor_radius_m) return false;
                     floor_fits = true;
-                    const double tol_k = std::min(rules.landing_arc_dev_mm_per_deg * turn / kRad / 1000.0, dev_max);
+                    tol_k = std::min(rules.landing_arc_dev_mm_per_deg * turn / kRad / 1000.0, dev_max);
                     // an arc's heading stays between its legs' headings: every secant of the segment between the two tangent slopes
                     // (it never steepens the profile, I4 (i))
                     const double slo = std::min(ka.d_m, kb.d_m) - 1e-9, shi = std::max(ka.d_m, kb.d_m) + 1e-9;
-                    double dmin = 0, dmax = 0, xp = a, v_prev = ka.v_m;
+                    double dmin = 0, xp = a, v_prev = ka.v_m;
+                    dmax = 0;
                     bool within = true;
-                    const auto n = static_cast<std::int64_t>(std::ceil(2.0 * T / gstep * 4.0));
+                    const auto n = static_cast<std::int64_t>(std::ceil(span / gstep * 4.0));
                     for (std::int64_t i = 1; i <= n; ++i) {
-                        const double x = i == n ? arc_b : a + 2.0 * T * static_cast<double>(i) / static_cast<double>(n);
+                        const double x = i == n ? arc_b : a + span * static_cast<double>(i) / static_cast<double>(n);
                         const double vh = i == n ? kb.v_m : knot_segment_value(KnotKind::Hermite, ka, kb, x);
                         const double sec = (vh - v_prev) / (x - xp);
                         if (sec < slo || sec > shi) within = false;
                         xp = x; v_prev = vh;
                         if (i == n) break;
                         const double dv = vh - Fo.at(x);
+                        // ROADS R6 item 7 ruling (i): a lengthened arc keeps the centre (overlap part + d_p part, the offset from the
+                        // way's fitted reference) inside frame_corridor_m beyond d_last' wherever the plain corner is inside it
+                        if (corridor && rules.landing_arc_lengthen_corridor && x >= d1) {
+                            const double fpx = Fp.knots.empty() ? 0.0 : Fp.at(x);
+                            if (std::abs(Fo.at(x) + fpx) <= rules.frame_corridor_m && std::abs(vh + fpx) > rules.frame_corridor_m + 1e-9) return false;
+                        }
                         dmin = std::min(dmin, dv); dmax = std::max(dmax, dv);
                     }
-                    if (!within || dmin < -1e-9 || dmax > tol_k) continue;
+                    if (!within || dmin < -1e-9 || dmax > tol_k) return false;
                     {
                         KnotFunction arc_hf;
                         arc_hf.kind = KnotKind::Hermite;
@@ -1752,12 +1761,47 @@ struct LaneProfileSolver::Impl {
                             mh = std::max(mh, std::abs(arc_hf.slope_at_or_knot(x) + fpx));
                             mp = std::max(mp, std::abs(Fo.slope_at_or_knot(x) + fpx));
                         }
-                        if (mh > std::max(k1, mp) + 1e-9) continue;
+                        if (mh > std::max(k1, mp) + 1e-9) return false;
                     }
-                    if (R > best_r) { best_r = R; best_t = T; best_turn = turn; best_dev = dmax; best_tol = tol_k; }
+                    return true;
+                };
+                for (auto k = static_cast<std::int64_t>(std::floor(std::max(t_max, 0.0) / gstep + 1e-9)); k >= 1; --k) {
+                    const double T = static_cast<double>(k) * gstep;
+                    double R = 0, turn = 0, dmax = 0, tol_k = 0;
+                    if (!try_arc(T, T, false, R, turn, dmax, tol_k)) continue;
+                    if (R > best_r) { best_r = R; best_t = T; best_tb = T; best_turn = turn; best_dev = dmax; best_tol = tol_k; }
+                }
+                // ROADS R6 item 7 ruling (b'): a tight symmetric arc may lengthen its ramp-out side. Ta up to the node-side room, Tb
+                // from Ta up to the ramp-out room, the way's own free length and its next junction node (a node with three or more
+                // ends), each less one knot step; the same checks (K1 strict) plus the frame corridor beyond d_last' (ruling (i):
+                // the OSM line is the truth for position); the largest mean-tangent radius wins (tie: the earlier candidate, Ta then
+                // Tb descending); with no admissible candidate the symmetric arc stays
+                if (best_r > 0.0 && rules.landing_arc_lengthen_below_t_m > 0.0 && best_t <= rules.landing_arc_lengthen_below_t_m + 1e-9) {
+                    double free_m = sd.length;
+                    if (sd.way) {
+                        const double s_node = node_station(sd, si.secondary.ref);
+                        const auto& ids = sd.way->node_ids;
+                        for (std::size_t q = 0; q < ids.size(); ++q) {
+                            const auto rq = static_cast<std::uint32_t>(which == 0 ? q : ids.size() - 1 - q);
+                            if (rq == si.secondary.ref || ids[rq] == si.node_id || graph(ids[rq]).ends.size() < 3) continue;
+                            free_m = std::min(free_m, std::abs(node_station(sd, rq) - s_node));
+                            break;
+                        }
+                    }
+                    const double tb_room = std::min(dend - d1, free_m - d1) - h;
+                    const auto ka_hi = static_cast<std::int64_t>(std::floor(std::max(d1 - h, 0.0) / gstep + 1e-9));
+                    const auto kb_hi = static_cast<std::int64_t>(std::floor(std::max(tb_room, 0.0) / gstep + 1e-9));
+                    for (auto k = ka_hi; k >= 1; --k) {
+                        for (auto j = kb_hi; j >= k; --j) {
+                            const double Ta = static_cast<double>(k) * gstep, Tb = static_cast<double>(j) * gstep;
+                            double R = 0, turn = 0, dmax = 0, tol_k = 0;
+                            if (!try_arc(Ta, Tb, true, R, turn, dmax, tol_k)) continue;
+                            if (R > best_r) { best_r = R; best_t = Ta; best_tb = Tb; best_turn = turn; best_dev = dmax; best_tol = tol_k; }
+                        }
+                    }
                 }
                 if (best_r > 0.0) {
-                    const double a = d1 - best_t, arc_b = d1 + best_t;
+                    const double a = d1 - best_t, arc_b = d1 + best_tb;
                     std::vector<ProfileKnot> kn;
                     for (const auto& q : Fo.knots) if (q.s_m < a - 1e-9) kn.push_back(q);
                     kn.push_back({a, Fo.at(a), std::trunc(Fo.slope_at_or_knot(a) * 1e9) / 1e9});
