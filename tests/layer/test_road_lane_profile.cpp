@@ -1932,6 +1932,7 @@ TEST_CASE("B lane profile: a tight d_last' arc lengthens its ramp-out side, gate
     REQUIRE(rules.landing_arc_lengthen_below_t_m > 0.0);
     auto off = rules;
     off.landing_arc_lengthen_below_t_m = 0.0;
+    off.landing_corridor_excess_m = 0.0;   // item 11 would re-pick this fork too: the item 7 baseline is without it
     const auto note = [](const RoadGraph& g, const LaneProfileRules& r) {
         const auto s = solve_with(g, 12, r);
         REQUIRE(s);
@@ -2112,4 +2113,54 @@ TEST_CASE("B lane profile: a symmetric d_last' arc is limited to the frame corri
         CHECK(c.arc_t_m < a.arc_t_m);                             // the gate's own effect: a 45 deg key takes the corridor arc
         CHECK(c.brk_deg > rules.landing_corridor_break_max_deg);
     }
+}
+
+// ROADS R6 item 11 ruling (R-A): a landing whose result still breaks over landing_defect_break_deg gives up position, and only as much
+// as needed. Forks whose symmetric arc (and item 7's corridor-limited lengthened arc) keeps a 2 m break over the defect level: with the
+// key the (Ta, Tb) search runs again with the corridor widened by landing_corridor_excess_m and takes the candidate with the
+// smallest excess past frame_corridor_m whose break is at most the defect level. Rows at or under the level, and rows with no candidate
+// inside the cap, are unchanged; with the key at 0 nothing changes.
+// Recorded sabotage SA58: the defect gate dropped (the search runs for every landing) - a fork at or under the level changes
+// and the "unchanged" CHECKs fail.
+TEST_CASE("B lane profile: a landing over the defect break may exceed the corridor by the item 11 key, never more (ROADS R6 item 11)", "[layer][lane_profile][roads]") {
+    const auto rules = builtin_lane_profile_rules_de();
+    REQUIRE(rules.landing_defect_break_deg == 20.0);
+    REQUIRE(rules.landing_corridor_excess_m == 0.5);
+    auto off = rules;
+    off.landing_corridor_excess_m = 0.0;
+    const auto note = [](const RoadGraph& g, const LaneProfileRules& r) {
+        const auto s = solve_with(g, 12, r);
+        REQUIRE(s);
+        const auto* n = note_of(s->cp, 2, 12);
+        REQUIRE(n);
+        return *n;
+    };
+    int changed = 0, same = 0;
+    for (const int x5 : {5, 6, 8, 10, 12})
+        for (const int y5 : {-2, -3, -4, -6, -8})
+            for (const int x4 : {200, 400}) {
+                const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {5, {x5, y5}}, {4, {x4, -300}}},
+                    {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 5, 4}, oneway(1, "tertiary"))});
+                const auto a = note(g, off), b = note(g, rules);
+                CAPTURE(x5, y5, x4, a.arc_status, a.brk_deg, b.arc_status, b.brk_deg, b.far_off_m, b.excess_m);
+                if (a.arc_status == 0) continue;
+                CHECK(b.brk_deg <= a.brk_deg + 1e-9);                       // no row gets a larger break
+                if (b.rule_a == 0) {                                          // not replaced: exactly as today
+                    CHECK(b.arc_lo_m == a.arc_lo_m);
+                    CHECK(b.arc_hi_m == a.arc_hi_m);
+                    CHECK(b.arc_r_m == a.arc_r_m);
+                    ++same;
+                    continue;
+                }
+                ++changed;
+                CHECK(a.brk_deg > rules.landing_defect_break_deg);           // only a defective landing
+                CHECK(b.brk_deg <= rules.landing_defect_break_deg + 1e-9);
+                CHECK(b.excess_m <= rules.landing_corridor_excess_m + 1e-9); // the cap
+                CHECK(b.excess_m >= 0.0);
+                CHECK(b.arc_dev_m <= b.arc_tol_m + 1e-12);
+                CHECK(b.arc_r_m >= rules.landing_arc_floor_radius_m);
+            }
+    CAPTURE(changed, same);
+    CHECK(changed >= 1);
+    CHECK(same >= 1);
 }

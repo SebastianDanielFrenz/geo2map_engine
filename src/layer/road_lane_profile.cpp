@@ -102,7 +102,8 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
                                     "landing_target_tol_mm", "landing_residual_list_mm", "split_shifted_edge_max_mm",
                                     "landing_node_heading_tol_deg", "landing_arc_floor_radius_m", "landing_arc_dev_mm_per_deg",
                                     "landing_arc_dev_max_mm", "landing_arc_lengthen_below_t_m",
-                                    "landing_corridor_break_max_deg", "landing_fine_data_end"})) return fail();
+                                    "landing_corridor_break_max_deg", "landing_defect_break_deg", "landing_corridor_excess_m",
+                                    "landing_fine_data_end"})) return fail();
     LaneProfileRules r;
     if (!real_entry(rd, *p, "max_shift_per_m", 0.001, 10.0, r.max_shift_per_m) ||
         !int_entry(rd, *p, "min_lane_mm", 100, 20000, r.min_lane_mm) || !int_entry(rd, *p, "max_lane_mm", 100, 20000, r.max_lane_mm) ||
@@ -125,7 +126,9 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
         !real_entry(rd, *p, "landing_arc_dev_mm_per_deg", 0.0, 1000.0, r.landing_arc_dev_mm_per_deg) ||
         !int_entry(rd, *p, "landing_arc_dev_max_mm", 0, 10000, r.landing_arc_dev_max_mm) ||
         !real_entry(rd, *p, "landing_arc_lengthen_below_t_m", 0.0, 100.0, r.landing_arc_lengthen_below_t_m) ||
-        !real_entry(rd, *p, "landing_corridor_break_max_deg", 0.0, 45.0, r.landing_corridor_break_max_deg))
+        !real_entry(rd, *p, "landing_corridor_break_max_deg", 0.0, 45.0, r.landing_corridor_break_max_deg) ||
+        !real_entry(rd, *p, "landing_defect_break_deg", 0.0, 90.0, r.landing_defect_break_deg) ||
+        !real_entry(rd, *p, "landing_corridor_excess_m", 0.0, 3.0, r.landing_corridor_excess_m))
         return fail();
     {
         const std::string path = "profile.landing_fine_data_end";
@@ -1281,6 +1284,7 @@ struct LaneProfileSolver::Impl {
         int arc_status = 0;   // census (ROADS ruling B, d_last' arc), see IntervalNote
         double arc_break_deg = 0, arc_t_m = 0, arc_r_m = 0, arc_turn_deg = 0, arc_dev_m = 0, arc_tol_m = 0, arc_lo_m = -1, arc_hi_m = -1;
         double g1_arc_m = 0, g1_arc_at_m = 0;
+        double far_off_m = 0, excess_m = 0; int rule_a = 0;   // census (ROADS R6 item 11), see IntervalNote
         double g1_dev_m = -1, g1_at_m = 0, g2_short_m = 0, g2_at_m = 0, g3_resid_m = 0;   // census (landing gates), see IntervalNote
         double primary_need_m = -1, fa_max_m = -1, g2_sec_m = 0;   // rule c / census, see IntervalNote
         int ramp_o = -1, ramp_p = -1;                         // census (ROADS S2), see IntervalNote
@@ -1754,7 +1758,8 @@ struct LaneProfileSolver::Impl {
                 bool floor_fits = false;
                 double best_r = -1, best_t = 0, best_tb = 0, best_turn = 0, best_dev = 0, best_tol = 0;
                 // one candidate arc from d_last' - Ta to d_last' + Tb (the symmetric search: Ta = Tb); false if any check fails
-                const auto try_arc = [&](double Ta, double Tb, bool corridor, double& R, double& turn, double& dmax, double& tol_k) {
+                const auto try_arc = [&](double Ta, double Tb, bool corridor, double& R, double& turn, double& dmax, double& tol_k,
+                                         double corr_lim) {
                     const double a = d1 - Ta, arc_b = d1 + Tb, span = Ta + Tb;
                     const ProfileKnot ka{a, Fo.at(a), std::trunc(Fo.slope_at_or_knot(a) * 1e9) / 1e9};
                     const ProfileKnot kb{arc_b, Fo.at(arc_b), std::trunc(Fo.slope_at_or_knot(arc_b) * 1e9) / 1e9};
@@ -1784,7 +1789,7 @@ struct LaneProfileSolver::Impl {
                         // way's fitted reference) inside frame_corridor_m beyond d_last' wherever the plain corner is inside it
                         if (corridor && x >= d1) {
                             const double fpx = Fp.knots.empty() ? 0.0 : Fp.at(x);
-                            if (std::abs(Fo.at(x) + fpx) <= rules.frame_corridor_m && std::abs(vh + fpx) > rules.frame_corridor_m + 1e-9) return false;
+                            if (std::abs(Fo.at(x) + fpx) <= rules.frame_corridor_m && std::abs(vh + fpx) > corr_lim + 1e-9) return false;
                         }
                         dmin = std::min(dmin, dv); dmax = std::max(dmax, dv);
                     }
@@ -1807,7 +1812,7 @@ struct LaneProfileSolver::Impl {
                 for (auto k = static_cast<std::int64_t>(std::floor(std::max(t_max, 0.0) / gstep + 1e-9)); k >= 1; --k) {
                     const double T = static_cast<double>(k) * gstep;
                     double R = 0, turn = 0, dmax = 0, tol_k = 0;
-                    if (!try_arc(T, T, false, R, turn, dmax, tol_k)) continue;
+                    if (!try_arc(T, T, false, R, turn, dmax, tol_k, rules.frame_corridor_m)) continue;
                     if (R > best_r) { best_r = R; best_t = T; best_tb = T; best_turn = turn; best_dev = dmax; best_tol = tol_k; }
                 }
                 // ROADS R6 item 7 ruling (b'): a tight symmetric arc may lengthen its ramp-out side. Ta up to the node-side room, Tb
@@ -1835,7 +1840,7 @@ struct LaneProfileSolver::Impl {
                         for (auto j = kb_hi; j >= k; --j) {
                             const double Ta = static_cast<double>(k) * gstep, Tb = static_cast<double>(j) * gstep;
                             double R = 0, turn = 0, dmax = 0, tol_k = 0;
-                            if (!try_arc(Ta, Tb, rules.landing_arc_lengthen_corridor, R, turn, dmax, tol_k)) continue;
+                            if (!try_arc(Ta, Tb, rules.landing_arc_lengthen_corridor, R, turn, dmax, tol_k, rules.frame_corridor_m)) continue;
                             if (R > best_r) { best_r = R; best_t = Ta; best_tb = Tb; best_turn = turn; best_dev = dmax; best_tol = tol_k; }
                         }
                     }
@@ -1860,7 +1865,7 @@ struct LaneProfileSolver::Impl {
                     for (auto k = static_cast<std::int64_t>(std::floor(std::max(t_max, 0.0) / gstep + 1e-9)); k >= 1; --k) {
                         const double T = static_cast<double>(k) * gstep;
                         double R = 0, turn = 0, dmax = 0, tol_k = 0;
-                        if (!try_arc(T, T, true, R, turn, dmax, tol_k)) continue;
+                        if (!try_arc(T, T, true, R, turn, dmax, tol_k, rules.frame_corridor_m)) continue;
                         if (R > cr) { cr = R; ct = T; cturn = turn; cdev = dmax; ctol = tol_k; }
                     }
                     if (cr > 0.0 && cr != best_r) {
@@ -1882,6 +1887,87 @@ struct LaneProfileSolver::Impl {
                             best_r = cr; best_t = ct; best_tb = ct; best_turn = cturn; best_dev = cdev; best_tol = ctol;
                         }
                     }
+                }
+                // ROADS R6 item 11 (ruling 2026-11-28, R-A): where the result so far still has a 2 m heading break over
+                // landing_defect_break_deg, position is given up, and only as much as needed: every (Ta, Tb) arc (the lengthened search,
+                // no gate on T) whose centre stays within frame_corridor_m + landing_corridor_excess_m beyond d_last' wherever the plain
+                // corner is inside the corridor, K1 strict and the other checks as ever, and whose largest 2 m break over every window
+                // of the curve is at most the defect level, is a candidate; the one with the smallest excess past frame_corridor_m wins
+                // (tie: the larger mean-tangent radius, then the earlier candidate). None: the landing stays as found
+                const auto sample_off = [&](const KnotFunction& F, double x) {
+                    return std::abs(F.at(x) + (Fp.knots.empty() ? 0.0 : Fp.at(x)));
+                };
+                const auto curve_break = [&](const KnotFunction& F) {
+                    const double xend = std::max(dend, Fp.knots.empty() ? 0.0 : Fp.knots.back().s_m) + 2.0;
+                    const auto heading = [&](double x) {
+                        return det::atan(F.slope_at_or_knot(x) + (Fp.knots.empty() ? 0.0 : Fp.slope_at_or_knot(x)));
+                    };
+                    double brk = 0;
+                    for (std::int64_t i = 0;; ++i) {
+                        const double x = 0.25 * static_cast<double>(i);
+                        if (x + 2.0 > xend + 1e-9) break;
+                        brk = std::max(brk, std::abs(heading(x + 2.0) - heading(x)));
+                    }
+                    return brk / kRad;
+                };
+                const auto excess_of = [&](const KnotFunction& F, double arc_end) {
+                    double ex = 0;
+                    for (std::int64_t i = 0;; ++i) {
+                        const double x = d1 + 0.05 * static_cast<double>(i);
+                        if (x > arc_end + 1e-9) break;
+                        if (sample_off(Fo_plain, x) <= rules.frame_corridor_m) ex = std::max(ex, sample_off(F, x) - rules.frame_corridor_m);
+                    }
+                    return ex;
+                };
+                if (rules.landing_corridor_excess_m > 0.0 && rules.landing_defect_break_deg > 0.0) {
+                    KnotFunction today = Fo_plain;
+                    if (best_r > 0.0) today.knots = arc_knots(best_t, best_tb);
+                    if (curve_break(today) > rules.landing_defect_break_deg + 1e-9) {
+                        double free_m = sd.length;
+                        if (sd.way) {
+                            const double s_node = node_station(sd, si.secondary.ref);
+                            const auto& ids = sd.way->node_ids;
+                            for (std::size_t q = 0; q < ids.size(); ++q) {
+                                const auto rq = static_cast<std::uint32_t>(which == 0 ? q : ids.size() - 1 - q);
+                                if (rq == si.secondary.ref || ids[rq] == si.node_id || graph(ids[rq]).ends.size() < 3) continue;
+                                free_m = std::min(free_m, std::abs(node_station(sd, rq) - s_node));
+                                break;
+                            }
+                        }
+                        const double tb_room = std::min(dend - d1, free_m - d1) - h;
+                        const auto ka_hi = static_cast<std::int64_t>(std::floor(std::max(d1 - h, 0.0) / gstep + 1e-9));
+                        const auto kb_hi = static_cast<std::int64_t>(std::floor(std::max(tb_room, 0.0) / gstep + 1e-9));
+                        const double lim = rules.frame_corridor_m + rules.landing_corridor_excess_m;
+                        double w_ex = -1, w_r = -1, w_ta = 0, w_tb = 0, w_turn = 0, w_dev = 0, w_tol = 0;
+                        for (auto k = ka_hi; k >= 1; --k)
+                            for (auto j = kb_hi; j >= k; --j) {
+                                const double Ta = static_cast<double>(k) * gstep, Tb = static_cast<double>(j) * gstep;
+                                double R = 0, turn = 0, dmax = 0, tol_k = 0;
+                                if (!try_arc(Ta, Tb, true, R, turn, dmax, tol_k, lim)) continue;
+                                KnotFunction F = Fo_plain;
+                                F.knots = arc_knots(Ta, Tb);
+                                if (curve_break(F) > rules.landing_defect_break_deg + 1e-9) continue;
+                                const double ex = excess_of(F, d1 + Tb);
+                                if (w_ex < 0.0 || ex < w_ex - 1e-9 || (ex <= w_ex + 1e-9 && R > w_r + 1e-12)) {
+                                    w_ex = ex; w_r = R; w_ta = Ta; w_tb = Tb; w_turn = turn; w_dev = dmax; w_tol = tol_k;
+                                }
+                            }
+                        if (w_ex >= 0.0) {
+                            best_r = w_r; best_t = w_ta; best_tb = w_tb; best_turn = w_turn; best_dev = w_dev; best_tol = w_tol;
+                            out.rule_a = 1;
+                        }
+                    }
+                }
+                if (best_r > 0.0) {
+                    KnotFunction F = Fo_plain;
+                    F.knots = arc_knots(best_t, best_tb);
+                    out.far_off_m = 0;
+                    for (std::int64_t i = 0;; ++i) {
+                        const double x = d1 + 0.05 * static_cast<double>(i);
+                        if (x > d1 + best_tb + 1e-9) break;
+                        out.far_off_m = std::max(out.far_off_m, sample_off(F, x));
+                    }
+                    out.excess_m = excess_of(F, d1 + best_tb);
                 }
                 if (best_r > 0.0) {
                     const double a = d1 - best_t, arc_b = d1 + best_tb;
@@ -2543,6 +2629,7 @@ struct LaneProfileSolver::Impl {
             nt.arc_status = o.arc_status; nt.arc_break_deg = o.arc_break_deg; nt.arc_t_m = o.arc_t_m; nt.arc_r_m = o.arc_r_m;
             nt.arc_turn_deg = o.arc_turn_deg; nt.arc_dev_m = o.arc_dev_m; nt.arc_tol_m = o.arc_tol_m; nt.arc_lo_m = o.arc_lo_m;
             nt.arc_hi_m = o.arc_hi_m; nt.g1_arc_m = o.g1_arc_m; nt.g1_arc_at_m = o.g1_arc_at_m;
+            nt.far_off_m = o.far_off_m; nt.excess_m = o.excess_m; nt.rule_a = o.rule_a;
             nt.g1_dev_m = o.g1_dev_m; nt.g1_at_m = o.g1_at_m; nt.g2_short_m = o.g2_short_m; nt.g2_at_m = o.g2_at_m; nt.g3_resid_m = o.g3_resid_m;
             nt.primary_need_m = o.primary_need_m; nt.fa_max_m = o.fa_max_m; nt.g2_sec_m = o.g2_sec_m;
             nt.ramp_o = o.ramp_o; nt.ramp_p = o.ramp_p;

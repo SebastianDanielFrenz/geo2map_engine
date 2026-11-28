@@ -97,6 +97,13 @@ struct LaneProfileRules {
     // over every 2 m window touching today's arc or the new one (0.25 m grid from station 0) stays at or below this many degrees; else, or with no arc inside the corridor, the arc stays.
     // 0 = off
     double landing_corridor_break_max_deg = 0;
+    // ROADS R6 item 11 (ruling 2026-11-28): a landing whose result (the rules above) still has a 2 m heading break over
+    // landing_defect_break_deg (item 7's defect level) may give up position: the (Ta, Tb) arc search runs again, without the lengthen
+    // gate, with the corridor widened by up to landing_corridor_excess_m, and takes the candidate with the smallest excess past
+    // frame_corridor_m (beyond d_last', where the plain corner is inside the corridor) whose break over every 2 m window of the curve is at most the
+    // defect level; none inside the cap: the landing stays as found. landing_corridor_excess_m 0 = off
+    double landing_defect_break_deg = 0;
+    double landing_corridor_excess_m = 0;
     // test / census A/B only (no rules-file key): false drops the corridor condition of the lengthened arc (before ruling (i))
     bool landing_arc_lengthen_corridor = true;
     // census A/B only (no rules-file key): false keeps the d_last' corner as built before ruling B
@@ -382,6 +389,10 @@ struct ComponentProfile {
         // the arc's end fell back to the plain curve; the corner's 2 m break angle, the arc's tangent length,
         // radius, turn, largest deviation and its tolerance; [arc_lo_m, arc_hi_m] the replaced stretch (chain distance)
         int arc_status = 0;
+        // census only (ROADS R6 item 11): the largest |centre| (overlap part + d_p part, the offset from the way's reference = the OSM
+        // line) over [d_last', the ramp-out end]; excess_m the largest amount by which it passes frame_corridor_m there where the
+        // plain corner is inside it (0: none); rule_a 1 when the item 11 search replaced the arc
+        double far_off_m = 0, excess_m = 0; int rule_a = 0;
         double arc_break_deg = 0, arc_t_m = 0, arc_r_m = 0, arc_turn_deg = 0, arc_dev_m = 0, arc_tol_m = 0, arc_lo_m = -1, arc_hi_m = -1;
         // census only: g1 inside the arc's stretch, the largest |built centre - target| there (restated gate: <= the landing target
         // tolerance plus arc_tol_m)
