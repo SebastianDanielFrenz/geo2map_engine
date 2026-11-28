@@ -1131,14 +1131,30 @@ R6 bake (ROADS ruling, 2026-11-27): the first full home bake with the default fa
   each limit in turn: the component falls back, the tile builds, encodes and validates against the shrunk limits; sabotage SB2
   (the check always passes) fails it.
 
+Done (ROADS R6 item 11, ruling R-A narrowed, 2026-11-28): a landing whose result (the rules above) still has a 2 m heading break over
+`landing_defect_break_deg` (20 deg [assumed]) searches again, without item 7's lengthen gate and also when the symmetric search
+found no arc, over every (Ta, Tb) arc with the corridor widened by `landing_corridor_excess_m` (0.5 m [assumed]) beyond
+`frame_corridor_m` where the plain corner is inside it; K1 strict, the other arc checks as ever; of the candidates whose break over every
+2 m window touching the old and new arc is at most the defect level the one with the smallest excess past `frame_corridor_m` wins (tie:
+the larger radius); none inside the cap: the landing stays exactly as found. Home census (c9261ec -> item 11): 25 rows changed, all
+of them over 20 deg before (0 rows at or under 20 deg changed, 0 rows with a larger break), rows over 20 deg 59 -> 34 (the 58
+matched rows of the analysis -> 33), changed rows' break median 35.9 -> 17.3 deg, max 40.1 -> 20.0; distance to the OSM line over
+[d_last', arc end] median 0.74 m, max 1.04 m (the 1.04 m row is 1182568543, whose plain corner is already outside the corridor), excess past the corridor median 0.15 m, max 0.41 m.
+Hard gates, K1 and the fallback table unchanged. Test "B lane profile: a landing over the defect break may exceed the corridor by the
+item 11 key, never more" (sabotage SA58: the defect gate dropped). Rejected: a K1 tolerance for the 5 K1-class rows (K1 stays
+strict, ROADS ruling 2026-11-28; the fallback table would move).
+
 Open R6 residuals (accepted for the default switch, each listed with its census quantity):
 - Item 10: of the 234 symmetric d_last' arcs that put the centre more than `frame_corridor_m` off the reference in
   [d_last', d_last' + T], 64 are corridor-limited; the rest keep their arc because the corridor-limited one would break
   more than `landing_corridor_break_max_deg` (or none fits), excess up to 0.47 m (item 10's Done paragraph).
 - Item 6: 392776649 / way 34248410, a zero overlap part (every overlap target in [0, d_last'] is 0), h0 10.5 deg; the
-  other 7 h0 rows over 1 deg have a data end.
-- Item 7: 26 tight-arc landings still break over 20 deg (19 corridor, 6 K1 cap, 1 at the node; item 7's Done paragraph).
-- Item 8: 3158544185 stays clipped (a tertiary leaves on the facing side).
+  other 7 h0 rows over 1 deg have a data end. Ruled a residual (ROADS 2026-11-29): the 10.5 deg is the fork angle between the two
+  OSM ways at the shared node, not a landing defect; the centre is on the OSM line, the position truth.
+- Item 11: 34 landings still break over 20 deg after the home census (59 before): 5 K1 class (strict K1: 4288150@558227, 389819829@119662524, 52720778@1975697674, 1005355777@1166985535, 636939619@6005563312, way@node); 17 multi (K1 + deviation tolerance + direction-within, 15 of them with the corridor: 5890920@552891, 190594868@1954843205, 30447217@27240581, 275831143@2804987999, 34027890@2804989320, 195772035@671472398, 11647284@725471983, 23611345@255723483, 26167077@267009406, 27643937@273097273, 249888432@2204802389, 1085476384@9946225661, 88509098@2294796057, 1148042907@2692935317, 456848628@4889611717, 989280831@9143735751, 1111631240@10596586190; more than one check binds, needing 1.2-1.9 m excess); 3 geometry (the plain corner stays at 21 deg or more with every check dropped: 45674352@6548314990, 101064358@1166985788, 1410943184@1647787810); 8 node rows (the break sits at the node, the lane-linked heading or the free-end data slope against the way's reference, the arc is not involved: 69901651@835488667, 83535973@28806476, 48456463@30015435, 195772034@671472415, 1367187116@292127634, 386314924@295710017, 246483126@2535201998, 750275582@2719432873). The node rows need item 3's node heading reopened (proposal in the item 11 note, not done).
+- Item 7: its 26 tight-arc landings are the subset item 11 now covers.
+- Item 8: 3158544185 / way 326892028 stays clipped (g2 remainder 0.180 m, a tertiary 310433652 leaves on the facing side): by design
+  (`SharedInterval::primary_carry`, listed as `g2_clipped`, not a g2 failure); ruled a residual (ROADS 2026-11-29).
 - Item 9: the trunk auxiliary lane width (3.25 m / 0.5 m shoulder) is [assumed] and not measured.
 
 ## 3. What stays, what goes

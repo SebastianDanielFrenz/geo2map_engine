@@ -140,6 +140,7 @@ bool g_profile_rules_set = false;
 // census A/B (ROADS ruling B): --landing-old-node solves the gates mode's landings with the pre-B node slope 0; --landings-only skips the
 // gates mode's tile loop (only the region solve's landing rows and gates are meaningful then)
 bool g_landing_old_node = false, g_landings_only = false, g_landing_no_arc = false, g_landing_free_node_zero = false;
+std::int64_t g_find_way = 0;   // --find-way ID: print the first node position (UTM east/north) of that way and nothing else
 std::set<std::int64_t> g_dump_components;   // --dump-component: PK knot lines for these components
 std::vector<std::pair<std::int64_t, std::int64_t>> g_join_traces;
 // census (ROADS R3 evidence): --geom-out FILE writes the new (solved profile) and old (encoding-10 resolve) lane boundaries of every
@@ -2006,7 +2007,8 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     struct LandingRow { std::int64_t comp, node, way; std::string cls; bool fork; double shift, ret, rate, class_rate, need; bool clamped; double need_len, way_len; double fork_deg, brk_deg, brk_at, head0, dlast;
                        double g1, g1_at, g2, g2_at, g3, g2_sec, fa_max; double clip_rem = 0;
                        double brk_node = 0, brk_far = 0, h0 = -1, nslope = 0, nwant = 0; int nsrc = 0;
-                       int arc = 0; double arc_brk = 0, arc_t = 0, arc_r = 0, arc_turn = 0, arc_dev = 0, arc_tol = 0, g1_arc = 0, g1_arc_at = 0; };
+                       int arc = 0; double arc_brk = 0, arc_t = 0, arc_r = 0, arc_turn = 0, arc_dev = 0, arc_tol = 0, g1_arc = 0, g1_arc_at = 0;
+                       double far_off = 0, excess = 0; int rule_a = 0; };
     std::vector<LandingRow> landing_rows;
     bool landing_gates_ok = true;
     const MergedProfiles mp = solve_components(solver, plan, lane_rules.surface_rules(), lane_rules.profile_rules());
@@ -2051,14 +2053,15 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                 lr.brk_node = nt.brk_node_deg; lr.brk_far = nt.brk_far_deg; lr.h0 = nt.h0_deg; lr.nslope = nt.node_slope; lr.nwant = nt.node_slope_want; lr.nsrc = nt.node_slope_source;
                 lr.arc = nt.arc_status; lr.arc_brk = nt.arc_break_deg; lr.arc_t = nt.arc_t_m; lr.arc_r = nt.arc_r_m; lr.arc_turn = nt.arc_turn_deg;
                 lr.arc_dev = nt.arc_dev_m; lr.arc_tol = nt.arc_tol_m; lr.g1_arc = nt.g1_arc_m; lr.g1_arc_at = nt.g1_arc_at_m;
+                lr.far_off = nt.far_off_m; lr.excess = nt.excess_m; lr.rule_a = nt.rule_a;
             }
         }
         for (const auto& r : landing_rows)
-            std::printf("LANDING %lld %lld %lld %s %s shift %.3f return %.2f rate %.4f class_rate %.4f need_rate %.4f clamped %d class_return %.1f way_length %.1f fork_deg %.2f head0_deg %.2f brk_deg %.2f brk_at %.2f d_last %.2f g1 %.4f at %.2f g2 %.3f at %.2f g3 %.3f brk_node %.2f brk_far %.2f h0 %.3f node_slope %.5f want %.5f src %d arc %d arc_brk %.2f arc_t %.2f arc_r %.2f arc_turn %.2f arc_dev %.3f arc_tol %.3f g1_arc %.4f at %.2f\n",
+            std::printf("LANDING %lld %lld %lld %s %s shift %.3f return %.2f rate %.4f class_rate %.4f need_rate %.4f clamped %d class_return %.1f way_length %.1f fork_deg %.2f head0_deg %.2f brk_deg %.2f brk_at %.2f d_last %.2f g1 %.4f at %.2f g2 %.3f at %.2f g3 %.3f brk_node %.2f brk_far %.2f h0 %.3f node_slope %.5f want %.5f src %d arc %d arc_brk %.2f arc_t %.2f arc_r %.2f arc_turn %.2f arc_dev %.3f arc_tol %.3f g1_arc %.4f at %.2f far_off %.3f excess %.3f rule_a %d\n",
                         static_cast<long long>(r.comp), static_cast<long long>(r.node), static_cast<long long>(r.way), r.cls.c_str(), r.fork ? "fork" : "merge",
                         r.shift, r.ret, r.rate, r.class_rate, r.need, r.clamped ? 1 : 0, r.need_len, r.way_len, r.fork_deg, r.head0, r.brk_deg, r.brk_at, r.dlast, r.g1, r.g1_at, r.g2,
                         r.g2_at, r.g3, r.brk_node, r.brk_far, r.h0, r.nslope, r.nwant, r.nsrc, r.arc, r.arc_brk, r.arc_t, r.arc_r, r.arc_turn,
-                        r.arc_dev, r.arc_tol, r.g1_arc, r.g1_arc_at);
+                        r.arc_dev, r.arc_tol, r.g1_arc, r.g1_arc_at, r.far_off, r.excess, r.rule_a);
     }
 
 
@@ -2965,6 +2968,7 @@ int main(int argc, char** argv) {
         else if (a == "--box" && i + 4 < argc) { e0 = std::atof(argv[i + 1]); n0 = std::atof(argv[i + 2]); e1 = std::atof(argv[i + 3]); n1 = std::atof(argv[i + 4]); i += 4; box = true; }
         else if (a == "--node" && i + 1 < argc) only.insert(std::atoll(argv[++i]));
         else if (a == "--quiet") quiet = true;
+        else if (a == "--find-way" && i + 1 < argc) g_find_way = std::atoll(argv[++i]);
         else if (a == "--wide-lanes") wide = true;
         else if (a == "--gates" && i + 1 < argc) gates_dir = argv[++i];
         else if (a == "--gate-margin" && i + 1 < argc) g_gate_margin = std::atoi(argv[++i]);
@@ -3037,6 +3041,15 @@ int main(int argc, char** argv) {
                 }
             const auto merged = merge_road_graphs(ptrs);
             if (!merged) continue;
+            if (g_find_way != 0) {
+                for (const auto& w : merged->ways) {
+                    if (w.osm_id != g_find_way || w.node_ids.empty()) continue;
+                    const auto it = std::lower_bound(merged->nodes.begin(), merged->nodes.end(), w.node_ids.front(), [](const RoadGraphNode& x, std::int64_t v) { return x.osm_id < v; });
+                    if (it != merged->nodes.end() && it->osm_id == w.node_ids.front())
+                        std::printf("WAYAT %lld %.3f %.3f\n", static_cast<long long>(w.osm_id), static_cast<double>(it->position.x) / 1000.0, static_cast<double>(it->position.y) / 1000.0);
+                }
+                continue;
+            }
             const auto builder = RoadReferenceBuilder::make(*merged);
             if (!builder) continue;
             const double lo_e = static_cast<double>(key.min_easting()), lo_n = static_cast<double>(key.min_northing()), size = static_cast<double>(key.size_m());
