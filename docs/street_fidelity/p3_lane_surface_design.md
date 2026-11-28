@@ -1149,10 +1149,12 @@ Open R6 residuals (accepted for the default switch, each listed with its census 
   [d_last', d_last' + T], 64 are corridor-limited; the rest keep their arc because the corridor-limited one would break
   more than `landing_corridor_break_max_deg` (or none fits), excess up to 0.47 m (item 10's Done paragraph).
 - Item 6: 392776649 / way 34248410, a zero overlap part (every overlap target in [0, d_last'] is 0), h0 10.5 deg; the
-  other 7 h0 rows over 1 deg have a data end.
+  other 7 h0 rows over 1 deg have a data end. Ruled a residual (ROADS 2026-11-29): the 10.5 deg is the fork angle between the two
+  OSM ways at the shared node, not a landing defect; the centre is on the OSM line, the position truth.
 - Item 11: 34 landings still break over 20 deg after the home census (59 before): 5 K1 class (strict K1: 4288150@558227, 389819829@119662524, 52720778@1975697674, 1005355777@1166985535, 636939619@6005563312, way@node); 17 multi (K1 + deviation tolerance + direction-within, 15 of them with the corridor: 5890920@552891, 190594868@1954843205, 30447217@27240581, 275831143@2804987999, 34027890@2804989320, 195772035@671472398, 11647284@725471983, 23611345@255723483, 26167077@267009406, 27643937@273097273, 249888432@2204802389, 1085476384@9946225661, 88509098@2294796057, 1148042907@2692935317, 456848628@4889611717, 989280831@9143735751, 1111631240@10596586190; more than one check binds, needing 1.2-1.9 m excess); 3 geometry (the plain corner stays at 21 deg or more with every check dropped: 45674352@6548314990, 101064358@1166985788, 1410943184@1647787810); 8 node rows (the break sits at the node, the lane-linked heading or the free-end data slope against the way's reference, the arc is not involved: 69901651@835488667, 83535973@28806476, 48456463@30015435, 195772034@671472415, 1367187116@292127634, 386314924@295710017, 246483126@2535201998, 750275582@2719432873). The node rows need item 3's node heading reopened (proposal in the item 11 note, not done).
 - Item 7: its 26 tight-arc landings are the subset item 11 now covers.
-- Item 8: 3158544185 stays clipped (a tertiary leaves on the facing side).
+- Item 8: 3158544185 / way 326892028 stays clipped (g2 remainder 0.180 m, a tertiary 310433652 leaves on the facing side): by design
+  (`SharedInterval::primary_carry`, listed as `g2_clipped`, not a g2 failure); ruled a residual (ROADS 2026-11-29).
 - Item 9: the trunk auxiliary lane width (3.25 m / 0.5 m shoulder) is [assumed] and not measured.
 
 ## 3. What stays, what goes
