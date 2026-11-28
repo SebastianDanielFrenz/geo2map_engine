@@ -51,9 +51,30 @@ bool get_ring(ByteReader& r, geom::Ring& ring, std::size_t& vertex_budget) {
     }
     return true;
 }
+// Twice the signed ring area, exact when every product and partial sum fits int64; false (out undefined) when one does not. The
+// decoder accepts vertices up to 2^40 mm, so a fan cross product can reach 2^83: a double screen at 4e18 (< 2^62, the double error
+// at that size is about 500) keeps the integer products exact and the sum inside int64. Valid tiles (rings of kilometres) never get near.
+bool ring_twice_area_checked(const geom::Ring& ring, std::int64_t& out) {
+    out = 0;
+    if (ring.size() < 3) return true;
+    constexpr double kLimit = 4.0e18;
+    std::int64_t sum = 0;
+    const PointMm o = ring[0];
+    for (std::size_t i = 1; i + 1 < ring.size(); ++i) {
+        const std::int64_t ax = ring[i].x - o.x, ay = ring[i].y - o.y, bx = ring[i + 1].x - o.x, by = ring[i + 1].y - o.y;
+        if (std::abs(static_cast<double>(ax) * static_cast<double>(by)) >= kLimit || std::abs(static_cast<double>(ay) * static_cast<double>(bx)) >= kLimit)
+            return false;
+        const std::int64_t t = ax * by - ay * bx;
+        if (t > 0 ? sum > std::numeric_limits<std::int64_t>::max() - t : sum < std::numeric_limits<std::int64_t>::min() - t) return false;
+        sum += t;
+    }
+    out = sum;
+    return true;
+}
 bool ring_canonical(const geom::Ring& ring, bool ccw) {
     if (ring.size() < 3) return false;
-    const std::int64_t a = ring_twice_area_mm2(ring);
+    std::int64_t a = 0;
+    if (!ring_twice_area_checked(ring, a)) return false;   // an area that does not fit int64 is not a field
     if (ccw ? a <= 0 : a >= 0) return false;
     for (std::size_t i = 1; i < ring.size(); ++i) if (point_less(ring[i], ring[0])) return false;
     return true;
@@ -82,16 +103,17 @@ std::optional<FieldIdParts> unpack_field_id(std::uint64_t id) {
 }
 
 std::int64_t ring_twice_area_mm2(const geom::Ring& ring) {
-    if (ring.size() < 3) return 0;
     std::int64_t sum = 0;
-    const PointMm o = ring[0];
-    for (std::size_t i = 1; i + 1 < ring.size(); ++i)
-        sum += (ring[i].x - o.x) * (ring[i + 1].y - o.y) - (ring[i].y - o.y) * (ring[i + 1].x - o.x);
-    return sum;
+    if (ring_twice_area_checked(ring, sum)) return sum;
+    return ring.size() < 3 ? 0 : std::numeric_limits<std::int64_t>::max();   // saturated: no caller can use such a ring (decode rejects it)
 }
 std::uint64_t field_polygon_area_mm2(const FieldPolygon& polygon) {
     std::int64_t twice = ring_twice_area_mm2(polygon.outer);
-    for (const auto& h : polygon.holes) twice += ring_twice_area_mm2(h); // holes are clockwise: negative
+    for (const auto& h : polygon.holes) { // holes are clockwise: negative; a saturated sum stays in int64
+        const std::int64_t a = ring_twice_area_mm2(h);
+        twice = a < 0 ? (twice < std::numeric_limits<std::int64_t>::min() - a ? std::numeric_limits<std::int64_t>::min() : twice + a)
+                      : (twice > std::numeric_limits<std::int64_t>::max() - a ? std::numeric_limits<std::int64_t>::max() : twice + a);
+    }
     return twice > 0 ? static_cast<std::uint64_t>(twice / 2) : 0;
 }
 geom::BoxMm ring_bbox(const geom::Ring& ring) {

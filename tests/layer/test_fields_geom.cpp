@@ -268,6 +268,25 @@ FieldTile sample_tile() {
 }
 } // namespace
 
+TEST_CASE("Field ring area never overflows: a ring near the 2^40 coordinate bound is saturated and not canonical", "[layer][fields]") {
+    // fuzz finding 1a192e66 (UBSan): the fan cross product of vertices near the coordinate bound overflowed int64.
+    constexpr std::int64_t b = (std::int64_t{1} << 40) - 1;
+    const Ring huge = {{-b, -b}, {b, -b}, {b, b}, {-b, b}};
+    CHECK(ring_twice_area_mm2(huge) == std::numeric_limits<std::int64_t>::max());   // saturated, deterministic, no UB
+    const Ring cw(huge.rbegin(), huge.rend());
+    CHECK(ring_twice_area_mm2(cw) == std::numeric_limits<std::int64_t>::max());
+    FieldPolygon poly; poly.outer = huge;
+    CHECK(field_polygon_area_mm2(poly) == static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / 2);
+    // a ring that is large but exact (kilometres, a 1e6 m square) still gets its exact area
+    const Ring big = square_ring(0, 0, 1000000000, 1000000000);
+    CHECK(ring_twice_area_mm2(big) == 2 * std::int64_t{1000000000} * 1000000000);
+    // the decoder rejects the overflowing ring instead of reading its area
+    FieldTile tile = sample_tile();
+    tile.fields[0].polygon.outer = huge;
+    normalise_field_ring(tile.fields[0].polygon.outer, true);
+    CHECK_FALSE(validate_field_tile(tile));
+}
+
 TEST_CASE("Field tile codec round-trips and refuses every structural violation", "[layer][fields]") {
     const auto tile = sample_tile();
     REQUIRE(tile.fields.size() == 3);
