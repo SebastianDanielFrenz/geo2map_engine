@@ -973,7 +973,7 @@ TEST_CASE("SV5 a free end's kept piece whose clip step passes the gate keeps its
     CHECK(refused == today);
     // a clip step within the gate is not blended
     auto small_xs = xs;
-    small_xs.offset.start_mm = L.value_step_mm;
+    small_xs.offset.start_mm = static_cast<std::int32_t>(L.value_step_mm);
     auto small = record_with(12000, len_mm + 5000);
     const auto ks = keep_join_ramps(small, small_xs, false, true, 11, 12, len, L, nullptr, &surface, 1.0);
     REQUIRE(ks.pieces.size() == 1);
