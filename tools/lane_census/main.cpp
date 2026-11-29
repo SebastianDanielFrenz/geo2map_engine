@@ -919,8 +919,8 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     const double lo = std::min(static_cast<double>(pr.min_lane_mm) / 1000.0, fw), hi = std::max(static_cast<double>(pr.max_lane_mm) / 1000.0, fw);
                     for (double s = 0.0; s <= p.length_m; s += 1.0) {
                         if (p.in_taper(band, s)) continue;
-                        const double w = p.band_width_m(band, s), mg = std::min(w - lo, hi - w);
-                        if (mg < best) { best = mg; bs = s; bw = w; blo = lo; bhi = hi; bb = band; }
+                        const double wd = p.band_width_m(band, s), mg = std::min(wd - lo, hi - wd);
+                        if (mg < best) { best = mg; bs = s; bw = wd; blo = lo; bhi = hi; bb = band; }
                     }
                 }
                 const auto& fb = p.free.bands[bb];
