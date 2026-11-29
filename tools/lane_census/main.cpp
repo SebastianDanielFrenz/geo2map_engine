@@ -2116,7 +2116,8 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
     // stretch the solver's (gate: 0, outside the one station step beyond each clip point); the step in served centre at each clip
     // point inside the entry is reported, and every way over 10 mm listed
     double clipped_open_diff = 0, clipped_solved_diff = 0, clip_step_max = 0;
-    std::size_t clip_points = 0, clip_step_over = 0;
+    std::size_t clip_points = 0, clip_step_over = 0, blend_n = 0, blend_refused_n = 0;
+    double blend_slope_max = 0, blend_diff_max = 0;
     // ROADS ruling 2026-11-25 (1, C): a kept / clipped offset's open pieces - the shift kept only where the solver's offset is
     // identically zero, else the piece is the solver's (centre == solver, gate 0). Per class: the solver-owned pieces and the largest
     // |encoding-10 shift - solver offset| inside them; the census re-decides each piece from samples (disagreements are a hard gate).
@@ -2268,7 +2269,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                             const LaneSurfaceRecord solver_cut = *rebuilt;
                             const auto k = keep_join_ramps(*rebuilt, *off->entries[oi->second].cross_section, at_start, at_end, sw->start_node,
                                                            sw->end_node, len, L, entry.cross_section ? &*entry.cross_section : nullptr,
-                                                           &lane_rules.surface_rules());
+                                                           &lane_rules.surface_rules(), lane_rules.profile_rules().max_shared_shift_per_m);
                             kept_total.offset_ramps += k.offset_ramps;
                             kept_total.width_ramps += k.width_ramps;
                             kept_total.untranslated_offsets += k.untranslated_offsets;
@@ -2306,9 +2307,25 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                                     }
                                     if (pieces.size() != k.pieces.size()) ++piece_disagree;
                                     // 1 kept piece, 2 solver-owned piece, 0 solved stretch, -1 within one station step beyond a kept piece's clip
+                                    // 3: a blended piece (rule A) or its blend region - the centre is the solver's plus d (1 - S(u))
+                                    const auto blend_at = [&](double s) {
+                                        double v = 0;
+                                        for (const auto& p : k.pieces) {
+                                            if (p.blend_mm <= 0) continue;
+                                            const double n0 = at_start ? 0.0 : len, a = static_cast<double>(p.blend_mm) / 1000.0;
+                                            const double u = std::abs(s - n0) / a;
+                                            if (u < 1.0) v += static_cast<double>(p.blend_d_mm) / 1000.0 * (1.0 - road_smooth_step(u));
+                                        }
+                                        return v;
+                                    };
                                     const auto where = [&](double s) {
                                         for (const auto& p : k.pieces) {
                                             const double a = static_cast<double>(p.from_mm) / 1000.0, b = static_cast<double>(p.to_mm) / 1000.0;
+                                            if (p.blend_mm > 0) {
+                                                const double bl = static_cast<double>(p.blend_mm) / 1000.0;
+                                                if ((s >= a && s <= b) || (at_start ? s <= bl : s >= len - bl)) return 3;
+                                                continue;
+                                            }
                                             if (s >= a && s <= b) return p.kept ? 1 : 2;
                                             if (p.kept && ((p.from_mm > 0 && s > a - st && s < a) || (p.to_mm < len_mm && s > b && s < b + st))) return -1;
                                         }
@@ -2329,17 +2346,20 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                                     for (double s = 0; s <= len + 1e-9; s += 0.125) {
                                         const int w = where(s);
                                         if (w == 1) clipped_open_diff = std::max(clipped_open_diff, std::abs(sum(*rebuilt, s) - oxs.offset_m(s)) * 1000.0);
+                                        else if (w == 3) blend_diff_max = std::max(blend_diff_max, std::abs(sum(*rebuilt, s) - sum(solver_cut, s) - blend_at(s)) * 1000.0);
                                         else if (w == 2) owned_piece_diff = std::max(owned_piece_diff, std::abs(sum(*rebuilt, s) - sum(solver_cut, s)) * 1000.0);
                                         else if (w == 0) clipped_solved_diff = std::max(clipped_solved_diff, std::abs(sum(*rebuilt, s) - sum(solver_cut, s)) * 1000.0);
                                     }
                                     for (const auto& p : k.pieces) {
-                                        if (!p.kept) continue;
+                                        if (p.blend_mm > 0) { ++blend_n; blend_slope_max = std::max(blend_slope_max, p.blend_slope); }
+                                        if (p.blend_refused) ++blend_refused_n;
+                                        if (!p.kept || p.blend_mm > 0) continue;
                                         for (const auto [c, out] : {std::pair{p.from_mm, p.from_mm - L.station_step_mm}, std::pair{p.to_mm, p.to_mm + L.station_step_mm}}) {
                                             if (c <= 0 || c >= len_mm) continue;
                                             ++clip_points;
                                             const double step = std::abs(sum(*rebuilt, static_cast<double>(c) / 1000.0) - sum(*rebuilt, static_cast<double>(out) / 1000.0)) * 1000.0;
                                             clip_step_max = std::max(clip_step_max, step);
-                                            const bool over = step > static_cast<double>(L.value_step_mm) + 1.0;
+                                            const bool over = step > static_cast<double>(L.value_step_mm + kClipStepSlackMm);
                                             if (over) ++clip_step_over;
                                             char cb[192];
                                             std::snprintf(cb, sizeof cb, "CLIP %lld %u-%u at %lld mm step %.1f mm solver %.1f mm encoding10 %.1f mm%s", static_cast<long long>(entry.way_id),
@@ -2744,6 +2764,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
                 "GSUM free_owned_piece_max_diff_mm %.6f (gate 0)\nGSUM free_piece_disagree %zu (gate 0)\n"
                 "GSUM free_clip_points %zu step_max_mm %.1f over_gate %zu (gate 0: step <= value step + 1 mm)\n",
                 clipped_open_diff, clipped_solved_diff, owned_piece_diff, piece_disagree, clip_points, clip_step_max, clip_step_over);
+    std::printf("GSUM free_blend pieces %zu refused %zu max_slope %.4f max_diff_mm %.6f (gate <= value step)\n", blend_n, blend_refused_n, blend_slope_max, blend_diff_max);
     for (const auto& [hw, n] : owned_class) std::printf("GSUM free_solver_owned.%s pieces %zu max_shift_minus_solver_mm %.1f\n", hw.c_str(), n.first, n.second);
     for (const auto& [hw, n] : free_class) std::printf("GSUM free_hold.%s dropped %zu kept %zu clipped %zu\n", hw.c_str(), n[0], n[1], n[2]);
     std::printf("GSUM cross_tile_checks %zu\nGSUM cross_tile_multi_ways %zu\nGSUM cross_tile_diff %zu\nGSUM cross_tile_diff_ways %zu\nGSUM record_without_region_solve %zu\n",
