@@ -587,7 +587,7 @@ All tolerances and bounds are keys of the `profile` block of `data/road_rules/de
   the realized edges in the primary frame. Region: fm I2 1 -> 0 (295710017: shares 2086 + 2564 = 4650 mm exact, realized
   2168 + 2564; its tag-3 residual at the joint is below 0.1 mm), nothing else moves (`i2_split_sum_exact`).
 - I3 width (Q3): a lane the construction gives a width is inside [`min_lane_mm`, `max_lane_mm`], widened to include
-  the lane's own free (tagged) width, except inside a taper. Lanes outside the band by their own tags are counted
+  the lane's own free (tagged) width, except inside a taper, and inside a rule-2 Relax width part to the partner's counted free width too (amendment D). Lanes outside the band by their own tags are counted
   separately by the census, never as violations.
 - I4 shift rate (Q2, split by ruling A): (i) outside shared-overlap stretches |dc/ds| <= `profile.max_shift_per_m`
   (one value, 2 / `relax_m_per_m`, the peak slope of the relax smooth step); since ROADS ruling K1 (2026-11-23) the
@@ -942,6 +942,18 @@ Evolution of the entry, not a new product:
   the 1.5 m step to the node join; blending from the clip point left the node edge off the neighbour. Measured: Hessen way 152309696
   (component 401565999 falls back on `shear` 1.2477 > 1.0, so its neighbours stay kind 0): 1.5 m over 30 m, peak slope 0.1, the CLIP row
   is gone, the node edges are unchanged. Test SV5 (recorded sabotage SA59).
+  Amendment D (ROADS ruling 2026-11-29, item 13a; I3 widening): the I3 band is widened to the partner's counted free width over the stations
+  of a rule-2 Relax width part (not a taper). Such a part moves the boundary between two primary ways of different counted width
+  toward each other, so at their node the constructed width lies between the two free widths; the way's own tag knows only its own.
+  `ProfilePart::partner_m` records the partner's counted width (continuation: the other side's `width()`; a group's single lane: the
+  outer lane's); inside the part's knot span lo = min(lo, partner), hi = max(hi, partner). Outside such parts and inside tapers nothing
+  changes; the construction is unchanged, only the checker's bound. Measured (item 13): all 37 Hessen / 4 home I3 fallbacks were of
+  this kind (constructed width above hi, never below lo). Test I3-13a (recorded sabotage SA60).
+  Known coverage gap (ROADS ruling 2026-11-29, item 13 Step B): rule-3 ramp-outs of a secondary on a short connector (7-50 m, landing
+  shift 2-8.75 m, needed slope 2d/L above the I4 bound 0.333 / 0.25) stay fallbacks: 69 components / 21.9 km in Hessen (home 9 / 2.5 km),
+  all other margins passing. Neither "blend over the way's own length" (already today's rule) nor "continue onto the neighbour"
+  (a linked far end for only 18 of the 69) is adopted; only a ruling on a partial return at an unlinked far end or on the landing
+  distance would reach them.
 - **R5 D3 step 3 (the other tile consumers):** furniture (`furniture_lane_groups` takes the record; crossing / signal edges;
   the decode-time line-span check reads the decoded record), signal plans, the road envelope and the terrain carve pass
   `lane_record_of`. The carve's merged tile copies each chosen entry's record (a way's record is the same in every tile, E7).

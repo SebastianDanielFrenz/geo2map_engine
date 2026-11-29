@@ -905,6 +905,7 @@ struct LaneProfileSolver::Impl {
     struct EndTargets {
         std::map<std::size_t, std::pair<double, bool>> width;   // band -> (target width m, taper)
         std::map<std::size_t, double> taper_len;                // band -> taper length
+        std::map<std::size_t, double> partner_width;            // band -> the partner's counted free width the target was built toward (rule 2, item 13a)
         std::vector<std::pair<std::size_t, double>> centre;     // (band, target centre in its travel frame)
         std::vector<LaneDirection> dir;
     };
@@ -980,7 +981,10 @@ struct LaneProfileSolver::Impl {
             const auto tl = t.taper_len.find(band);
             const double len = taper ? std::min(tl == t.taper_len.end() ? relax : tl->second, d.length) : relax;
             if (!(len > 0.0)) continue;
-            p.width[band].push_back(end_part(d.length, which, len, delta, rule, node, taper));
+            auto part = end_part(d.length, which, len, delta, rule, node, taper);
+            if (rule == ProfileRule::Relax && !taper)
+                if (const auto pw = t.partner_width.find(band); pw != t.partner_width.end()) part.partner_m = pw->second;
+            p.width[band].push_back(std::move(part));
         }
         if (c0_out) *c0_out = c0;
         if (std::abs(c0) >= 1e-9 && !skip_relax && relax > 0.0) p.offset.push_back(end_part(d.length, which, relax, c0, rule, node, false));
@@ -997,8 +1001,9 @@ struct LaneProfileSolver::Impl {
         };
         const auto secondary = [&](const LaneAt& la) { return la.end.end && la.end.end->role == CarriagewayRole::Secondary; };
         std::map<std::pair<std::int64_t, int>, EndTargets> tg;   // (way, which)
-        const auto add_pos = [&](const LaneAt& la, const Edges& e, bool taper, double taper_len) {
+        const auto add_pos = [&](const LaneAt& la, const Edges& e, bool taper, double taper_len, double partner_w) {
             auto& t = tg[{la.lane.way_id, la.end.which}];
+            t.partner_width[la.lane.band] = partner_w;
             t.centre.push_back({la.lane.band, e.centre()});
             t.dir.push_back(la.lane.direction);
             t.width[la.lane.band] = {e.width(), taper};
@@ -1012,8 +1017,8 @@ struct LaneProfileSolver::Impl {
             Edges target;
             if (ra && rc) target = {(ea.left + ec.left) / 2.0, (ea.right + ec.right) / 2.0};
             else target = ra ? ec : ea;
-            if (ra) add_pos(a, target, false, 0);
-            if (rc) add_pos(c, target, false, 0);
+            if (ra) add_pos(a, target, false, 0, ec.width());
+            if (rc) add_pos(c, target, false, 0, ea.width());
         }
         for (const auto& gr : nl.groups) {
             if (secondary(gr.single)) continue;
@@ -1031,12 +1036,12 @@ struct LaneProfileSolver::Impl {
             else if (any_fixed_pair) target = eo;
             else target = {(es.left + eo.left) / 2.0, (es.right + eo.right) / 2.0};
             target = {target.left, target.left - static_cast<double>(std::llround(target.width() * 1000.0)) / 1000.0};
-            if (receives(gr.single)) add_pos(gr.single, target, false, 0);
+            if (receives(gr.single)) add_pos(gr.single, target, false, 0, eo.width());
             const auto sh = share(gr, target);
             for (std::size_t i = 0; i < gr.pair.size(); ++i) {
                 if (!receives(gr.pair[i])) continue;
                 const auto* cls = way(gr.pair[i].lane.way_id).cls;
-                add_pos(gr.pair[i], sh[i], true, static_cast<double>(cls->taper.width_change_m));
+                add_pos(gr.pair[i], sh[i], true, static_cast<double>(cls->taper.width_change_m), es.width());
             }
         }
         for (const auto& la : nl.begin_end) {
@@ -3098,7 +3103,17 @@ struct LaneProfileSolver::Impl {
                 for (double s = 0.0; s <= d.length; s += 1.0) {
                     const double w = p.band_width_m(band, s);
                     wr.note(0, otol + w, p.way_id, s, 1);
-                    if (!p.in_taper(band, s)) wr.note(2, std::min(w - lo, hi - w), p.way_id, s);
+                    if (!p.in_taper(band, s)) {
+                        // ROADS item 13a: inside a rule-2 Relax part the band also includes the width the part was built toward
+                        double lo_s = lo, hi_s = hi;
+                        for (const auto& part : p.width[band])
+                            if (part.rule == ProfileRule::Relax && !part.taper && part.partner_m >= 0.0 && !part.f.knots.empty() &&
+                                s >= part.f.knots.front().s_m && s <= part.f.knots.back().s_m) {
+                                lo_s = std::min(lo_s, part.partner_m);
+                                hi_s = std::max(hi_s, part.partner_m);
+                            }
+                        wr.note(2, std::min(w - lo_s, hi_s - w), p.way_id, s);
+                    }
                 }
             }
             // I4 (i) outside the way's shared-overlap stretches; the shear inside them

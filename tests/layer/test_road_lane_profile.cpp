@@ -2164,3 +2164,67 @@ TEST_CASE("B lane profile: a landing over the defect break may exceed the corrid
     CHECK(changed >= 1);
     CHECK(same >= 1);
 }
+
+// ROADS R6 item 13a (2026-11-29): I3's band is widened to the partner's counted free width over the stations of a rule-2 Relax width part.
+// Recorded sabotage SA60: the widening removed (the I3 band is the band's own always)   -> I3-13a fails (the 6100 -> 6600 pair falls back on I3)
+TEST_CASE("I3-13a lane profile: I3 admits the partner's width inside a rule-2 relax part and nowhere else", "[layer][lane_profile][roads]") {
+    // two one-way ways meet at node 2: one wide lane of 6.1 m, one of 6.6 m. The relax moves each toward the other (half the 0.5 m
+    // difference), so way 10 is 6.35 m wide at the node: above its own band (6.1 m, the free width widened over max_lane 6.0 m)
+    // but inside the partner's 6.6 m
+    const auto g = graph_of({{1, {-200, 0}}, {2, {0, 0}}, {3, {200, 0}}},
+        {way(10, {1, 2}, {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "1"}, {"width:lanes", "6.1"}}),
+         way(11, {2, 3}, {{"highway", "trunk"}, {"oneway", "yes"}, {"lanes", "1"}, {"width:lanes", "6.6"}})});
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    const LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                                   builtin_lane_profile_rules_de(), plan);
+    std::size_t index = plan.components.size();
+    for (std::size_t i = 0; i < plan.components.size(); ++i)
+        if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), std::int64_t{10})) index = i;
+    REQUIRE(index < plan.components.size());
+    auto cp = solver.solve(index);
+    CAPTURE(profile_fallback_name(cp.fallback), cp.report.margin[2]);
+    CHECK(cp.fallback != ProfileFallback::I3);
+    REQUIRE(cp.report.measured[2]);
+    CHECK(cp.report.margin[2] >= 0.0);
+    // the relax part carries the partner's counted free width
+    const WayProfile* w10 = nullptr;
+    std::size_t wi = 0;
+    for (std::size_t i = 0; i < cp.ways.size(); ++i) if (cp.ways[i].way_id == 10) { w10 = &cp.ways[i]; wi = i; }
+    REQUIRE(w10);
+    std::size_t band = w10->width.size();
+    const ProfilePart* relax = nullptr;
+    for (std::size_t k = 0; k < w10->width.size(); ++k)
+        for (const auto& pt : w10->width[k]) if (pt.rule == ProfileRule::Relax && !pt.taper && pt.partner_m >= 0.0) { band = k; relax = &pt; }
+    REQUIRE(relax);
+    CHECK(relax->partner_m == 6.6);
+    CHECK(w10->band_width_m(band, w10->length_m) > 6.1 + 0.1);     // above the way's own band at the node
+    CHECK(w10->band_width_m(band, w10->length_m) <= 6.6);
+    // exactly the partner's width at the node passes; 1 mm more fails
+    const double shift = 6.6 - w10->band_width_m(band, w10->length_m);
+    auto bump = [&](double extra) {
+        auto q = cp;
+        for (auto& pt : q.ways[wi].width[band]) if (pt.rule == ProfileRule::Relax && !pt.taper) {
+            for (auto& kn : pt.f.knots) if (kn.s_m >= q.ways[wi].length_m - 1e-9) kn.v_m += shift + extra;
+            // the part is a linear/step ramp in the knots: keep the other knot, only the node value moves
+        }
+        return solver.check(index, q);
+    };
+    const auto at_partner = bump(0.0);
+    CAPTURE(at_partner.margin[2]);
+    CHECK(at_partner.margin[2] >= -1e-9);
+    const auto over = bump(0.001);
+    CAPTURE(over.margin[2]);
+    CHECK(over.margin[2] < -0.0009);
+    CHECK(over.margin[2] > -0.0011);
+    // outside the part the band is the way's own: 1 mm above the own hi at a station beyond the relax ramp fails
+    auto q = cp;
+    ProfilePart extra;
+    extra.rule = ProfileRule::Secondary;
+    extra.f.knots = {{0.0, 0.001, 0.0}, {2.0, 0.001, 0.0}};   // a constant +1 mm over [0, 2] m, far from the node end
+    q.ways[wi].width[band].push_back(extra);
+    const auto outside = solver.check(index, q);
+    CAPTURE(outside.margin[2]);
+    CHECK(outside.margin[2] < 0.0);
+}
