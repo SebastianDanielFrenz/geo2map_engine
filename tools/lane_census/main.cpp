@@ -139,6 +139,7 @@ LaneProfileRules g_profile_rules;
 bool g_profile_rules_set = false;
 // census A/B (ROADS ruling B): --landing-old-node solves the gates mode's landings with the pre-B node slope 0; --landings-only skips the
 // gates mode's tile loop (only the region solve's landing rows and gates are meaningful then)
+bool g_fallback_report = false;   // ROADS R6 item 13: FBR lines per fallback component, report only
 bool g_landing_old_node = false, g_landings_only = false, g_landing_no_arc = false, g_landing_free_node_zero = false;
 std::int64_t g_find_way = 0;   // --find-way ID: print the first node position (UTM east/north) of that way and nothing else
 std::set<std::int64_t> g_dump_components;   // --dump-component: PK knot lines for these components
@@ -1999,9 +2000,41 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
         std::string key = std::string(edge ? "coverage_edge." : "inner.") + profile_fallback_name(c.fallback);
         if (pc != plan.components.end() && pc->id == c.id && pc->fallback != SurfaceFallback::None) key += std::string(".") + surface_fallback_name(pc->fallback);
         ++fallback_by_reason[key];
+        if (g_fallback_report && pc != plan.components.end() && pc->id == c.id) {   // FBR comp profile_reason plan_reason edge ways nodes extent bbox ways=id:highway:length_m,..
+            std::string wl; double tot = 0;
+            for (const auto wid : pc->ways) {
+                const auto pw = std::lower_bound(plan.ways.begin(), plan.ways.end(), wid, [](const SurfaceWay& a, std::int64_t id) { return a.way_id < id; });
+                const double len = pw != plan.ways.end() && pw->way_id == wid ? pw->length_m : 0.0;
+                const auto rwi = std::lower_bound(merged->ways.begin(), merged->ways.end(), wid, [](const RoadGraphWay& x, std::int64_t v) { return x.osm_id < v; });
+                const auto* rw = rwi != merged->ways.end() && rwi->osm_id == wid ? &*rwi : nullptr;
+                tot += len;
+                wl += (wl.empty() ? "" : ",") + std::to_string(wid) + ":" + (rw ? tag_of(*rw, "highway") : std::string("?")) + ":" + std::to_string(static_cast<long long>(len + 0.5)) + ":";
+                if (rw) {   // the component's linked nodes this way touches (adjacency of ways inside the component)
+                    bool first_n = true;
+                    for (const auto nid : rw->node_ids)
+                        if (std::binary_search(pc->nodes.begin(), pc->nodes.end(), nid)) { wl += (first_n ? "" : "/") + std::to_string(nid); first_n = false; }
+                    if (first_n) wl += "-";
+                } else wl += "-";
+            }
+            std::printf("FBR %lld %s %s %d %zu %zu %.1f %.1f %.1f %.1f %.1f %.1f ways=%s\n", static_cast<long long>(c.id), profile_fallback_name(c.fallback),
+                        pc != plan.components.end() && pc->id == c.id ? surface_fallback_name(pc->fallback) : "-", edge ? 1 : 0, pc->ways.size(), pc->nodes.size(),
+                        pc != plan.components.end() && pc->id == c.id ? pc->extent_m : 0.0, tot,
+                        pc != plan.components.end() && pc->id == c.id ? pc->min_x : 0.0, pc != plan.components.end() && pc->id == c.id ? pc->min_y : 0.0,
+                        pc != plan.components.end() && pc->id == c.id ? pc->max_x : 0.0, pc != plan.components.end() && pc->id == c.id ? pc->max_y : 0.0, wl.c_str());
+        }
     }
     std::fprintf(stderr, "region: %zu ways, %zu solved / %zu fallback components, %.1f s\n", merged->ways.size(), solved_components,
                  fallback_components, std::chrono::duration<double>(Clock::now() - t_start).count());
+    if (g_fallback_report) {   // item 13: the list only, no tile pass
+        double all_m = 0, solved_m = 0; std::size_t ways_n = 0;
+        for (const auto& pw : plan.ways) { all_m += pw.length_m; ++ways_n; }
+        std::set<std::int64_t> fb_ids;
+        for (const auto& c : served->components) if (c.fallback != ProfileFallback::None) fb_ids.insert(c.id);
+        for (const auto& pw : plan.ways) if (!fb_ids.count(pw.component)) solved_m += pw.length_m;
+        std::printf("FBT plan_ways %zu plan_way_m %.1f solved_way_m %.1f solved_components %zu\n", ways_n, all_m, solved_m, solved_components);
+        std::fflush(stdout);
+        return 0;
+    }
     // ROADS 2026-11-25 (fork-landing finding): every rule-3 landing - its largest shift, the return length (node to where both ramp-outs
     // end), rate = shift / return length against the class rate, the clamped flag. Report only, no gate.
     struct LandingRow { std::int64_t comp, node, way; std::string cls; bool fork; double shift, ret, rate, class_rate, need; bool clamped; double need_len, way_len; double fork_deg, brk_deg, brk_at, head0, dlast;
@@ -3002,6 +3035,7 @@ int main(int argc, char** argv) {
         else if (a == "--landing-free-node-zero") g_landing_free_node_zero = true;
         else if (a == "--landings-only") g_landings_only = true;
         else if (a == "--landing-no-arc") g_landing_no_arc = true;
+        else if (a == "--fallback-report") g_fallback_report = true;
         else if (a == "--frame") g_frame = true;
         else if (a == "--frame-dump" && i + 1 < argc) g_frame_dump.insert(std::atoll(argv[++i]));
         else if (a == "--dump-component" && i + 1 < argc) g_dump_components.insert(std::atoll(argv[++i]));
