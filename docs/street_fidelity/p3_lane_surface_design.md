@@ -949,6 +949,20 @@ Evolution of the entry, not a new product:
   outer lane's); inside the part's knot span lo = min(lo, partner), hi = max(hi, partner). Outside such parts and inside tapers nothing
   changes; the construction is unchanged, only the checker's bound. Measured (item 13): all 37 Hessen / 4 home I3 fallbacks were of
   this kind (constructed width above hi, never below lo). Test I3-13a (recorded sabotage SA60).
+  Amendment E (ROADS ruling 2026-11-29, item 13b; room-weighted relax width target): rule 2's continuation target at a node between two
+  ways was the midpoint of the two edge positions. When a way's relax part is short (a 2-6 m stub between ways of 3 and 8 m, relax length
+  scaled by rule 4 to the way's room) the half-difference ramps over that few metres: edge rates of 0.5-1.5 m/m. The target is now
+  `ea + w (ec - ea)`, w the weight of way c: one weight per linked pair of ways, from each side's capacity `shift_max_m_per_m x relax
+  room / 2` (relax room = the part's relax length after rule 4; shift_max_m_per_m 0.333, motorway/trunk 0.25, NOT the 0.1667 half rate).
+  A node whose half difference both sides can absorb keeps the midpoint bit for bit; otherwise the side with room takes the rest
+  (`cap_a / M` or `1 - cap_c / M`), and when neither can, the weight is the ratio of the rooms. Ends that also sit in a group, a
+  begin/end taper or a second pair, and ways inside a shared interval, keep the midpoint (a per-band or per-way weight broke I2 in four
+  components and I4 in a fork/merge). Measured (home + Hessen, 46 components with a width rate above 0.333 before): 5 + 11 components
+  change, no fallback status flips, no component's max edge rate gets worse (e.g. 604256: 1.446 -> 0.718; 760656599: 1.548 -> 0.667;
+  31383411: 1.076 on the stub -> 0.185, the long side 0.108 -> 0.198); golden g3xs11 tile 464.5428 and `all` move (one byte).
+  Known residual: 12 components / 1.9 km (home) and 26 / 4.3 km (Hessen) still carry a non-taper relax width part above 0.333 m/m
+  (stubs between two ways whose combined room is below half the width difference; real squeeze). They are solved, not fallbacks. No
+  width-slope check exists in I4 (dropped by ruling). Test I4-13b (recorded sabotage SA61).
   Known coverage gap (ROADS ruling 2026-11-29, item 13 Step B): rule-3 ramp-outs of a secondary on a short connector (7-50 m, landing
   shift 2-8.75 m, needed slope 2d/L above the I4 bound 0.333 / 0.25) stay fallbacks: 69 components / 21.9 km in Hessen (home 9 / 2.5 km),
   all other margins passing. Neither "blend over the way's own length" (already today's rule) nor "continue onto the neighbour"

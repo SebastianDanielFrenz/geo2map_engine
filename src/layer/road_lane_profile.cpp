@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <set>
 #include <tuple>
 #include <utility>
 
@@ -1009,13 +1010,71 @@ struct LaneProfileSolver::Impl {
             t.width[la.lane.band] = {e.width(), taper};
             if (taper) t.taper_len[la.lane.band] = taper_len;
         };
+        // ROADS item 13b (ruling 2026-11-29): the relax target of a linked pair stays the midpoint unless, with it, a side's relax part
+        // would pass the edge rate profile.shift_max_m_per_m of its class over the room it has; then the target moves toward the
+        // squeezed side, just far enough that it sits at the limit, never further than the other side can take at the same limit; when
+        // both together cannot absorb the difference the displacement is shared in proportion to room (equal rate). A side's edge
+        // moves by |target - own edge|; its relax part (smooth step, peak slope 2 d / len) is min(relax_m, the way's share of its length
+        // under rule 4: relax_m x min(1, L / (relax_m + the other end's claim))) long. Node-local inputs only (way lengths, counted
+        // edges, the plan's end claims). Returns the share of the edge difference the first side (a) moves: 0.5 = the midpoint, bit-identical to before.
+        const auto relax_room = [&](const LaneAt& la) {
+            const SurfaceWay* sw = surface_way(la.lane.way_id);
+            if (!sw) return 0.0;
+            const SurfaceEndClaim& mine = la.end.which == 0 ? sw->start : sw->end;
+            const SurfaceEndClaim& other = la.end.which == 0 ? sw->end : sw->start;
+            const double L = way(la.lane.way_id).length;
+            if (!(mine.relax_m > 0.0) || !(L > 0.0)) return 0.0;
+            return mine.relax_m * std::min(1.0, L / (mine.relax_m + other.claim_m));
+        };
+        // one weight per linked pair of ways (all bands of the pair share it, or the way-level offset alignment would leave the bands
+        // apart); an end that also sits in a group, a begin/end or a second pair keeps the midpoint
+        std::map<std::tuple<std::int64_t, int, std::int64_t, int>, double> pair_m;
+        std::map<std::pair<std::int64_t, int>, std::set<std::pair<std::int64_t, int>>> end_partners;
+        for (const auto& [a, c] : nl.cont) {
+            if (secondary(a) || secondary(c) || !receives(a) || !receives(c)) continue;
+            const Edges ea = edges_of(a, nullptr), ec = edges_of(c, nullptr);
+            auto& m = pair_m[{a.lane.way_id, a.end.which, c.lane.way_id, c.end.which}];
+            m = std::max(m, std::max(std::abs(ec.left - ea.left), std::abs(ec.right - ea.right)));
+            end_partners[{a.lane.way_id, a.end.which}].insert({c.lane.way_id, c.end.which});
+            end_partners[{c.lane.way_id, c.end.which}].insert({a.lane.way_id, a.end.which});
+        }
+        std::set<std::pair<std::int64_t, int>> other_use;
+        for (const auto& gr : nl.groups) {
+            other_use.insert({gr.single.lane.way_id, gr.single.end.which});
+            for (const auto& p : gr.pair) other_use.insert({p.lane.way_id, p.end.which});
+        }
+        for (const auto& la : nl.begin_end) other_use.insert({la.lane.way_id, la.end.which});
+        // a way inside a shared interval (fork / merge) has its room taken by the rule-3 parts: its pair keeps the midpoint
+        const auto in_interval = [&](std::int64_t way_id) {
+            for (const auto& si : plan.intervals) {
+                if (si.secondary.way_id == way_id) return true;
+                for (const auto& l : si.secondary_legs) if (l.way_id == way_id) return true;
+                for (const auto& l : si.primary_legs) if (l.way_id == way_id) return true;
+            }
+            return false;
+        };
+        const auto relax_weight = [&](const LaneAt& a, const LaneAt& c, const Edges&, const Edges&) {
+            const std::pair<std::int64_t, int> ka{a.lane.way_id, a.end.which}, kc{c.lane.way_id, c.end.which};
+            if (end_partners[ka].size() != 1 || end_partners[kc].size() != 1 || other_use.count(ka) || other_use.count(kc)) return 0.5;
+            const double M = pair_m[{ka.first, ka.second, kc.first, kc.second}];
+            const double ra_ = relax_room(a), rc_ = relax_room(c);
+            if (!(M > 1e-9) || !(ra_ > 0.0) || !(rc_ > 0.0)) return 0.5;
+            const auto* ca = way(a.lane.way_id).cls;
+            const auto* cc = way(c.lane.way_id).cls;
+            const double capA = rules.shift_max_m_per_m(ca ? ca->highway : std::string()) * ra_ / 2.0;
+            const double capC = rules.shift_max_m_per_m(cc ? cc->highway : std::string()) * rc_ / 2.0;
+            if (0.5 * M <= capA + 1e-12 && 0.5 * M <= capC + 1e-12) return 0.5;
+            if (in_interval(ka.first) || in_interval(kc.first)) return 0.5;
+            if (capA + capC < M) return ra_ / (ra_ + rc_);
+            return 0.5 * M > capA ? capA / M : 1.0 - capC / M;
+        };
         for (const auto& [a, c] : nl.cont) {
             if (secondary(a) || secondary(c)) continue;
             const bool ra = receives(a), rc = receives(c);
             if (!ra && !rc) continue;
             const Edges ea = edges_of(a, nullptr), ec = edges_of(c, nullptr);
             Edges target;
-            if (ra && rc) target = {(ea.left + ec.left) / 2.0, (ea.right + ec.right) / 2.0};
+            if (ra && rc) { const double tw = relax_weight(a, c, ea, ec); target = {ea.left + tw * (ec.left - ea.left), ea.right + tw * (ec.right - ea.right)}; if (tw == 0.5) target = {(ea.left + ec.left) / 2.0, (ea.right + ec.right) / 2.0}; }
             else target = ra ? ec : ea;
             if (ra) add_pos(a, target, false, 0, ec.width());
             if (rc) add_pos(c, target, false, 0, ea.width());
