@@ -2289,3 +2289,50 @@ TEST_CASE("I4-13b lane profile: a short stub's relax target moves toward the lon
     CHECK(w20 == 4.5);
     CHECK(w21 == 4.5);
 }
+
+// ROADS item 14 (2026-11-29): a rule-3 decay landing that rule 4 squeezed past the class's shift_max_m_per_m has its shift reduced to
+// d_fit = limit x room / 2, so its ramp-out runs at the limit; a landing that fits is bit-identical. Fixture: a 20 m trunk_link branch
+// leaving a 2-lane trunk (8.75 m counted width, landing d 4.375 m) at 40 degrees: a junction-class end whose ramp-out has about 19 m.
+// Sabotage (cap removed): the landing keeps d 4.375, its rate 2 d / room = 0.46 passes the class limit and the component falls back on I4.
+TEST_CASE("I14 lane profile: a short secondary landing is capped to the class shift limit over the room it has (ROADS item 14)", "[layer][lane_profile][roads]") {
+    const auto solve_branch = [&](double branch_m) {
+        const double ang = 0.70;
+        const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {static_cast<int>(std::lround(branch_m * std::cos(ang))), -static_cast<int>(std::lround(branch_m * std::sin(ang)))}}},
+            {way(11, {1, 2}, oneway(3)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(1, "trunk_link"))});
+        return solve_with(g, 12);
+    };
+    const auto s = solve_branch(20.0);
+    REQUIRE(s);
+    INFO("fallback " << profile_fallback_name(s->cp.fallback) << " capped " << s->cp.capped_landings.size());
+    const double lim = builtin_lane_profile_rules_de().shift_max_m_per_m("trunk_link");
+    REQUIRE(s->cp.capped_landings.size() == 1);
+    const auto& cl = s->cp.capped_landings[0];
+    CHECK(cl.way_id == 12);
+    CHECK(cl.node_id == 2);
+    CHECK(std::abs(cl.d_m - 4.375) < 1e-3);
+    CHECK(cl.d_fit_m < cl.d_m);
+    CHECK(std::abs(cl.d_fit_m - lim * cl.room_m / 2.0) < 1e-9);
+    CHECK(std::abs(cl.gap_m - (cl.d_m - cl.d_fit_m)) < 1e-12);
+    CHECK(s->cp.fallback == ProfileFallback::None);
+    // the served ramp-out starts at d_fit and its slope never passes the limit
+    double peak = 0, start = 0;
+    for (const auto& w : s->cp.ways)
+        if (w.way_id == 12)
+            for (const auto& p : w.offset)
+                if (p.rule == ProfileRule::Secondary && p.data_m < 0) {
+                    start = std::max(std::abs(p.f.knots.front().v_m), std::abs(p.f.knots.back().v_m));
+                    for (std::size_t k = 0; k + 1 < p.f.knots.size(); ++k)
+                        for (int i = 0; i <= 64; ++i) {
+                            const double a = p.f.knots[k].s_m, b = p.f.knots[k + 1].s_m, h = 1e-4;
+                            const double s0 = a + (b - a) * (0.001 + 0.998 * i / 64.0);
+                            peak = std::max(peak, std::abs(p.f.at(s0 + h) - p.f.at(s0 - h)) / (2 * h));
+                        }
+                }
+    CHECK(std::abs(start - cl.d_fit_m) < 1e-9);
+    CHECK(peak <= lim + 1e-6);
+    // a branch with room for the full landing is not touched
+    const auto l = solve_branch(30.0);
+    REQUIRE(l);
+    CHECK(l->cp.capped_landings.empty());
+    CHECK(l->cp.fallback == ProfileFallback::None);
+}

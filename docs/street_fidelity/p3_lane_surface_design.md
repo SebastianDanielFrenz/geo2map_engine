@@ -968,6 +968,18 @@ Evolution of the entry, not a new product:
   all other margins passing. Neither "blend over the way's own length" (already today's rule) nor "continue onto the neighbour"
   (a linked far end for only 18 of the 69) is adopted; only a ruling on a partial return at an unlinked far end or on the landing
   distance would reach them.
+  Amendment F (ROADS ruling 2026-11-29, item 14; capped landing): a rule-3 decay landing (the ramp-out part of a secondary, data_m < 0)
+  whose peak slope 2 d / room, after rule 4 squeezed its length to `room`, is above the way's class limit `shift_max_m_per_m` has its shift
+  reduced to `d_fit = shift_max_m_per_m x room / 2`, so the ramp-out runs at the limit and I4 passes. No new data key. It runs right after
+  the second rule-4 pass in `construct_pass`, for the ways that are not frozen (a frozen way is already read as a primary edge by an earlier
+  interval and takes no later part, so it is never capped) and for parts outside a shared-overlap stretch (I4 (ii) measures those
+  differently). A landing that fits is bit-identical. The cost is a mismatch at the node: the secondary's primary-side edge stands
+  `d - d_fit` away from the primary's outer edge (home 9 landings, median 0.82 m, max 1.94 m; Hessen 70, median 1.29 m, max 3.97 m, all above 100 mm),
+  the same figure the fallback ribbon leaves with its full `d`. It is a residual class, not a failure: `ComponentProfile::
+  capped_landings` (not serialized) and the census rows `CAPL comp way node end d_mm d_fit_mm gap_mm room_mm` plus `CAPLTOT`. Where the capped end
+  is a joint with a further way that keeps the full shift, the joint steps by the gap and I2 reports it (3 Hessen components, I4 -> I2).
+  Not covered, still residual: landings that are data-stretch parts (stacked landings at one end, 7 ways) and ramp-outs on frozen ways.
+  Test I14 (recorded sabotage SA62).
 - **R5 D3 step 3 (the other tile consumers):** furniture (`furniture_lane_groups` takes the record; crossing / signal edges;
   the decode-time line-span check reads the decoded record), signal plans, the road envelope and the terrain carve pass
   `lane_record_of`. The carve's merged tile copies each chosen entry's record (a way's record is the same in every tile, E7).
