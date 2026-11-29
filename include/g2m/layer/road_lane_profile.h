@@ -165,6 +165,10 @@ struct ProfilePart {
     std::int64_t node_id = 0;          // the node the part was built for
     bool taper = false;                // a width ramp of a lane that begins / ends / splits (I3 is not checked over it)
     std::int8_t end = -1;              // 0: anchored at station 0, 1: at the way's end, -1: at an inner station (never scaled)
+    // rule 2 Relax width part (ROADS item 13a): the counted free width, metres, of the partner the part was built toward at its node (a
+    // continuing lane's own width, or the outer width of the pair a single lane meets); the I3 band of the way is widened to include it
+    // over the part's stations. -1: none (every other part)
+    double partner_m = -1;
     double data_m = -1;                // rule 3: the station where its data stretch (geometry, never scaled) ends; -1: no data stretch
     double block_m = -1;               // rule 3: the farthest station from its end where the data stretch blocks (g_free < 0, padded by
                                        // shared_knot_min_step_m); rule 4 keeps the other end's ramps out of [end, block_m]; -1: none
