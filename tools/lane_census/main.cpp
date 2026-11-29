@@ -906,6 +906,93 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
                     profile_fallback_name(cp.fallback), cp.fork_merge ? 1 : 0, cp.intervals, cp.rate_clamped ? 1 : 0, cp.max_offset_knots,
                     r.split_sum_exact ? 1 : 0, r.i1_rate ? 1 : 0, m.c_str(), w.c_str(), shear, cp.junctions, cp.tangled, r.worst_tag[0], r.worst_tag[1], r.worst_tag[2], r.worst_tag[3], r.worst_tag[4],
                     r.worst_s[0], r.worst_s[1], r.worst_s[2], r.worst_s[3], r.worst_s[4], cp.order_cycle ? 1 : 0, cp.late_writes, cp.late_width_writes, cp.late_offset_writes, i6m, r.i6_worst_tag, static_cast<long long>(r.i6_worst_way), r.i6_worst_s, r.i6_negative, r.i6_folds, cp.outer_overlap_landings, cp.order_sweeps, cp.order_change_m, r.free_overlap_pairs, cp.nose_moved, cp.nose_beyond_claim, cp.nose_beyond_claim_max_m);
+        if (g_fallback_report && cp.fallback == ProfileFallback::I3 && r.worst_way[2] != 0) {
+            // ROADS R6 item 13 step A: the I3 worst point re-measured as the checker does (band width outside a taper, bound = distance to the
+            // nearer band edge, widened to the free width) - I3D comp way highway len band bands counted kind free_mm ramp_start_mm ramp_end_mm
+            //   w_mm lo_mm hi_mm s in_taper end_role parts tapers | the way's Begin/End records (end/band/degree/via) | every band's w at s
+            for (const auto& p : cp.ways) {
+                if (p.way_id != r.worst_way[2]) continue;
+                double best = 1e18, bs = 0, bw = 0, blo = 0, bhi = 0; std::size_t bb = 0;
+                for (std::size_t band = 0; band < p.width.size(); ++band) {
+                    if (p.width[band].empty()) continue;
+                    const double fw = static_cast<double>(p.free.bands[band].width_mm) / 1000.0;
+                    const double lo = std::min(static_cast<double>(pr.min_lane_mm) / 1000.0, fw), hi = std::max(static_cast<double>(pr.max_lane_mm) / 1000.0, fw);
+                    for (double s = 0.0; s <= p.length_m; s += 1.0) {
+                        if (p.in_taper(band, s)) continue;
+                        const double w = p.band_width_m(band, s), mg = std::min(w - lo, hi - w);
+                        if (mg < best) { best = mg; bs = s; bw = w; blo = lo; bhi = hi; bb = band; }
+                    }
+                }
+                const auto& fb = p.free.bands[bb];
+                std::size_t tp = 0, np = p.width[bb].size();
+                for (const auto& part : p.width[bb]) if (part.taper) ++tp;
+                const char* role = bs <= 0.5 ? "start" : (bs >= p.length_m - 1.5 ? "end" : "inner");
+                std::string be, ws;
+                for (const auto& x : cp.begin_ends)
+                    if (x.way_id == p.way_id) be += " e" + std::to_string(static_cast<int>(x.end)) + "/b" + std::to_string(static_cast<int>(x.band)) + "/d" + std::to_string(x.degree) + "/v" + std::to_string(static_cast<int>(x.via));
+                for (std::size_t k2 = 0; k2 < p.width.size(); ++k2) { char t[48]; std::snprintf(t, sizeof t, " %.2f%s", p.band_width_m(k2, bs), p.in_taper(k2, bs) ? "T" : ""); ws += t; }
+                std::string pp;   // the failing band's width parts: rule / end / taper / node / station span / value span
+                for (const auto& pt : p.width[bb]) {
+                    if (pt.f.knots.empty()) continue;
+                    char t[200];
+                    std::snprintf(t, sizeof t, " [r%d e%d t%d n%lld %.1f-%.1f v%.3f>%.3f]", static_cast<int>(pt.rule), static_cast<int>(pt.end), pt.taper ? 1 : 0, static_cast<long long>(pt.node_id),
+                                  pt.f.knots.front().s_m, pt.f.knots.back().s_m, pt.f.knots.front().v_m, pt.f.knots.back().v_m);
+                    pp += t;
+                }
+                std::string pw;   // the other ways of the component through the nodes of the failing band's parts: their counted band widths (mm)
+                for (const auto& pt : p.width[bb]) {
+                    if (pt.f.knots.empty()) continue;
+                    for (const auto& q : cp.ways) {
+                        if (q.way_id == p.way_id) continue;
+                        const auto* qy = way_at(q.way_id);
+                        if (!qy || std::find(qy->node_ids.begin(), qy->node_ids.end(), pt.node_id) == qy->node_ids.end()) continue;
+                        pw += " " + std::to_string(q.way_id) + ":";
+                        for (const auto& qb : q.free.bands) if (qb.counted) pw += std::to_string(qb.width_mm) + "/";
+                    }
+                }
+                const auto* wy = way_at(p.way_id);
+                std::printf("I3D %lld %lld %s %.1f %zu %zu %d %d %d %d %d %.0f %.0f %.0f %.1f %d %s %zu %zu | %s | %s | %s | %s\n", static_cast<long long>(c.id), static_cast<long long>(p.way_id),
+                            wy ? tag_of(*wy, "highway").c_str() : "?", p.length_m, bb, p.width.size(), fb.counted ? 1 : 0, static_cast<int>(fb.kind), fb.width_mm,
+                            fb.start.length_mm, fb.end.length_mm, bw * 1000.0, blo * 1000.0, bhi * 1000.0, bs, p.in_taper(bb, bs) ? 1 : 0, role, np, tp,
+                            be.empty() ? "-" : be.c_str(), ws.c_str(), pp.c_str(), pw.empty() ? "-" : pw.c_str());
+            }
+        }
+        if (g_fallback_report && cp.fallback == ProfileFallback::I4 && r.worst_way[3] != 0) {
+            // ROADS R6 item 13 step B: the I4 worst point and every offset part of the worst way - I4D comp way highway len tag s total_slope
+            //   scale_start scale_end nparts | per part: rule/end/transition/data_m/ramp_shift s_first s_last v_first v_last slope_at_s
+            for (const auto& p : cp.ways) {
+                if (p.way_id != r.worst_way[3]) continue;
+                const auto* wy = way_at(p.way_id);
+                const double s = r.worst_s[3];
+                std::string parts;
+                for (const auto& pt : p.offset) {
+                    if (pt.f.knots.empty()) continue;
+                    char t[220];
+                    std::snprintf(t, sizeof t, " [r%d e%d t%d d%.1f rs%.2f n%lld %.1f-%.1f v%.3f>%.3f sl%.3f]", static_cast<int>(pt.rule), static_cast<int>(pt.end), pt.transition ? 1 : 0, pt.data_m,
+                                  pt.ramp_shift, static_cast<long long>(pt.node_id), pt.f.knots.front().s_m, pt.f.knots.back().s_m, pt.f.knots.front().v_m, pt.f.knots.back().v_m, pt.f.slope_at_or_knot(s));
+                    parts += t;
+                }
+                // the far end of the way (the end its main rule-3 part does not anchor at): how many ways end there, how many pass through it
+                static std::unordered_map<std::int64_t, std::pair<int, int>> far_counts;
+                if (far_counts.empty())
+                    for (const auto& mw : merged->ways)
+                        for (std::size_t q = 0; q < mw.node_ids.size(); ++q) {
+                            auto& e = far_counts[mw.node_ids[q]];
+                            if (q == 0 || q + 1 == mw.node_ids.size()) ++e.first; else ++e.second;
+                        }
+                int far_end_i = 0; double far_slope = -1;
+                for (const auto& pt : p.offset) if (!pt.f.knots.empty() && std::abs(pt.f.slope_at_or_knot(s)) > far_slope) { far_slope = std::abs(pt.f.slope_at_or_knot(s)); far_end_i = pt.end; }
+                std::int64_t far_node = 0; int far_e = -1, far_t = -1, far_linked = 0;
+                if (wy && !wy->node_ids.empty() && (far_end_i == 0 || far_end_i == 1)) {
+                    far_node = far_end_i == 0 ? wy->node_ids.back() : wy->node_ids.front();
+                    if (const auto fc = far_counts.find(far_node); fc != far_counts.end()) { far_e = fc->second.first; far_t = fc->second.second; }
+                    far_linked = std::binary_search(c.nodes.begin(), c.nodes.end(), far_node) ? 1 : 0;
+                }
+                parts += " far " + std::to_string(far_node) + " ends " + std::to_string(far_e) + " thru " + std::to_string(far_t) + " linked " + std::to_string(far_linked);
+                std::printf("I4D %lld %lld %s %.1f %d %.1f %.3f %.3f %.3f %zu |%s\n", static_cast<long long>(c.id), static_cast<long long>(p.way_id), wy ? tag_of(*wy, "highway").c_str() : "?",
+                            p.length_m, r.worst_tag[3], s, p.offset_slope(s), p.scale_start, p.scale_end, p.offset.size(), parts.c_str());
+            }
+        }
         if (cp.fallback == ProfileFallback::Geometry) fr.geometry_fallback.insert(c.id);
         if (cp.fallback == ProfileFallback::Geometry)   // AD (d): why the solved profile does not build - FGE comp way rank error sharpest_turn_deg shortest_seg_m
             for (const auto wid : c.ways) {
