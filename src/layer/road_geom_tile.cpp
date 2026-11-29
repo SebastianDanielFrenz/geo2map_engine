@@ -422,7 +422,8 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
                 auto ramped = resolve_cross_section(*builder, entry.way_id, entry.stretch, ref->length_m, rules, nullptr, &profile_limits.reference);
                 if (!ramped) return ramped.error();
                 if (ramped->xs) keep_join_ramps(*record, *ramped->xs, at_start, at_end, sw->start_node, sw->end_node,
-                                                entry.profile->reference.length_m, L, &*entry.cross_section, &lane_rules.surface_rules());
+                                                entry.profile->reference.length_m, L, &*entry.cross_section, &lane_rules.surface_rules(),
+                                                lane_rules.profile_rules().max_shared_shift_per_m);
             }
             section.entries[index] = std::move(*record);
         }

@@ -149,6 +149,8 @@ Result<LaneSurfaceRecord> lane_surface_record(const ServedLaneWay& way, double c
 // mirrored ((0, d) -> (a, 0)). Stations are on the record's grid (L = the entry length rounded as lane_surface_record does). A Hold or
 // Transition offset spans the whole entry, so it has no one-sided equivalent: counted, not translated; so is a band count that
 // differs from the record's.
+// ROADS ruling 2026-11-29 (CLIP, option A): the step the census gate allows at a clip point beyond the value step
+inline constexpr std::int64_t kClipStepSlackMm = 1;
 struct KeptJoinRamps {
     std::size_t offset_ramps = 0, width_ramps = 0;
     std::size_t untranslated_offsets = 0;   // Hold / Transition at a free end (= dropped + kept + mixed)
@@ -160,7 +162,10 @@ struct KeptJoinRamps {
     // ROADS ruling 2026-11-25 (1, C): of the kept / clipped classes, each open piece keeps encoding 10's shift only where the solver's
     // own offset is identically zero (every knot value and slope of every record offset part reaching into the piece is 0); where it
     // is not, the solver owns the centre and the shift is dropped for that piece. The two are never added.
-    struct HoldPiece { std::int64_t from_mm = 0, to_mm = 0; bool kept = false; };
+    // blend_mm > 0: the piece touches the free end's node, its clip step exceeded the gate, so the shift is kept AT THE NODE and blended
+    // to the solver value over blend_mm (a join-ramp part d (1 - S) from the node, d = blend_d_mm, peak slope blend_slope m/m = 2 |d| / a);
+    // blend_refused: the blend's peak slope would pass max_shift_per_m - the clip step stays (a clip residual)
+    struct HoldPiece { std::int64_t from_mm = 0, to_mm = 0; bool kept = false; std::int64_t blend_mm = 0, blend_d_mm = 0; double blend_slope = 0; bool blend_refused = false; };
     std::vector<HoldPiece> pieces;          // the open pieces of a kept / clipped Hold or Transition, ascending
     std::size_t solver_owned_pieces = 0;    // pieces dropped because the solver's offset is nonzero there
     std::size_t band_mismatches = 0;
@@ -172,7 +177,8 @@ struct KeptJoinRamps {
 };
 KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection& ramped, bool at_start, bool at_end, std::int64_t start_node,
                               std::int64_t end_node, double length_m, const LaneSurfaceLimits& limits,
-                              const RoadCrossSection* served = nullptr, const SurfacePlanRules* surface = nullptr);
+                              const RoadCrossSection* served = nullptr, const SurfacePlanRules* surface = nullptr,
+                              double max_shift_per_m = 0);
 
 // One round of the deriver's lane-surface ring walk (R5 D2, design 2.5). Every tile holding a way must see the same solve of its
 // component, so the context must hold, completely (every way incident to every node of their ways), the component of each tile way

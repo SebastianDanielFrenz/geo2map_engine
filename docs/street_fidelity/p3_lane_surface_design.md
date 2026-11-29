@@ -931,6 +931,17 @@ Evolution of the entry, not a new product:
   not move. Without an aux lane the served width equals encoding 10's and d is today's, bit for bit. Home box: 20 kept aux ramps, 0 capped. Test E6c (a free end without an encoding-10 ramp: widths at the end
   equal encoding 10's to 1e-15, the inner boundaries unchanged, nothing beyond the relax length; sabotage, the kept parts
   stripped, misses by 0.5 m).
+  Amendment C (ROADS ruling 2026-11-29, CLIP option A; amends ruling B1 of 2026-11-25): a kept Hold / Transition piece that touches the free
+  end's node and ends inside the entry no longer returns to 0 in one station step when that step to the solved side at the clip point
+  passes the gate (`value_step_mm` + `kClipStepSlackMm`, 1 mm). The piece is not written; its shift is kept AT THE NODE (station 0 / L,
+  edge-continuous with the kind-0 neighbour) and blended to the solver value by the way-end join part d (1 - S(s / a)), d = encoding-10
+  shift at the node minus the solver offset there, a = relax_m_per_m |d| clamped to [relax_min_m, relax_max_m], rounded up to the station
+  step and capped by the room to the next piece / the entry. No new literal. Peak lateral slope 2 |d| / a (smooth step); above
+  `LaneProfileRules::max_shared_shift_per_m` (1.0) the blend is refused, today's clip step stays and the piece is listed as a clip residual
+  (`HoldPiece::blend_refused`). Tile-invariant: it reads only the entry's own record and encoding 10. Why: dropping the piece (option B) moved
+  the 1.5 m step to the node join; blending from the clip point left the node edge off the neighbour. Measured: Hessen way 152309696
+  (component 401565999 falls back on `shear` 1.2477 > 1.0, so its neighbours stay kind 0): 1.5 m over 30 m, peak slope 0.1, the CLIP row
+  is gone, the node edges are unchanged. Test SV5 (recorded sabotage SA59).
 - **R5 D3 step 3 (the other tile consumers):** furniture (`furniture_lane_groups` takes the record; crossing / signal edges;
   the decode-time line-span check reads the decoded record), signal plans, the road envelope and the terrain carve pass
   `lane_record_of`. The carve's merged tile copies each chosen entry's record (a way's record is the same in every tile, E7).

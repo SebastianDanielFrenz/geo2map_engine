@@ -917,6 +917,79 @@ TEST_CASE("SV4 a free end's Hold / Transition offset: dropped outside the open i
     }
 }
 
+// Recorded sabotage SA59: the blend branch never taken (its condition false) - the piece keeps today's one-station-step return, the
+// first CHECK of "step within the gate" fails with a 1750 mm step at the clip point.
+TEST_CASE("SV5 a free end's kept piece whose clip step passes the gate keeps its shift at the node and blends to the solver (ROADS 2026-11-29, CLIP option A)", "[layer][roads][lane_surface]") {
+    const auto& L = builtin_lane_surface_limits_de();
+    const auto& surface = builtin_surface_plan_rules_de();
+    const double len = 20.0;
+    const std::int64_t len_mm = 20000;
+    RoadCrossSection xs;
+    CrossSectionBand band; band.counted = true; band.width_mm = 3500;
+    xs.bands = {band};
+    xs.length_m = len;
+    xs.offset = {};
+    xs.offset.mode = OffsetMode::Hold;
+    xs.offset.start_mm = -1750;
+    const auto record_with = [&](std::int64_t f, std::int64_t t) {
+        LaneSurfaceRecord r;
+        r.width.resize(1);
+        LaneOpenRecord o; o.from_mm = f; o.to_mm = t; o.nodes = {7};
+        r.open.push_back(o);
+        return r;
+    };
+    const auto sum = [](const LaneSurfaceRecord& r, double s) { double v = 0; for (const auto& p : r.offset) v += lane_part_value(p, s); return v; };
+    const double st = static_cast<double>(L.station_step_mm) / 1000.0;
+    // the piece [12, 20] m touches the end node 12 and ends at 12 m inside the entry: today the shift steps to 0 at the clip point
+    auto today = record_with(12000, len_mm + 5000);
+    const auto k0 = keep_join_ramps(today, xs, false, true, 11, 12, len, L, nullptr, &surface, 0.0);
+    CHECK(k0.pieces.size() == 1);
+    CHECK(k0.pieces[0].blend_mm == 0);
+    CHECK(std::abs(sum(today, 12.0) - sum(today, 12.0 - st)) * 1000.0 > 1700.0);   // the step the blend removes
+    // blended: the shift is kept at the node and eased to 0 over the relax length (capped by the 20 m entry), no clip step
+    auto blended = record_with(12000, len_mm + 5000);
+    const auto kb = keep_join_ramps(blended, xs, false, true, 11, 12, len, L, nullptr, &surface, 1.0);
+    REQUIRE(kb.pieces.size() == 1);
+    CHECK(kb.pieces[0].blend_mm == len_mm);
+    CHECK(kb.pieces[0].blend_d_mm == -1750);
+    CHECK(std::abs(kb.pieces[0].blend_slope - 2.0 * 1750.0 / 20000.0) < 1e-12);
+    REQUIRE(blended.offset.size() == 1);
+    CHECK(blended.offset[0].node_id == 12);
+    CHECK(std::abs(sum(blended, len) * 1000.0 - xs.offset.start_mm) <= static_cast<double>(L.value_step_mm));   // the node end meets encoding 10
+    CHECK(sum(blended, 0.0) == 0.0);
+    double worst_step = 0, worst_slope = 0;
+    for (double s = st; s <= len + 1e-9; s += st) {
+        worst_step = std::max(worst_step, std::abs(sum(blended, s) - sum(blended, s - st)) * 1000.0);
+        worst_slope = std::max(worst_slope, std::abs(sum(blended, s) - sum(blended, s - st)) / st);
+    }
+    CHECK(worst_step <= static_cast<double>(L.value_step_mm) * 40.0);   // smooth: no step anywhere (peak 0.175 m/m x 0.125 m ~ 22 mm per station)
+    CHECK(worst_slope <= kb.pieces[0].blend_slope + 0.01);
+    // a blend steeper than the limit is refused: today's clip step stays, listed on the piece
+    auto refused = record_with(12000, len_mm + 5000);
+    const auto kr = keep_join_ramps(refused, xs, false, true, 11, 12, len, L, nullptr, &surface, 0.1);
+    REQUIRE(kr.pieces.size() == 1);
+    CHECK(kr.pieces[0].blend_refused);
+    CHECK(kr.pieces[0].blend_mm == 0);
+    CHECK(refused == today);
+    // a clip step within the gate is not blended
+    auto small_xs = xs;
+    small_xs.offset.start_mm = L.value_step_mm;
+    auto small = record_with(12000, len_mm + 5000);
+    const auto ks = keep_join_ramps(small, small_xs, false, true, 11, 12, len, L, nullptr, &surface, 1.0);
+    REQUIRE(ks.pieces.size() == 1);
+    CHECK(ks.pieces[0].blend_mm == 0);
+    CHECK_FALSE(ks.pieces[0].blend_refused);
+    // the start end mirrors it: the piece [0, 8] m at start node 11 blends from station 0
+    auto at0 = record_with(-5000, 8000);
+    const auto k1 = keep_join_ramps(at0, xs, true, false, 11, 12, len, L, nullptr, &surface, 1.0);
+    REQUIRE(k1.pieces.size() == 1);
+    CHECK(k1.pieces[0].blend_mm == len_mm);
+    REQUIRE(at0.offset.size() == 1);
+    CHECK(at0.offset[0].node_id == 11);
+    CHECK(std::abs(sum(at0, 0.0) * 1000.0 - xs.offset.start_mm) <= static_cast<double>(L.value_step_mm));
+    CHECK(sum(at0, len) == 0.0);
+}
+
 TEST_CASE("E7d a way's reference line is the same bytes from every tile that serves it; a neighbour missing from the graph breaks it", "[layer][roads][lane_surface]") {
     // ROADS ruling 2026-11-25 (1): tile independence of the reference line, at the input - no tolerance
     const auto world = rejoin_graph();

@@ -369,7 +369,7 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
 
 KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection& ramped, bool at_start, bool at_end, std::int64_t start_node,
                               std::int64_t end_node, double length_m, const LaneSurfaceLimits& L, const RoadCrossSection* served,
-                              const SurfacePlanRules* surface) {
+                              const SurfacePlanRules* surface, double max_shift_per_m) {
     KeptJoinRamps k;
     if (!at_start && !at_end) return k;
     const std::int64_t len_mm = std::llround(length_m * 1000.0 / static_cast<double>(L.station_step_mm)) * L.station_step_mm;
@@ -440,8 +440,41 @@ KeptJoinRamps keep_join_ramps(LaneSurfaceRecord& record, const RoadCrossSection&
             const std::int64_t st = L.station_step_mm;
             const double dv = static_cast<double>(off.end_mm - off.start_mm), lm = static_cast<double>(len_mm);
             const auto qv = [&](double mm) { return std::llround(mm / static_cast<double>(L.value_step_mm)) * L.value_step_mm; };
-            for (const auto& [f, t] : pieces) {
+            // ROADS ruling 2026-11-29 (CLIP, option A): the encoding-10 shift at station s of a piece, and the solver's offset there
+            const auto piece_at = [&](std::int64_t s) {
+                return off.mode == OffsetMode::Hold ? off.start_mm : qv(static_cast<double>(off.start_mm) + dv * road_smooth_step(static_cast<double>(s) / lm));
+            };
+            const auto solved_at = [&](std::int64_t s) {
+                double v = 0;
+                for (const auto& q : solver_offset) v += lane_part_value(q, static_cast<double>(s) / 1000.0) * 1000.0;
+                return v;
+            };
+            for (std::size_t pi = 0; pi < pieces.size(); ++pi) {
+                const auto [f, t] = pieces[pi];
                 if (!decide(f, t)) continue;
+                // a kept piece touching the free end's node whose step to the solved side at its clip point passes the gate keeps the
+                // shift at the node and blends it to the solver value over the relax length, from the node; no piece part, no clip step
+                if (max_shift_per_m > 0.0 && surface && (at_start ? f == 0 && t < len_mm : t == len_mm && f > 0)) {
+                    const std::int64_t c = at_start ? t : f, out = at_start ? t + st : f - st, at_node = at_start ? 0 : len_mm;
+                    const double step = std::abs(static_cast<double>(piece_at(c)) - solved_at(out));
+                    if (step > static_cast<double>(L.value_step_mm + kClipStepSlackMm)) {
+                        const std::int64_t d = piece_at(at_node) - static_cast<std::int64_t>(std::llround(solved_at(at_node)));
+                        const std::int64_t room = at_start ? (pi + 1 < pieces.size() ? pieces[pi + 1].first : len_mm)
+                                                           : len_mm - (pi > 0 ? pieces[pi - 1].second : 0);
+                        std::int64_t a = std::clamp<std::int64_t>(static_cast<std::int64_t>(surface->relax_m_per_m) * std::abs(d),
+                                                                  static_cast<std::int64_t>(surface->relax_min_m) * 1000,
+                                                                  static_cast<std::int64_t>(surface->relax_max_m) * 1000);
+                        a = std::min((a + st - 1) / st * st, room / st * st);
+                        const double slope = a > 0 ? 2.0 * static_cast<double>(std::abs(d)) / static_cast<double>(a) : 0.0;
+                        auto& hp = k.pieces.back();
+                        if (d != 0 && a > 0 && slope <= max_shift_per_m) {
+                            add(record.offset, at_start, d, a);
+                            hp.blend_mm = a; hp.blend_d_mm = d; hp.blend_slope = slope;
+                            continue;
+                        }
+                        hp.blend_refused = true;
+                    }
+                }
                 LanePartRecord p; p.rule = ProfileRule::Relax; p.node_id = node;
                 if (off.mode == OffsetMode::Hold) {
                     p.kind = KnotKind::Step;
