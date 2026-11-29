@@ -2228,3 +2228,64 @@ TEST_CASE("I3-13a lane profile: I3 admits the partner's width inside a rule-2 re
     CAPTURE(outside.margin[2]);
     CHECK(outside.margin[2] < 0.0);
 }
+
+// ROADS R6 item 13b (ruling 2026-11-29): the rule-2 relax target is the midpoint unless a side's relax part would pass the edge rate
+// shift_max_m_per_m over the room it has; then it moves toward the squeezed side (a short stub) and the longer partner takes the rest.
+// Recorded sabotage SA61: relax_weight returns 0.5 always (the plain midpoint)  -> I4-13b fails (the 3 m stub takes half of the difference)
+TEST_CASE("I4-13b lane profile: a short stub's relax target moves toward the long partner, a node within the limit keeps the midpoint", "[layer][lane_profile][roads]") {
+    // way 10 (40 m, 3.0 m) - node 2 - way 11 (3 m stub, 5.0 m) - node 3 - way 12 (40 m, 8.0 m), one-way, on a line
+    const auto g = graph_of({{1, {-40, 0}}, {2, {0, 0}}, {3, {3, 0}}, {4, {43, 0}}},
+        {way(10, {1, 2}, {{"highway", "residential"}, {"oneway", "yes"}, {"lanes", "1"}, {"width:lanes", "3.0"}}),
+         way(11, {2, 3}, {{"highway", "residential"}, {"oneway", "yes"}, {"lanes", "1"}, {"width:lanes", "5.0"}}),
+         way(12, {3, 4}, {{"highway", "residential"}, {"oneway", "yes"}, {"lanes", "1"}, {"width:lanes", "8.0"}})});
+    const auto b = RoadReferenceBuilder::make(g);
+    REQUIRE(b);
+    const auto plan = plan_road_surfaces(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    const LaneProfileSolver solver(*b, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                                   builtin_lane_profile_rules_de(), plan);
+    std::size_t index = plan.components.size();
+    for (std::size_t i = 0; i < plan.components.size(); ++i)
+        if (std::binary_search(plan.components[i].ways.begin(), plan.components[i].ways.end(), std::int64_t{11})) index = i;
+    REQUIRE(index < plan.components.size());
+    const auto cp = solver.solve(index);
+    CAPTURE(profile_fallback_name(cp.fallback));
+    const auto at = [&](std::int64_t id, bool end) {
+        for (const auto& p : cp.ways) if (p.way_id == id) {
+            double w = 0; for (std::size_t k = 0; k < p.width.size(); ++k) w += p.band_width_m(k, end ? p.length_m : 0.0);
+            return w;
+        }
+        return -1.0;
+    };
+    // node 3: the stub (5.0 -> ?) meets way 12 (8.0 -> ?): one shared width
+    const double stub3 = at(11, true), far3 = at(12, false);
+    CAPTURE(stub3, far3);
+    CHECK(std::abs(stub3 - far3) < 1e-6);
+    CHECK(stub3 - 6.0 < 0.75);      // counted band widths plus shoulders: stub 6.0, way 12 9.0; the midpoint (7.5) would move the stub by 1.5 m
+    CHECK(stub3 - 6.0 > 0.0);
+    CHECK(9.0 - far3 > 1.5);        // the long partner takes the rest
+    // node 2: way 10 (40 m, 3.0) against the stub: the stub is squeezed here too, the long way takes more than half
+    const double a2 = at(10, true), s2 = at(11, false);
+    CAPTURE(a2, s2);
+    CHECK(std::abs(a2 - s2) < 1e-6);
+    CHECK(a2 - 4.0 > 1.0);
+    // a node within the limit keeps the midpoint exactly: two long ways
+    const auto g2 = graph_of({{1, {-200, 0}}, {2, {0, 0}}, {3, {200, 0}}},
+        {way(20, {1, 2}, {{"highway", "residential"}, {"oneway", "yes"}, {"lanes", "1"}, {"width:lanes", "3.0"}}),
+         way(21, {2, 3}, {{"highway", "residential"}, {"oneway", "yes"}, {"lanes", "1"}, {"width:lanes", "4.0"}})});
+    const auto b2 = RoadReferenceBuilder::make(g2);
+    REQUIRE(b2);
+    const auto plan2 = plan_road_surfaces(*b2, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de());
+    const LaneProfileSolver solver2(*b2, builtin_road_rules_de(), builtin_lane_graph_rules_de(), builtin_surface_plan_rules_de(),
+                                    builtin_lane_profile_rules_de(), plan2);
+    std::size_t i2 = 0;
+    for (std::size_t i = 0; i < plan2.components.size(); ++i)
+        if (std::binary_search(plan2.components[i].ways.begin(), plan2.components[i].ways.end(), std::int64_t{20})) i2 = i;
+    const auto cq = solver2.solve(i2);
+    double w20 = 0, w21 = 0;
+    for (const auto& p : cq.ways) {
+        double w = 0; for (std::size_t k = 0; k < p.width.size(); ++k) w += p.band_width_m(k, p.way_id == 20 ? p.length_m : 0.0);
+        (p.way_id == 20 ? w20 : w21) = w;
+    }
+    CHECK(w20 == 4.5);
+    CHECK(w21 == 4.5);
+}
