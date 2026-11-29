@@ -337,6 +337,10 @@ struct ComponentProfile {
     // plan's claim (not a fallback while on a way of the component) and the largest such forward move past the claim (metres)
     std::size_t nose_moved = 0, nose_beyond_claim = 0;
     double nose_beyond_claim_max_m = 0;
+    // ROADS item 14: rule-3 decay landings (ramp-out parts) whose shift was capped to shift_max_m_per_m x room / 2 after rule 4; not a failure,
+    // listed by the census as the residual class "capped landing". Not serialized. gap_m = d - d_fit, the primary-side edge mismatch left at the node.
+    struct CappedLanding { std::int64_t way_id = 0, node_id = 0; std::int8_t end = 0; double d_m = 0, d_fit_m = 0, gap_m = 0, room_m = 0; };
+    std::vector<CappedLanding> capped_landings;
     // one per live interval rule 3 placed, ascending (node, secondary way)
     struct IntervalNote {
         std::int64_t node_id = 0, secondary_way = 0;

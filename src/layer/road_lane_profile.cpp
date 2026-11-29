@@ -2716,6 +2716,31 @@ struct LaneProfileSolver::Impl {
         // ROADS rulings Q3 / Q3b: the length budget again, now with the rule-3 data stretches placed (ways never read as a primary)
         continue_ramps(is_frozen);
         for (auto& [w, p] : pr) if (!is_frozen(w)) length_fail = !rule4(p) || length_fail;
+        // ROADS item 14: a rule-3 decay landing (ramp-out part, data_m < 0) that rule 4 squeezed so its peak slope 2 d / room passes the way's
+        // class limit has its shift reduced to d_fit = shift_max_m_per_m x room / 2 (rate = the limit exactly). Parts that fit are untouched
+        // (bit-identical); parts inside a shared-overlap stretch (a different I4 measure) and data-stretch landings are not capped.
+        for (auto& [w, p] : pr) {
+            if (is_frozen(w)) continue;
+            const auto& wd = way(w);
+            const double lim = rules.shift_max_m_per_m(wd.cls ? wd.cls->highway : std::string());
+            for (auto& pt : p.offset) {
+                if (pt.rule != ProfileRule::Secondary || pt.data_m >= 0 || pt.transition || (pt.end != 0 && pt.end != 1) || pt.f.knots.size() < 2) continue;
+                double vmax = 0;
+                for (const auto& kn : pt.f.knots) vmax = std::max(vmax, std::abs(kn.v_m));
+                const double room = pt.f.knots.back().s_m - pt.f.knots.front().s_m;
+                if (!(room > 1e-9) || !(2.0 * vmax / room > lim + 1e-9)) continue;
+                bool covered = false;
+                for (const auto& ss : cp.stretches)
+                    if (ss.way_id == w && ss.s_hi >= pt.f.knots.front().s_m && ss.s_lo <= pt.f.knots.back().s_m) { covered = true; break; }
+                if (covered) continue;
+                const double k = lim * room / (2.0 * vmax);
+                ComponentProfile::CappedLanding cl;
+                cl.way_id = w; cl.node_id = pt.node_id; cl.end = static_cast<std::int8_t>(pt.end);
+                cl.d_m = vmax; cl.d_fit_m = vmax * k; cl.gap_m = vmax * (1.0 - k); cl.room_m = room;
+                cp.capped_landings.push_back(cl);
+                for (auto& kn : pt.f.knots) { kn.v_m *= k; kn.d_m *= k; }
+            }
+        }
         // census: parts changed after rule 3 read them (the last read of a part decides)
         {
             std::map<std::tuple<std::int64_t, std::int64_t, std::size_t>, const KnotFunction*> last;

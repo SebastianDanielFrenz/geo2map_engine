@@ -595,6 +595,19 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
         std::printf(" final_by_round");
         for (const auto& [r, n] : hist) std::printf(" %d:%zu", r, n);
         std::printf("\n");
+        {   // ROADS item 14: the residual class "capped landing" - rule-3 decay landings whose shift was cut to the class limit over the room left
+            // CAPL comp way node end d_mm d_fit_mm gap_mm room_mm ; one row each, then the totals line (a residual, not a gate failure)
+            std::size_t n_cap = 0, n_comp = 0; double gap_max = 0, gap_sum = 0;
+            for (std::size_t i = 0; i < mp.profiles.size(); ++i) {
+                if (!mp.profiles[i].capped_landings.empty()) ++n_comp;
+                for (const auto& cl : mp.profiles[i].capped_landings) {
+                    std::printf("CAPL %lld %lld %lld %d %.0f %.0f %.0f %.0f\n", static_cast<long long>(mp.components[i].id), static_cast<long long>(cl.way_id),
+                                static_cast<long long>(cl.node_id), static_cast<int>(cl.end), cl.d_m * 1000.0, cl.d_fit_m * 1000.0, cl.gap_m * 1000.0, cl.room_m * 1000.0);
+                    ++n_cap; gap_max = std::max(gap_max, cl.gap_m); gap_sum += cl.gap_m;
+                }
+            }
+            std::printf("CAPLTOT capped_landings %zu components %zu gap_mm_max %.0f gap_mm_mean %.0f\n", n_cap, n_comp, gap_max * 1000.0, n_cap ? gap_sum * 1000.0 / static_cast<double>(n_cap) : 0.0);
+        }
         for (std::size_t i = 0; i < mp.components.size(); ++i)
             if (mp.merge_round[i] > 0) {
                 std::printf("MRC %lld round %d ways %zu extent %.1f fallback %s nodes", static_cast<long long>(mp.components[i].id), mp.merge_round[i],
