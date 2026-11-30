@@ -608,6 +608,18 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             }
             std::printf("CAPLTOT capped_landings %zu components %zu gap_mm_max %.0f gap_mm_mean %.0f\n", n_cap, n_comp, gap_max * 1000.0, n_cap ? gap_sum * 1000.0 / static_cast<double>(n_cap) : 0.0);
         }
+        {   // ROADS item 16: repaired rule-2 relax parts. RLXF comp way variant end d_mm len_before_mm len_after_mm slope_after ; then RLXFTOT
+            std::size_t n_b = 0, n_c = 0, n_comp = 0;
+            for (std::size_t i = 0; i < mp.profiles.size(); ++i) {
+                if (!mp.profiles[i].relax_fixes.empty()) ++n_comp;
+                for (const auto& rf : mp.profiles[i].relax_fixes) {
+                    std::printf("RLXF %lld %lld %c %d %.0f %.0f %.0f %.4f\n", static_cast<long long>(mp.components[i].id), static_cast<long long>(rf.way_id), rf.variant,
+                                static_cast<int>(rf.end), rf.d_m * 1000.0, rf.len_before_m * 1000.0, rf.len_after_m * 1000.0, rf.slope_after);
+                    (rf.variant == 'B' ? n_b : n_c) += 1;
+                }
+            }
+            std::printf("RLXFTOT variant_B %zu variant_C %zu components %zu\n", n_b, n_c, n_comp);
+        }
         {   // ROADS item 15: corners accepted by the last-resort corner pass (corner_corridor_last_resort_m)
             // RELC comp way x_m y_m turn_deg deviation_m ; one row each, then the totals line
             std::size_t n_cor = 0, n_comp = 0; double dev_max = 0; std::vector<double> devs; std::set<long long> ways;

@@ -388,6 +388,23 @@ double WayProfile::max_offset_slope() const noexcept {
     return m;
 }
 
+// ROADS item 16: the I4 (i) slope test, in one place. The check at the end of the solve and the relax-part repair in apply_length_budget
+// both sample the same stations (the middle of every knot span, every whole metre) and judge them by the same margin, limit - slope.
+template <class Fn> void i4_part_stations(const ProfilePart& part, Fn&& fn) {
+    for (std::size_t k = 1; k < part.f.knots.size(); ++k) fn((part.f.knots[k - 1].s_m + part.f.knots[k].s_m) / 2.0);
+}
+template <class Fn> void i4_metre_stations(double length_m, Fn&& fn) {
+    for (double st = 0.0; st <= length_m; st += 1.0) fn(st);
+}
+double i4_slope_margin(double limit, double slope) noexcept { return limit - slope; }
+double relax_part_slope_max(const ProfilePart& part, double length_m) {
+    double mx = 0;
+    const auto at = [&](double st) { mx = std::max(mx, std::abs(part.f.slope(st))); };
+    i4_part_stations(part, at);
+    i4_metre_stations(length_m, at);
+    return mx;
+}
+
 // Rule 4 (R3, ROADS rulings Q3 and Q3b): a way's length budget. The rule-3 data stretches (the knots that follow -g / cos + d_p)
 // are geometry: placed first at their true stations, never scaled, never moved. The authored ramps - rule-2 width / offset parts,
 // relax parts, the rule-3 ramp-out after the last data knot and the rule-3 width tapers - share what is left, one factor f per
@@ -541,20 +558,127 @@ bool apply_length_budget(WayProfile& p) {
             }
         return apply_length_budget(p);
     }
-    const auto scale = [&](ProfilePart& q) {
+    // ROADS item 16 (ruling 2026-11-30): a rule-2 relax part that rule 4 compressed past the way's I4 (i) limit. Judged by the check's own
+    // expression (relax_part_slope_max = the stations and the margin of the I4 (i) check, below); a part within the limit is never touched.
+    //   V-B: the part gets the length at which it sits at the limit, taken from the room the other end does not need (that end shrinks to
+    //        its own need: offset at the limit, a width relax part at 2 d / limit, any other part keeps its length);
+    //   V-C: where the room beyond the other end's data stretch is shorter than that length, the part is dropped and its end value is
+    //        added to the nearest knot of the other end's rule-3 part with the largest blocking extent (the ramp absorbs it).
+    double fe[2] = {f, f};
+    const auto scale_by = [&](ProfilePart& q, const double fx[2]) {
         if (!anchored(q) || q.read || q.transition) return;
         const double D = data[q.end];
         for (auto& k : q.f.knots) {
             const double x = dist(q, k.s_m);
             if (x <= D + 1e-12) continue;
-            const double xn = D + (x - D) * f;
+            const double xn = D + (x - D) * fx[q.end];
             k.s_m = q.end == 0 ? xn : L - xn;
-            k.d_m /= f;   // the same shape over the shorter span (a Hermite knot keeps its curve)
+            k.d_m /= fx[q.end];   // the same shape over the shorter span (a Hermite knot keeps its curve)
         }
     };
+    if (p.relax_limit > 0.0) {
+        const double lam = p.relax_limit;
+        const double rr[2] = {r0, r1};
+        const auto relax_ok = [&](const ProfilePart& q) {
+            return q.rule == ProfileRule::Relax && anchored(q) && !q.transition && !q.read && q.f.knots.size() >= 2;
+        };
+        double dwid[2] = {0, 0};   // the largest rule-2 width relax change per end
+        for (const auto& w : p.width)
+            for (const auto& q : w) {
+                if (!relax_ok(q)) continue;
+                double lo = q.f.knots.front().v_m, hi = lo;
+                for (const auto& k : q.f.knots) { lo = std::min(lo, k.v_m); hi = std::max(hi, k.v_m); }
+                dwid[q.end] = std::max(dwid[q.end], hi - lo);
+            }
+        double sl[2] = {0, 0}, damp[2] = {0, 0};   // the largest served slope of a relax offset part after today's compression f; its amplitude
+        for (const auto& q : p.offset) {
+            if (!relax_ok(q) || rr[q.end] <= 1e-9) continue;
+            const double D = data[q.end];
+            ProfilePart c = q;
+            for (auto& k : c.f.knots) {
+                const double x = dist(c, k.s_m);
+                if (x <= D + 1e-12) continue;
+                const double xn = D + (x - D) * f;
+                k.s_m = c.end == 0 ? xn : L - xn;
+                k.d_m /= f;
+            }
+            sl[q.end] = std::max(sl[q.end], relax_part_slope_max(c, L));
+            double lo = q.f.knots.front().v_m, hi = lo;
+            for (const auto& k : q.f.knots) { lo = std::min(lo, k.v_m); hi = std::max(hi, k.v_m); }
+            damp[q.end] = std::max(damp[q.end], hi - lo);
+        }
+        double n[2] = {0, 0}, needo[2] = {0, 0};   // the length at the limit; the end's own need (offset at the limit, width at 2 d / limit)
+        bool viol[2] = {false, false};
+        for (int e = 0; e < 2; ++e) {
+            n[e] = rr[e] * f * sl[e] / lam * (1.0 + 1e-9);   // a hair over, so the exact-limit slope does not round above it
+            needo[e] = std::max(rr[e] * f * sl[e] / lam, 2.0 * dwid[e] / lam);
+            viol[e] = rr[e] > 1e-9 && i4_slope_margin(lam, sl[e]) < 0.0;
+        }
+        if (viol[0] || viol[1]) {
+            // the check judges the SUM of the parts: a squeezed relax part that the other parts cancel (a far ramp rule 4 compresses
+            // away under rule 3's data) does not fail it, so it is not repaired either. The way as today's factor f serves it:
+            WayProfile t = p;
+            const double ff[2] = {f, f};
+            for (auto& q : t.offset) scale_by(q, ff);
+            for (auto& w : t.width) for (auto& q : w) scale_by(q, ff);
+            double tot[2] = {0, 0};
+            for (const auto& q : t.offset) {
+                if (!relax_ok(q) || !viol[q.end]) continue;
+                const double s_lo = std::min(q.f.knots.front().s_m, q.f.knots.back().s_m), s_hi = std::max(q.f.knots.front().s_m, q.f.knots.back().s_m);
+                const auto at = [&](double st) {
+                    for (const auto& [lo, hi] : p.i4_exempt) if (st >= lo && st <= hi) return;   // the I4 (i) check does not look inside a shared stretch
+                    if (st >= s_lo - 1e-9 && st <= s_hi + 1e-9) tot[q.end] = std::max(tot[q.end], std::abs(t.offset_slope(st)));
+                };
+                i4_part_stations(q, at);
+                i4_metre_stations(L, at);
+            }
+            for (int e = 0; e < 2; ++e) viol[e] = viol[e] && i4_slope_margin(lam, tot[e]) < 0.0;
+        }
+        for (int e = 0; e < 2; ++e) {   // V-C
+            const int o = 1 - e;
+            if (!viol[e] || !(data[o] > 1e-9)) continue;
+            const double room = L - data[o] - data[e];
+            if (!(room < n[e] - 1e-9)) continue;
+            const auto landing_of = [&]() {
+                std::size_t b = p.offset.size();
+                for (std::size_t i = 0; i < p.offset.size(); ++i) {
+                    const auto& q = p.offset[i];
+                    if (q.rule != ProfileRule::Secondary || !anchored(q) || q.end != o || q.transition || q.f.knots.empty()) continue;
+                    if (b == p.offset.size() || q.block_m > p.offset[b].block_m) b = i;
+                }
+                return b;
+            };
+            if (landing_of() == p.offset.size()) continue;
+            double add = 0;
+            for (const auto& q : p.offset)
+                if (relax_ok(q) && q.end == e) add += e == 0 ? q.f.knots.front().v_m : q.f.knots.back().v_m;
+            p.offset.erase(std::remove_if(p.offset.begin(), p.offset.end(), [&](const ProfilePart& q) { return relax_ok(q) && q.end == e; }), p.offset.end());
+            auto& kn = p.offset[landing_of()].f.knots;
+            (e == 0 ? kn.front() : kn.back()).v_m += add;
+            p.relax_fixes.push_back({p.way_id, 'C', static_cast<std::int8_t>(e), damp[e], rr[e] * f, 0.0, 0.0});
+            return apply_length_budget(p);
+        }
+        double nl[2] = {rr[0] * f, rr[1] * f};   // V-B
+        for (int e = 0; e < 2; ++e) {
+            if (!viol[e]) continue;
+            const int o = 1 - e;
+            double want;
+            if (viol[o]) want = avail * n[e] / std::max(1e-9, n[e] + n[o]);
+            else want = std::min(n[e], avail - (needo[o] > 0.0 ? std::min(rr[o] * f, needo[o]) : rr[o] * f));
+            nl[e] = std::max(nl[e], want);
+        }
+        for (int e = 0; e < 2; ++e)
+            if (viol[e] && !viol[1 - e] && nl[e] > rr[e] * f && rr[1 - e] > 0.0) nl[1 - e] = std::min(nl[1 - e], std::max(0.0, avail - nl[e]));
+        for (int e = 0; e < 2; ++e)
+            if (rr[e] > 0.0 && nl[e] != rr[e] * f) {
+                fe[e] = nl[e] / rr[e];
+                if (viol[e]) p.relax_fixes.push_back({p.way_id, 'B', static_cast<std::int8_t>(e), damp[e], rr[e] * f, nl[e], sl[e] * rr[e] * f / nl[e]});
+            }
+    }
+    const auto scale = [&](ProfilePart& q) { scale_by(q, fe); };
     for (auto& q : p.offset) scale(q);
     for (auto& w : p.width) for (auto& q : w) scale(q);
-    p.scale_start *= f; p.scale_end *= f;
+    p.scale_start *= fe[0]; p.scale_end *= fe[1];
     return true;
 }
 
@@ -2467,6 +2591,7 @@ struct LaneProfileSolver::Impl {
             WayProfile p;
             p.way_id = w;
             p.length_m = d.length;
+            p.relax_limit = d.cls ? rules.shift_max_m_per_m(d.cls->highway) : 0.0;
             p.free = *d.xs;
             p.width.resize(d.xs->bands.size());
             pr.emplace(w, std::move(p));
@@ -2717,7 +2842,11 @@ struct LaneProfileSolver::Impl {
             for (const auto& e : graph(n).ends) decay_way(e.way_id);
         // ROADS rulings Q3 / Q3b: the length budget again, now with the rule-3 data stretches placed (ways never read as a primary)
         continue_ramps(is_frozen);
-        for (auto& [w, p] : pr) if (!is_frozen(w)) length_fail = !rule4(p) || length_fail;
+        for (auto& [w, p] : pr)
+            if (!is_frozen(w)) {
+                for (const auto& ss : cp.stretches) if (ss.way_id == w) p.i4_exempt.emplace_back(ss.s_lo, ss.s_hi);   // ROADS item 16: the check's `inside`
+                length_fail = !rule4(p) || length_fail;
+            }
         // ROADS item 14: a rule-3 decay landing (ramp-out part, data_m < 0) that rule 4 squeezed so its peak slope 2 d / room passes the way's
         // class limit has its shift reduced to d_fit = shift_max_m_per_m x room / 2 (rate = the limit exactly). Parts that fit are untouched
         // (bit-identical); parts inside a shared-overlap stretch (a different I4 measure) and data-stretch landings are not capped.
@@ -2743,6 +2872,7 @@ struct LaneProfileSolver::Impl {
                 for (auto& kn : pt.f.knots) { kn.v_m *= k; kn.d_m *= k; }
             }
         }
+        for (const auto& [w, p] : pr) cp.relax_fixes.insert(cp.relax_fixes.end(), p.relax_fixes.begin(), p.relax_fixes.end());   // ROADS item 16
         for (const auto& [w, p] : pr)   // ROADS item 15: the corners the last-resort corner pass accepted (census only)
             if (const auto& wd = way(w); wd.ref)
                 for (const auto& rc : wd.ref->relaxed_corners) cp.relaxed_corners.push_back({w, rc.x_m, rc.y_m, rc.turn_deg, rc.deviation_m});
@@ -3231,9 +3361,8 @@ struct LaneProfileSolver::Impl {
                         }
                 }
             }
-            for (const auto& part : p.offset)
-                for (std::size_t k = 1; k < part.f.knots.size(); ++k) probe((part.f.knots[k - 1].s_m + part.f.knots[k].s_m) / 2.0);
-            for (double st = 0.0; st <= p.length_m; st += 1.0) probe(st);
+            for (const auto& part : p.offset) i4_part_stations(part, probe);
+            i4_metre_stations(p.length_m, probe);
             for (auto& ss : cp.stretches)
                 if (ss.way_id == p.way_id)
                     for (double st = std::ceil(ss.s_lo); st <= ss.s_hi; st += 1.0)
@@ -3249,7 +3378,7 @@ struct LaneProfileSolver::Impl {
                 tag4 = part.rule == ProfileRule::Secondary ? (kn.size() >= 2 && m4s >= std::min(kn[kn.size() - 2].s_m, kn.back().s_m) && m4s <= std::max(kn[kn.size() - 2].s_m, kn.back().s_m) ? 4 : 3) : 2;
             }
             // ROADS ruling K1: I4 (i) against the hard limit of the way's class group, not the design rate
-            wr.note(3, rules.shift_max_m_per_m(d.cls ? d.cls->highway : std::string()) - m4, p.way_id, m4s, tag4);
+            wr.note(3, i4_slope_margin(rules.shift_max_m_per_m(d.cls ? d.cls->highway : std::string()), m4), p.way_id, m4s, tag4);
         }
         for (const auto& ss : cp.stretches) {
             const double m = rules.max_shared_shift_per_m - ss.max_shear;

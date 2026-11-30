@@ -193,6 +193,15 @@ struct WayProfile {
     std::vector<ProfilePart> offset;   // c(s) = sum, metres, positive left of the reference
     std::vector<std::vector<ProfilePart>> width;   // per band: width delta (m) = sum
     double scale_start = 1, scale_end = 1;         // rule 4: the factor the end's Relax parts were scaled by
+    double relax_limit = 0;                        // ROADS item 16: the class shift_max_m_per_m for this way (0: unknown)
+    // ROADS item 16: a rule-2 relax part rule 4 compressed past relax_limit and was repaired (V-B: lengthened to the limit; V-C: merged into
+    // the other end's landing). Not serialized. len_*_m: the part's length before / after; slope_after: its served peak slope (V-C: 0).
+    struct RelaxFix { std::int64_t way_id = 0; char variant = 'B'; std::int8_t end = 0; double d_m = 0, len_before_m = 0, len_after_m = 0, slope_after = 0; };
+    struct RelaxFixes : std::vector<RelaxFix> { bool operator==(const RelaxFixes&) const noexcept { return true; } };   // a census record: never part of a profile's identity
+    RelaxFixes relax_fixes;
+    // ROADS item 16: the way's shared-overlap stretches [s_lo, s_hi] where the I4 (i) check does not apply (set before the final length budget; empty before).
+    struct Exempt : std::vector<std::pair<double, double>> { bool operator==(const Exempt&) const noexcept { return true; } };
+    Exempt i4_exempt;
     double offset_m(double s) const noexcept;
     double offset_slope(double s) const noexcept;
     double band_width_m(std::size_t band, double s) const noexcept;
@@ -342,6 +351,8 @@ struct ComponentProfile {
     // listed by the census as the residual class "capped landing". Not serialized. gap_m = d - d_fit, the primary-side edge mismatch left at the node.
     struct CappedLanding { std::int64_t way_id = 0, node_id = 0; std::int8_t end = 0; double d_m = 0, d_fit_m = 0, gap_m = 0, room_m = 0; };
     std::vector<CappedLanding> capped_landings;
+    // ROADS item 16: the repaired rule-2 relax parts of this component's ways (census RLXF rows). Not serialized.
+    std::vector<WayProfile::RelaxFix> relax_fixes;
     // ROADS item 15: corners the last-resort corner pass (corner_corridor_last_resort_m) accepted on this component's ways; listed by the census (RELC rows). Not serialized.
     struct RelaxedCorner { std::int64_t way_id = 0; double x_m = 0, y_m = 0, turn_deg = 0, deviation_m = 0; };
     std::vector<RelaxedCorner> relaxed_corners;

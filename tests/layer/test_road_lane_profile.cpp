@@ -1600,7 +1600,9 @@ TEST_CASE("Z2 lane profile: rule 3's data ignores the secondary's far compressib
     CAPTURE(n2->junction, far_ramp, scale, r.margin[0], r.worst_tag[0], r.worst_s[0], r.margin[4], r.worst_tag[4], r.worst_s[4],
             r.margin[3], profile_fallback_name(cp->fallback));
     CHECK_FALSE(n2->junction);
-    CHECK(far_ramp);
+    // ROADS item 16: the far ramp (0.22 m of room, I4 (i) slope 7.9 outside the shared stretch) is folded into the node-2 landing by V-C
+    // (relax_fixes), no longer a part of its own; before item 16 it stayed and the component fell back on I4
+    CHECK((far_ramp || (cp->relax_fixes.size() == 1 && cp->relax_fixes[0].variant == 'C')));
     CHECK(scale < 1.0);
     REQUIRE(r.measured[0]);
     REQUIRE(r.measured[4]);
@@ -2335,4 +2337,74 @@ TEST_CASE("I14 lane profile: a short secondary landing is capped to the class sh
     REQUIRE(l);
     CHECK(l->cp.capped_landings.empty());
     CHECK(l->cp.fallback == ProfileFallback::None);
+}
+
+// ROADS item 16 (2026-11-30): a rule-2 relax part that rule 4 compressed past the way's I4 (i) limit is repaired where the way has the room:
+// V-B lengthens it to the length at which it sits at the limit (the other end gives up what it does not need), V-C drops it and adds its
+// value to the other end's rule-3 landing when the room beyond that landing is shorter than the part needs. Both judge by the I4 check's own
+// expression (i4_slope_margin); a part within the limit is untouched and keeps today's uniform factor bit for bit.
+// Fixtures: trunk ways of 3 / 2 / 4 lanes (a 0.875 m shift at each lane-count change), the middle way 10 m long.
+// Sabotage (acting on every relax part, `viol = rr > 1e-9`): the passing-today case below gets a repair record / a changed factor.
+namespace {
+RoadGraph relax_chain(int la, int lb, int lc, int mid_len) {
+    return graph_of({{1, {-200, 0}}, {2, {0, 0}}, {3, {mid_len, 0}}, {4, {mid_len + 200, 0}}},
+                    {way(11, {1, 2}, oneway(la)), way(10, {2, 3}, oneway(lb)), way(12, {3, 4}, oneway(lc))});
+}
+}  // namespace
+
+TEST_CASE("I16 lane profile: V-B gives a violating relax part its room, the other end only what it needs (ROADS item 16)", "[layer][lane_profile][roads]") {
+    const double lim = builtin_lane_profile_rules_de().shift_max_m_per_m("trunk");
+    // one violating end (3 -> 2 lanes, the 2 -> 4 end passes): the part grows from 5 m to the length at the limit and the component solves
+    const auto s = solve_with(relax_chain(3, 2, 4, 10), 10);
+    REQUIRE(s);
+    INFO("fallback " << profile_fallback_name(s->cp.fallback));
+    REQUIRE(s->cp.relax_fixes.size() == 1);
+    const auto& f = s->cp.relax_fixes[0];
+    CHECK(f.variant == 'B');
+    CHECK(f.way_id == 10);
+    CHECK(f.end == 0);
+    CHECK(std::abs(f.d_m - 0.875) < 1e-9);
+    CHECK(f.len_after_m > f.len_before_m);
+    CHECK(f.slope_after <= lim);
+    CHECK(s->cp.fallback == ProfileFallback::None);
+    // both ends violating: the half share each cannot reach the limit, nothing is repaired and the component still falls back on I4
+    const auto h = solve_with(relax_chain(3, 2, 1, 10), 10);
+    REQUIRE(h);
+    CHECK(h->cp.relax_fixes.empty());
+    CHECK(h->cp.fallback == ProfileFallback::I4);
+}
+
+TEST_CASE("I16 lane profile: V-C folds a squeezed relax part into the other end's landing (ROADS item 16)", "[layer][lane_profile][roads]") {
+    // a 10 m trunk_link (2 lanes) leaves a 2-lane trunk at node 2 (its rule-3 landing) and meets a 3-lane way at node 4: the relax part
+    // at node 4 has no room beyond the landing's data stretch, so it is dropped and its value joins the landing
+    const double ang = 0.70;
+    const int M = 10;
+    const auto g = graph_of({{1, {-400, 0}}, {2, {0, 0}}, {3, {600, 0}}, {4, {static_cast<int>(std::lround(M * std::cos(ang))), -static_cast<int>(std::lround(M * std::sin(ang)))}},
+                             {5, {static_cast<int>(std::lround((M + 200) * std::cos(ang))), -static_cast<int>(std::lround((M + 200) * std::sin(ang)))}}},
+        {way(11, {1, 2}, oneway(2)), way(10, {2, 3}, oneway(2)), way(12, {2, 4}, oneway(2, "trunk_link")), way(13, {4, 5}, oneway(3, "trunk_link"))});
+    const auto s = solve_with(g, 12);
+    REQUIRE(s);
+    INFO("fallback " << profile_fallback_name(s->cp.fallback));
+    REQUIRE(s->cp.relax_fixes.size() == 1);
+    const auto& f = s->cp.relax_fixes[0];
+    CHECK(f.variant == 'C');
+    CHECK(f.way_id == 12);
+    CHECK(f.end == 1);
+    CHECK(f.len_after_m == 0.0);
+    CHECK(s->cp.fallback == ProfileFallback::None);
+}
+
+TEST_CASE("I16 lane profile: a relax part within the limit is untouched and keeps the uniform factor (ROADS item 16)", "[layer][lane_profile][roads]") {
+    const auto s = solve_with(relax_chain(3, 2, 4, 16), 10);   // today's way: both parts squeezed to 16 / 60, still inside the limit
+    REQUIRE(s);
+    CHECK(s->cp.relax_fixes.empty());
+    CHECK(s->cp.fallback == ProfileFallback::None);
+    bool seen = false;
+    for (const auto& w : s->cp.ways)
+        if (w.way_id == 10) {
+            seen = true;
+            CHECK(w.scale_start == w.scale_end);
+            CHECK(std::abs(w.scale_start - 16.0 / 60.0) < 1e-15);
+        }
+    CHECK(seen);
 }
