@@ -999,6 +999,28 @@ Evolution of the entry, not a new product:
   that pass today (none of the 45 / 39 newly solved components has a negative band width; all have I6 folds, counted, not failed, ROADS R-1; 1358 of 14141 home components have folds today). D = 1.40 m would solve 26 / 6 more components at up to 1.36 m off the line: a data
   change for after the test drive. Tests I15 (three cases, recorded sabotage: relaxation inside `rounded()` at the first attempt fails the
   "passing corner stays identical" scan).
+  Amendment H (ROADS ruling 2026-11-30, item 16; rule-2 relax parts squeezed past the I4 (i) limit): rule 4 scales every end's rule-2 relax
+  part by one factor f = avail / (r0 + r1); a short way whose two ends each claim more than half of it got a relax part whose peak slope
+  2 d / len passed `shift_max_m_per_m` (I4 (i), tag 2) although the way had room the other end did not need (pattern B), or whose room
+  beyond the other end's rule-3 landing was shorter than the part (pattern C). Now, in `apply_length_budget`, only for a part the I4 (i) test
+  itself calls violating (`i4_slope_margin(limit, slope) < 0` on the stations the check samples - one shared helper pair
+  `i4_part_stations` / `i4_metre_stations`, not a second comparison): V-B gives the part the length at which it sits at the limit
+  (a hair over, so rounding does not put it above), taken from the room the other end does not need (that end shrinks to its own need:
+  an offset part to its length at the limit, a width relax part to 2 d / limit, any other part keeps its length); two violating ends
+  share the room in proportion to their needs. V-C, where the room beyond the other end's data stretch (L - data_o - data_e) is shorter
+  than that length and the other end has a rule-3 landing, drops the relax part and adds its end value to the nearest knot of the
+  landing with the largest blocking extent (the ramp absorbs it), then reruns the budget. A part within the limit is untouched
+  (uniform factor, bit for bit); no data key. Records: `WayProfile::relax_fixes` -> `ComponentProfile::relax_fixes` (not serialized, not
+  part of a profile's identity) and census rows `RLXF comp way variant end d_mm len_before_mm len_after_mm slope_after` plus `RLXFTOT`.
+  Measured (home / Hessen sub-box): newly solved 3 / 5 components (home 507110, 36140661, 507009; Hessen also 519459 and 480748;
+  7.1 km on the Hessen set), 611939 changes class shear -> I1 (m4 -15.9 -> -0.02), 519577 / 630739259 / 1524605973 / 132498124 /
+  256574851 improve their I4 / I1 / I2 margin without leaving their class; nothing solved before changes, nothing newly falls back,
+  every other PC / PW / PS row identical. Residual: B 256574851 and 132498124 (the other end's width / relax claim leaves too little
+  room), S2 611939 (now I1), 561830, 563665 (rule-3 landings, shear), pattern A (parked), D / S1 / S4 / E and the tag-4 landings.
+  I4 (ii) note: a facing-edge rate slightly above `max_shift_per_m` (519459: PS column 0.168 against 0.167, unchanged from before this
+  change) is not an overshoot: the bound of a pair is max(`max_shift_per_m`, the free gap's own rate over the same pair) (ruling L2);
+  the census PS column prints the raw rate. Tests I16 (three cases, recorded sabotage: acting on every relax part, `viol = rr > 1e-9`,
+  fails the passing-today case).
 - **R5 D3 step 3 (the other tile consumers):** furniture (`furniture_lane_groups` takes the record; crossing / signal edges;
   the decode-time line-span check reads the decoded record), signal plans, the road envelope and the terrain carve pass
   `lane_record_of`. The carve's merged tile copies each chosen entry's record (a way's record is the same in every tile, E7).
