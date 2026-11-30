@@ -608,6 +608,19 @@ int run_profiles(TileStore& store, const char* scope, const TileKey& k0, const T
             }
             std::printf("CAPLTOT capped_landings %zu components %zu gap_mm_max %.0f gap_mm_mean %.0f\n", n_cap, n_comp, gap_max * 1000.0, n_cap ? gap_sum * 1000.0 / static_cast<double>(n_cap) : 0.0);
         }
+        {   // ROADS item 15: corners accepted by the last-resort corner pass (corner_corridor_last_resort_m)
+            // RELC comp way x_m y_m turn_deg deviation_m ; one row each, then the totals line
+            std::size_t n_cor = 0, n_comp = 0; double dev_max = 0; std::vector<double> devs; std::set<long long> ways;
+            for (std::size_t i = 0; i < mp.profiles.size(); ++i) {
+                if (!mp.profiles[i].relaxed_corners.empty()) ++n_comp;
+                for (const auto& rc : mp.profiles[i].relaxed_corners) {
+                    std::printf("RELC %lld %lld %.2f %.2f %.1f %.3f\n", static_cast<long long>(mp.components[i].id), static_cast<long long>(rc.way_id), rc.x_m, rc.y_m, rc.turn_deg, rc.deviation_m);
+                    ++n_cor; dev_max = std::max(dev_max, rc.deviation_m); devs.push_back(rc.deviation_m); ways.insert(static_cast<long long>(rc.way_id));
+                }
+            }
+            std::sort(devs.begin(), devs.end());
+            std::printf("RELCTOT corners %zu ways %zu components %zu deviation_m_median %.3f deviation_m_max %.3f\n", n_cor, ways.size(), n_comp, devs.empty() ? 0.0 : devs[devs.size() / 2], dev_max);
+        }
         for (std::size_t i = 0; i < mp.components.size(); ++i)
             if (mp.merge_round[i] > 0) {
                 std::printf("MRC %lld round %d ways %zu extent %.1f fallback %s nodes", static_cast<long long>(mp.components[i].id), mp.merge_round[i],

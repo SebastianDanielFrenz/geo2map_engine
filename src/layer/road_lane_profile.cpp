@@ -99,7 +99,7 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
     if (!rd.keys(*p, "profile", {"max_shift_per_m", "min_lane_mm", "max_lane_mm", "overlap_tol_mm", "continuity_tol_mm", "max_knots",
                                     "max_shared_shift_per_m", "shared_knot_min_step_m", "shared_fit_tol_mm",
                                     "junction_open_rate", "max_merge_rounds", "order_converge_m", "order_max_sweeps",
-                                    "shift_max_m_per_m", "frame_corridor_m", "join_floor_break_deg",
+                                    "shift_max_m_per_m", "frame_corridor_m", "join_floor_break_deg", "corner_corridor_last_resort_m",
                                     "landing_target_tol_mm", "landing_residual_list_mm", "split_shifted_edge_max_mm",
                                     "landing_node_heading_tol_deg", "landing_arc_floor_radius_m", "landing_arc_dev_mm_per_deg",
                                     "landing_arc_dev_max_mm", "landing_arc_lengthen_below_t_m",
@@ -139,6 +139,7 @@ Result<LaneProfileRules> load_lane_profile_rules(std::span<const std::byte> byte
             return fail();
     }
     if (r.min_lane_mm > r.max_lane_mm) { rd.fail("profile: min_lane_mm <= max_lane_mm required"); return fail(); }
+    if (p->contains("corner_corridor_last_resort_m") && !real_entry(rd, *p, "corner_corridor_last_resort_m", 0.0, 3.0, r.corner_corridor_last_resort_m)) return fail();   // ROADS item 15, optional: absent = 0 = off
     if (!shift_max_entry(rd, *p, r)) return fail();
     r.content_sha256 = Sha256::of(bytes);
     return r;
@@ -151,6 +152,7 @@ ReferenceFitLimits lane_profile_fit_limits(const RoadRules& rules, const LanePro
     served.smooth_interior_junctions = true;   // ROADS ruling AA1: the lane-profile frame has no corner at a way's interior junctions
     served.hard_corridor_m = profile.frame_corridor_m;   // ROADS ruling X3t: the frame stays within this of the OSM line
     served.join_floor_break_deg = profile.join_floor_break_deg;   // ROADS ruling 2026-11-25: small join breaks stay, no floor arc
+    served.corner_last_resort_m = profile.corner_corridor_last_resort_m;   // ROADS item 15: last-resort corner relaxation, 0 = off
     return served;
 }
 const LaneProfileRules& builtin_lane_profile_rules_de() {
@@ -2741,6 +2743,9 @@ struct LaneProfileSolver::Impl {
                 for (auto& kn : pt.f.knots) { kn.v_m *= k; kn.d_m *= k; }
             }
         }
+        for (const auto& [w, p] : pr)   // ROADS item 15: the corners the last-resort corner pass accepted (census only)
+            if (const auto& wd = way(w); wd.ref)
+                for (const auto& rc : wd.ref->relaxed_corners) cp.relaxed_corners.push_back({w, rc.x_m, rc.y_m, rc.turn_deg, rc.deviation_m});
         // census: parts changed after rule 3 read them (the last read of a part decides)
         {
             std::map<std::tuple<std::int64_t, std::int64_t, std::size_t>, const KnotFunction*> last;

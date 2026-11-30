@@ -59,6 +59,7 @@ struct LaneProfileRules {
     std::int32_t order_max_sweeps = 0;
     double frame_corridor_m = 0;         // ROADS ruling X3t: the hard corridor of the lane-profile frame (ReferenceFitLimits::hard_corridor_m)
     double join_floor_break_deg = 0;     // ROADS ruling 2026-11-25: ReferenceFitLimits::join_floor_break_deg
+    double corner_corridor_last_resort_m = 0;   // ROADS item 15: ReferenceFitLimits::corner_last_resort_m (key optional, absent = 0 = today)
     // ROADS landing-shape ruling 2026-11-25, census gates only (nothing built reads them): g1 |built rule-3 centre - per-station
     // lane-linked target| over [0, d_last'], and g3 the residual to the way's own reference at d_last' above which a landing is listed
     std::int32_t landing_target_tol_mm = 0;
@@ -341,6 +342,9 @@ struct ComponentProfile {
     // listed by the census as the residual class "capped landing". Not serialized. gap_m = d - d_fit, the primary-side edge mismatch left at the node.
     struct CappedLanding { std::int64_t way_id = 0, node_id = 0; std::int8_t end = 0; double d_m = 0, d_fit_m = 0, gap_m = 0, room_m = 0; };
     std::vector<CappedLanding> capped_landings;
+    // ROADS item 15: corners the last-resort corner pass (corner_corridor_last_resort_m) accepted on this component's ways; listed by the census (RELC rows). Not serialized.
+    struct RelaxedCorner { std::int64_t way_id = 0; double x_m = 0, y_m = 0, turn_deg = 0, deviation_m = 0; };
+    std::vector<RelaxedCorner> relaxed_corners;
     // one per live interval rule 3 placed, ascending (node, secondary way)
     struct IntervalNote {
         std::int64_t node_id = 0, secondary_way = 0;

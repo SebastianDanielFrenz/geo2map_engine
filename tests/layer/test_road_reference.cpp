@@ -3,6 +3,7 @@
 #include "g2m/layer/road_rules.h"
 #include "g2m/core/hash.h"
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -351,5 +352,77 @@ TEST_CASE("Frame join headings: a small join break below the class radius is kep
                 }
             }
         }
+    }
+}
+// ROADS item 15 (corner_corridor_last_resort_m): a corner the 1 m fillet cannot cut inside the corridor (R(1/cos(turn/2)-1) > 0.5 m,
+// i.e. a turn over 96.4 deg) is accepted by ONE last pass, after smoothing, radius halving and the chord relaxation all failed, when its
+// fillet deviation is at most the key (0.75 m: turns up to 110.3 deg at R 1 m). Key 0 = today. An
+// overlapping-corner way is not relaxed.
+// Recorded sabotages (2026-11-30): the relaxation applied inside rounded() at the first attempt (also at the class radius) -> the
+// "passing stays identical" scan fails at the first angle whose halving chain stops one step later (fitted radius moves).
+namespace {
+geom::PointMm corner_end(double turn_deg, double leg_m) {   // the second leg of a corner of the given turn, first leg 20 m east
+    const double t = turn_deg * 3.14159265358979323846 / 180.0;
+    return {static_cast<std::int64_t>(std::llround(20000 + leg_m * 1000.0 * std::cos(t))), static_cast<std::int64_t>(std::llround(leg_m * 1000.0 * std::sin(t)))};
+}
+ReferenceFitLimits frame_with_key(double key) { auto l = frame_limits(); l.corner_last_resort_m = key; return l; }
+}
+TEST_CASE("I15 corner last resort: a ~100 deg corner fails with the key at 0 and solves at 0.75", "[layer][road_reference][lane_profile]") {
+    REQUIRE(builtin_lane_profile_rules_de().corner_corridor_last_resort_m == 0.75);
+    REQUIRE(frame_limits().corner_last_resort_m == 0.75);
+    const auto g = graph({{0, 0}, {20000, 0}, corner_end(100.0, 20.0)});
+    const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+    const auto off = b->fit(10, frame_with_key(0.0));
+    REQUIRE_FALSE(off);
+    CHECK(off.error().message == "road reference: rounded corner corridor");   // today's rejection, byte for byte
+    const auto on = b->fit(10, frame_with_key(0.75)); REQUIRE(on);
+    REQUIRE(on->relaxed_corners.size() == 1);
+    const auto& rc = on->relaxed_corners[0];
+    CHECK(rc.turn_deg == Catch::Approx(100.0).margin(0.01));
+    CHECK(rc.deviation_m == Catch::Approx(1.0 / std::cos(50.0 * 3.14159265358979323846 / 180.0) - 1.0).margin(1e-6));
+    CHECK(rc.deviation_m > 0.5); CHECK(rc.deviation_m <= 0.75);
+    CHECK(on->fitted_min_radius_m == 1.0);   // R stays 1.00 m
+    CHECK(rc.x_m == Catch::Approx(20.0).margin(1e-6)); CHECK(rc.y_m == Catch::Approx(0.0).margin(1e-6));
+    // a corner needing more than the key is still rejected (hairpin-ish 125 deg: 1.17 m), and a hairpin never fits
+    for (const double turn : {125.0, 170.0}) {
+        const auto gw = graph({{0, 0}, {20000, 0}, corner_end(turn, 20.0)});
+        const auto bw = RoadReferenceBuilder::make(gw); REQUIRE(bw);
+        const auto r = bw->fit(10, frame_with_key(0.75));
+        INFO(turn); REQUIRE_FALSE(r);
+        CHECK(r.error().message == "road reference: rounded corner corridor");
+    }
+}
+TEST_CASE("I15 corner last resort: a corner that passes today stays identical (the relaxation is the last resort)", "[layer][road_reference][lane_profile]") {
+    int rescued_by_halving = 0, scanned = 0;
+    for (double turn = 40.0; turn <= 96.0; turn += 1.0) {
+        const auto g = graph({{0, 0}, {20000, 0}, corner_end(turn, 20.0)});
+        const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+        const auto off = b->fit(10, frame_with_key(0.0)), on = b->fit(10, frame_with_key(0.75));
+        INFO(turn);
+        REQUIRE(static_cast<bool>(off) == static_cast<bool>(on));
+        if (!off) continue;
+        ++scanned;
+        CHECK(on->relaxed_corners.empty());
+        CHECK(on->fitted_min_radius_m == off->fitted_min_radius_m);
+        CHECK(on->curvature_exception == off->curvature_exception);
+        REQUIRE(on->segments.size() == off->segments.size());
+        CHECK(on->length_m == off->length_m);
+        for (std::size_t i = 0; i < on->segments.size(); ++i) {
+            CHECK(on->segments[i].curve.length == off->segments[i].curve.length);
+            CHECK(on->segments[i].curve.curvature0 == off->segments[i].curve.curvature0);
+        }
+        if (off->curvature_exception) ++rescued_by_halving;
+    }
+    CHECK(scanned >= 50);
+    CHECK(rescued_by_halving >= 5);   // the scan covers corners that today's radius halving rescues - the ones a first-attempt relaxation would change
+}
+TEST_CASE("I15 corner last resort: overlapping rounded corners are not relaxed", "[layer][road_reference][lane_profile]") {
+    // two 35 deg corners on a 0.065 m middle leg: the trims overlap at every radius, the deviation allowance does not matter
+    const auto g = graph({{0, 0}, {20000, 0}, {20053, 37}, {20053 + 6840, 37 + 18794}});
+    const auto b = RoadReferenceBuilder::make(g); REQUIRE(b);
+    for (const double key : {0.0, 0.75}) {
+        const auto r = b->fit(10, frame_with_key(key));
+        INFO(key); REQUIRE_FALSE(r);
+        CHECK(r.error().message == "road reference: overlapping rounded corners");
     }
 }

@@ -33,6 +33,10 @@ struct RoadReferenceLine {
     JoinEnd join_end[2];
     double requested_min_radius_m = 0;
     double fitted_min_radius_m = 0; // certified bound, not a measured radius
+    // ROADS item 15: corners the last-resort pass (ReferenceFitLimits::corner_last_resort_m) accepted past the corridor: position (m), turn, and
+    // the deviation R (1 / cos(turn / 2) - 1) of the 1 m fillet from the OSM vertex. Empty on every fit that passes without it. Not serialized.
+    struct RelaxedCorner { double x_m = 0, y_m = 0, turn_deg = 0, deviation_m = 0; };
+    std::vector<RelaxedCorner> relaxed_corners;
     Result<geom::CurvePose> at(double station) const;
 };
 struct ReferenceFitLimits {
@@ -70,6 +74,12 @@ struct ReferenceFitLimits {
     // against the join heading) is kept instead (RoadReferenceLine::join_small_breaks_kept), a larger one takes the transition
     // down to the 1 m floor. Set by the lane profile only.
     double join_floor_break_deg = 0;
+    // ROADS item 15 (data: corner_corridor_last_resort_m): when every rescue of a stretch (vertex smoothing, class-radius halving down to 1 m, chord-bound
+    // relaxation) has failed on "rounded corner corridor", one more fit at the 1 m floor radius accepts a corner whose fillet deviation
+    // R (1 / cos(turn / 2) - 1) is at most this. Zero = off (bit-identical). "Overlapping rounded corners" is not relaxed. Set by the lane profile only.
+    double corner_last_resort_m = 0;
+    // Internal to the builder: true only during that last pass. Callers leave it false.
+    bool corner_last_resort_pass = false;
 };
 struct RoadStretch { std::uint32_t start_ref = 0, end_ref = 0; };
 // The single other way at a degree-two stretch end (a way join), as seen in the
