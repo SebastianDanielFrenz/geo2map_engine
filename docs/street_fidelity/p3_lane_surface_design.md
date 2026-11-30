@@ -980,6 +980,25 @@ Evolution of the entry, not a new product:
   is a joint with a further way that keeps the full shift, the joint steps by the gap and I2 reports it (3 Hessen components, I4 -> I2).
   Not covered, still residual: landings that are data-stretch parts (stacked landings at one end, 7 ways) and ramp-outs on frozen ways.
   Test I14 (recorded sabotage SA62).
+  Amendment G (ROADS ruling 2026-11-30, item 15; corner last resort): a way whose reference fit failed on "road reference: rounded corner
+  corridor" put its component on the geometry fallback (77 home, 54 Hessen components: field/forest track and service-road right-angle
+  to near-hairpin corners at an interior vertex). Now, only after EVERY rescue of the stretch has failed (vertex smoothing, class-radius
+  halving down to 1 m, chord-bound relaxation), `RoadReferenceBuilder::fit_stretch` runs one more fit at the 1 m floor radius with
+  `ReferenceFitLimits::corner_last_resort_m` (data key `corner_corridor_last_resort_m`, profile block of `de_lane_graph.json`, [AS],
+  0.75 m shipped, optional: absent or 0 = today's behaviour bit for bit) as the largest fillet deviation R(1 / cos(turn / 2) - 1) a
+  corner may have; at R 1.00 m that is a turn up to 110.3 deg. The radius stays 1.00 m (a smaller one folds the inner edge). A fit that
+  passes today never reaches the pass, so it is bit-identical; "overlapping rounded corners" (trims longer than the segment) and a
+  hairpin (a turn within 1e-6 rad of 180 deg) are not relaxed. The decision lives inside the shared builder entry both the lane-profile solver
+  and the tile deriver call with the same `lane_profile_fit_limits`, so one way gives one answer in both (stateless, no per-way flag
+  or id list in the plan; a relaxed fit only in the solver made the deriver's tiles fail with status 500 in the experiment). Accepted corners
+  are listed in `RoadReferenceLine::relaxed_corners` -> `ComponentProfile::relaxed_corners` (not serialized) and the census rows
+  `RELC comp way x y turn_deg deviation_m` plus `RELCTOT`. Measured (home / Hessen sub-box): 46 / 41 corners on 40 / 35 ways, median deviation
+  0.57 / 0.55 m, max 0.748 m (today's limit at the 1 m fillet is the 0.5 m frame corridor); 45 / 39 geometry components solve
+  (class none, no other fallback), residual 33 / 15 components still geometry (corners needing more than 0.75 m, or overlapping
+  corners); the built surface shows no negative band width at an accepted corner and inner-edge folds like at the corners
+  that pass today (none of the 45 / 39 newly solved components has a negative band width; all have I6 folds, counted, not failed, ROADS R-1; 1358 of 14141 home components have folds today). D = 1.40 m would solve 26 / 6 more components at up to 1.36 m off the line: a data
+  change for after the test drive. Tests I15 (three cases, recorded sabotage: relaxation inside `rounded()` at the first attempt fails the
+  "passing corner stays identical" scan).
 - **R5 D3 step 3 (the other tile consumers):** furniture (`furniture_lane_groups` takes the record; crossing / signal edges;
   the decode-time line-span check reads the decoded record), signal plans, the road envelope and the terrain carve pass
   `lane_record_of`. The carve's merged tile copies each chosen entry's record (a way's record is the same in every tile, E7).

@@ -102,6 +102,7 @@ Result<RoadReferenceLine> fit_geometry(const std::vector<Knot>& knots, bool clos
     const auto rounded = [&]() -> Result<RoadReferenceLine> {
         struct Corner { double trim = 0, angle = 0, entry_x = 0, entry_y = 0, exit_x = 0, exit_y = 0, heading = 0; };
         std::vector<Corner> corners(knots.size());
+        std::vector<RoadReferenceLine::RelaxedCorner> relaxed_corners;
         for (std::size_t i = 0; i < knots.size(); ++i) {
             auto& c = corners[i];
             c.entry_x = c.exit_x = knots[i].p.x / 1000.0; c.entry_y = c.exit_y = knots[i].p.y / 1000.0;
@@ -115,13 +116,19 @@ Result<RoadReferenceLine> fit_geometry(const std::vector<Knot>& knots, bool clos
                 incoming.first * outgoing.first + incoming.second * outgoing.second);
             const auto angle = std::fabs(c.angle);
             if (angle < 1e-8) { c.angle = 0; continue; }
-            if (angle >= det::kPi - 1e-6 || radius * (1 / det::cos(angle / 2) - 1) > deviation + 1e-10)
-                return make_error(ErrorCode::LimitExceeded, "road reference: rounded corner corridor");
+            const double fillet_deviation = angle >= det::kPi - 1e-6 ? 0.0 : radius * (1 / det::cos(angle / 2) - 1);
+            if (angle >= det::kPi - 1e-6 || fillet_deviation > deviation + 1e-10) {
+                // ROADS item 15: only the builder's last-resort pass takes a corner past the corridor, up to corner_last_resort_m
+                if (angle >= det::kPi - 1e-6 || !limits.corner_last_resort_pass || fillet_deviation > limits.corner_last_resort_m + 1e-10)
+                    return make_error(ErrorCode::LimitExceeded, "road reference: rounded corner corridor");
+                relaxed_corners.push_back({knots[i].p.x / 1000.0, knots[i].p.y / 1000.0, angle * 180.0 / det::kPi, fillet_deviation});
+            }
             c.trim = radius * det::tan(angle / 2);
             c.entry_x -= incoming.first * c.trim; c.entry_y -= incoming.second * c.trim;
             c.exit_x += outgoing.first * c.trim; c.exit_y += outgoing.second * c.trim;
         }
         RoadReferenceLine result; result.way_id = id; result.coincident_pairs = out.coincident_pairs;
+        result.relaxed_corners = std::move(relaxed_corners);
         // End transitions onto the join headings (hard corridor only).
         struct Transition { double length = 0; std::optional<geom::Clothoid> curve; };
         Transition ends[2];
@@ -432,7 +439,8 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
         !std::isfinite(limits.chord_half_width_factor) || limits.chord_half_width_factor < 0 || limits.chord_half_width_factor > 10 ||
         !std::isfinite(limits.chord_margin_m) || limits.chord_margin_m < 0 || limits.chord_margin_m > 100 ||
         !std::isfinite(limits.hard_corridor_m) || limits.hard_corridor_m < 0 || limits.hard_corridor_m > 100 ||
-        !std::isfinite(limits.join_floor_break_deg) || limits.join_floor_break_deg < 0 || limits.join_floor_break_deg > 90)
+        !std::isfinite(limits.join_floor_break_deg) || limits.join_floor_break_deg < 0 || limits.join_floor_break_deg > 90 ||
+        !std::isfinite(limits.corner_last_resort_m) || limits.corner_last_resort_m < 0 || limits.corner_last_resort_m > 10)
         return make_error(ErrorCode::InvalidArgument, "road reference: fitting limits");
     std::vector<Knot> knots; std::size_t coincident = 0;
     for (std::size_t i = stretch.start_ref; i <= stretch.end_ref; ++i) {
@@ -549,6 +557,20 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit_stretch(std::int64_t id, Roa
         auto unbounded = fit_with(0.0, false);
         if (unbounded) { out = std::move(unbounded); relaxed = true; }
     }
+    // ROADS item 15: the last resort. Only when the whole of the above (smoothing, class-radius halving down to 1 m, chord-bound relaxation) failed on
+    // "rounded corner corridor": one more fit at the 1 m floor radius that accepts a corner whose fillet deviation is at most corner_last_resort_m.
+    // A fit that passes today never reaches it, so it stays bit-identical; "overlapping rounded corners" is not relaxed. Every consumer that fits
+    // the way through this entry (the lane-profile solver and the tile deriver) gets the same answer from the same limits.
+    if (!out && limits.corner_last_resort_m > 0 && out.error().code == ErrorCode::LimitExceeded &&
+        out.error().message == "road reference: rounded corner corridor") {
+        auto pass = limits; pass.corner_last_resort_pass = true;
+        auto last = fit_shape(knots, closed, id, 1.0, tolerance, pass, coincident, joins, chord_bound, hard, false);
+        if (!last && !hard && chord_bound > 0) {
+            last = fit_shape(knots, closed, id, 1.0, tolerance, pass, coincident, joins, 0.0, hard, false);
+            if (last) relaxed = true;
+        }
+        if (last) { fitted_radius = 1.0; out = std::move(last); }
+    }
     if (!out) return out.error();
     out->chord_bound_relaxed = relaxed;
     out->requested_min_radius_m = radius;
@@ -596,6 +618,7 @@ Result<RoadReferenceLine> RoadReferenceBuilder::fit(std::int64_t id, const Refer
         out.chord_bound_relaxed = out.chord_bound_relaxed || part->chord_bound_relaxed;
         out.join_heading_breaks += part->join_heading_breaks;
         out.join_small_breaks_kept += part->join_small_breaks_kept;
+        out.relaxed_corners.insert(out.relaxed_corners.end(), part->relaxed_corners.begin(), part->relaxed_corners.end());
         out.join_end[1] = part->join_end[1];
         out.requested_min_radius_m = part->requested_min_radius_m;
         out.fitted_min_radius_m = out.fitted_min_radius_m == 0 ? part->fitted_min_radius_m :
