@@ -79,7 +79,22 @@ Result<std::optional<std::vector<InputTileRef>>> bridge_dependencies(const RoadG
 constexpr int kRoadClosureMaxRounds = 256;
 template <class Step>
 Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& graph, std::span<const InputTile> inputs,
-    std::span<const InputTileRef> stage_one_context, bool* complete, const Step& step_of, const char* what) {
+    std::span<const InputTileRef> stage_one_context, bool* complete, const Step& step_of, const char* what, RoadClosureMemo* memo = nullptr) {
+    // Memo key (see RoadClosureMemo): the target's body hash, then each merged context tile in merge order.
+    std::string memo_key; bool memo_ok = memo != nullptr;
+    const auto key_part = [&](const InputTile& in) {
+        if (!in.header) { memo_ok = false; return; }
+        memo_key += std::to_string(in.ref.key.level); memo_key += ',';
+        memo_key += std::to_string(in.ref.key.x); memo_key += ','; memo_key += std::to_string(in.ref.key.y); memo_key += ':';
+        memo_key.append(reinterpret_cast<const char*>(in.header->body_hash.data()), in.header->body_hash.size()); memo_key += ';';
+    };
+    if (memo_ok) {
+        memo_key = what; memo_key += '|';
+        const InputTile* self = nullptr;
+        for (const auto& input : inputs) if (input.ref.layer == kRoadGraphLayer && input.ref.key == graph.key) { self = &input; break; }
+        if (!self) memo_ok = false; else key_part(*self);
+        memo_key += '|';
+    }
     std::set<InputTileRef> known(stage_one_context.begin(), stage_one_context.end());
     std::vector<RoadGraphTile> tiles;
     for (const auto& ref : stage_one_context) {
@@ -90,6 +105,7 @@ Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& grap
         if (!found->header) continue;
         auto tile = decode_graph_input(*found); if (!tile) return tile.error();
         tiles.push_back(std::move(*tile));
+        if (memo_ok) key_part(*found);
     }
     // Every ref any round named (ROADS R6 bake, 2026-11-27): a round over a larger context may name fewer tiles than the one before
     // (the surface plan's components change as the context grows), but the server has resolved every tile an earlier round named
@@ -99,11 +115,26 @@ Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& grap
     std::set<InputTileRef> named;
     const auto all_named = [&]() { return std::vector<InputTileRef>(named.begin(), named.end()); };
     for (int round = 0; round < kRoadClosureMaxRounds; ++round) {
-        std::vector<const RoadGraph*> graphs{&graph.graph};
-        for (const auto& tile : tiles) graphs.push_back(&tile.graph);
-        const auto context = merge_road_graphs(graphs); if (!context) return context.error();
-        auto step = step_of(*context); if (!step) return step.error();
-        const auto refs = std::move(*step);
+        std::vector<InputTileRef> refs;
+        bool hit = false;
+        if (memo_ok) {
+            std::lock_guard lock(memo->mu);
+            const auto it = memo->rounds.find(memo_key);
+            if (it != memo->rounds.end()) { refs = it->second.refs; hit = true; ++memo->hits; }
+        }
+        if (!hit) {
+            std::vector<const RoadGraph*> graphs{&graph.graph};
+            for (const auto& tile : tiles) graphs.push_back(&tile.graph);
+            const auto context = merge_road_graphs(graphs); if (!context) return context.error();
+            auto step = step_of(*context); if (!step) return step.error();
+            refs = std::move(*step);
+            if (memo_ok) {
+                std::lock_guard lock(memo->mu);
+                ++memo->misses;
+                if (memo->rounds.size() >= RoadClosureMemo::kMax) memo->rounds.clear();
+                memo->rounds[memo_key] = RoadClosureMemo::Entry{graph.key, refs};
+            }
+        }
         named.insert(refs.begin(), refs.end());
         bool progress = false, missing = false;
         for (const auto& ref : refs) {
@@ -115,6 +146,7 @@ Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& grap
             if (!found->header) continue;
             auto tile = decode_graph_input(*found); if (!tile) return tile.error();
             tiles.push_back(std::move(*tile));
+            if (memo_ok) key_part(*found);
         }
         if (missing) { *complete = false; return all_named(); }
         if (!progress) return all_named();
@@ -122,15 +154,15 @@ Result<std::vector<InputTileRef>> closure_dependencies(const RoadGraphTile& grap
     return dependency_cap_error("roads.geom", "closure rounds", std::string(what) + " closure did not converge");
 }
 Result<std::vector<InputTileRef>> component_dependencies(const RoadGraphTile& graph, geo::UtmZone zone, std::span<const InputTile> inputs,
-    std::span<const InputTileRef> stage_one_context, bool* complete) {
+    std::span<const InputTileRef> stage_one_context, bool* complete, RoadClosureMemo* memo) {
     return closure_dependencies(graph, inputs, stage_one_context, complete,
-        [&](const RoadGraph& context) { return road_component_dependencies(graph.graph, context, zone, &graph.key); }, "tunnel component");
+        [&](const RoadGraph& context) { return road_component_dependencies(graph.graph, context, zone, &graph.key); }, "tunnel component", memo);
 }
 Result<std::vector<InputTileRef>> lane_dependencies(const RoadGraphTile& graph, geo::UtmZone zone, std::span<const InputTile> inputs,
-    std::span<const InputTileRef> stage_context, bool* complete) {
+    std::span<const InputTileRef> stage_context, bool* complete, RoadClosureMemo* memo) {
     return closure_dependencies(graph, inputs, stage_context, complete,
         [&](const RoadGraph& context) { return lane_surface_dependencies(graph.graph, context, zone, builtin_road_rules_de(), {}, &graph.key); },
-        "lane surface");
+        "lane surface", memo);
 }
 // The roads.graph tiles holding every way that crosses a segment of the tile's ways (D57, underpass decks); empty with
 // the rules' underpass block off. Part of stage 1.
@@ -141,7 +173,7 @@ Result<std::vector<InputTileRef>> crossing_dependencies(const RoadGraphTile& gra
 // Stage 1 plus, once the context is resolved, stage 2: sorted and unique. `crossings_out` (optional) receives the
 // crossing tiles (D57), which are part of the set but never of the stretch context.
 Result<std::vector<InputTileRef>> all_dependencies(const RoadGraphTile& graph, geo::UtmZone zone, std::span<const InputTile> inputs,
-    bool lanes, bool* complete = nullptr, std::vector<InputTileRef>* context_out = nullptr, std::vector<InputTileRef>* crossings_out = nullptr) {
+    bool lanes, RoadClosureMemo* memo, bool* complete = nullptr, std::vector<InputTileRef>* context_out = nullptr, std::vector<InputTileRef>* crossings_out = nullptr) {
     std::optional<StageTimer> st;   // stage timers (stage_timer.h): off unless a sink is installed
     st.emplace("deps.stage1");
     auto deps = dependencies(graph, zone); if (!deps) return deps.error();
@@ -155,14 +187,14 @@ Result<std::vector<InputTileRef>> all_dependencies(const RoadGraphTile& graph, g
     st.emplace("deps.tunnel_components");
     if (is_complete && served_road_completion_options().tunnel_design_floor) {   // 7a-2: the tunnel components of the tile
         const auto stage = *deps;
-        const auto components = component_dependencies(graph, zone, inputs, stage, &is_complete); if (!components) return components.error();
+        const auto components = component_dependencies(graph, zone, inputs, stage, &is_complete, memo); if (!components) return components.error();
         deps->insert(deps->end(), components->begin(), components->end());
         std::sort(deps->begin(), deps->end()); deps->erase(std::unique(deps->begin(), deps->end()), deps->end());
     }
     st.emplace("deps.lane_ring");
     if (is_complete && lanes) {   // R5 D2: the lane-surface ring, after the tunnel walk
         const auto stage = *deps;
-        const auto ring = lane_dependencies(graph, zone, inputs, stage, &is_complete); if (!ring) return ring.error();
+        const auto ring = lane_dependencies(graph, zone, inputs, stage, &is_complete, memo); if (!ring) return ring.error();
         deps->insert(deps->end(), ring->begin(), ring->end());
         std::sort(deps->begin(), deps->end()); deps->erase(std::unique(deps->begin(), deps->end()), deps->end());
     }
@@ -258,17 +290,21 @@ Result<std::vector<InputTileRef>> RoadGeomDeriver::additional_inputs_for(const D
     std::optional<StageTimer> st; st.emplace("discover.decode_graph");
     const auto graph = graph_input(request); if (!graph) return graph.error();
     st.reset();
-    return all_dependencies(*graph, request.target.zone, request.inputs, options_.lane_surfaces);
+    return all_dependencies(*graph, request.target.zone, request.inputs, options_.lane_surfaces, memo_.get());
 }
 Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const {
     StageTimer whole("derive");
+    struct MemoRelease {   // the request ends here: drop this target's rounds (a later request recomputes them, keyed the same way)
+        RoadClosureMemo& memo; TileKey target;
+        ~MemoRelease() { std::lock_guard lock(memo.mu); for (auto it = memo.rounds.begin(); it != memo.rounds.end();) it = it->second.target == target ? memo.rounds.erase(it) : std::next(it); }
+    } memo_release{*memo_, request.target};
     std::optional<StageTimer> st;   // stage timers (stage_timer.h): off unless a sink is installed
     st.emplace("derive.decode_graph");
     const auto graph = graph_input(request); if (!graph) return graph.error();
     st.emplace("derive.dependencies");
     bool complete = false;
     std::vector<InputTileRef> context_refs, crossing_refs;
-    auto expected = all_dependencies(*graph, request.target.zone, request.inputs, options_.lane_surfaces, &complete, &context_refs, &crossing_refs);
+    auto expected = all_dependencies(*graph, request.target.zone, request.inputs, options_.lane_surfaces, memo_.get(), &complete, &context_refs, &crossing_refs);
     if (!expected) return expected.error();
     if (!complete) return dependency_cap_error("roads.geom", "discovery stages", "incomplete dependency set");   // served: the stage budget ran out
     expected->push_back({std::string(kRoadGraphLayer), request.target}); std::sort(expected->begin(), expected->end());

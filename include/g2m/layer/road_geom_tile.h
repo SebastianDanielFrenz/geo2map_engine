@@ -5,6 +5,10 @@
 #include "g2m/layer/road_geom_records.h"
 #include "g2m/layer/road_lane_surface.h"
 #include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <optional>
 #include <span>
 namespace g2m {
@@ -316,6 +320,19 @@ std::string road_geom_config_text(const RoadGeomDeriverOptions& options = {});
 // function; returns every ref any round named (a later round may name fewer).
 Result<std::vector<InputTileRef>> road_dependency_closure_for_test(const RoadGraphTile& graph, std::span<const InputTile> inputs,
     std::span<const InputTileRef> stage_context, bool* complete, const std::function<Result<std::vector<InputTileRef>>(const RoadGraph&)>& step);
+// Closure-round memo (ROADS G, 2026-12-01): one round of the tunnel-component walk or the lane ring is a pure function of the
+// merged context graph, and every discovery stage of one request (and the derive itself) repeats the rounds of the stage before
+// it. The memo keys a round's result by the FULL input set of that round: walk kind, the target graph's body hash and the ordered
+// (ref, body hash) of every context graph tile merged into it - so a hit can only ever return what the round would compute.
+// It lives in the deriver, is mutex guarded, holds at most kMax entries (cleared when full) and drops a target's entries when
+// its derive() finishes. Derived bytes and the dependency lists are unchanged; the first request of a tile computes as before.
+struct RoadClosureMemo {
+    static constexpr std::size_t kMax = 2048;
+    struct Entry { TileKey target; std::vector<InputTileRef> refs; };
+    std::mutex mu;
+    std::map<std::string, Entry> rounds;
+    std::uint64_t hits = 0, misses = 0;   // diagnostics, never hashed
+};
 class RoadGeomDeriver final : public IDeriver {
 public:
     explicit RoadGeomDeriver(RoadGeomDeriverOptions options = {}) : desc_(road_geom_desc()), options_(options) {}
@@ -332,5 +349,9 @@ public:
 private:
     LayerDesc desc_;
     RoadGeomDeriverOptions options_;
+    std::shared_ptr<RoadClosureMemo> memo_ = std::make_shared<RoadClosureMemo>();
+public:
+    // Test/diagnostic hook: (hits, misses) of the round memo since construction.
+    std::pair<std::uint64_t, std::uint64_t> memo_counts() const { std::lock_guard lock(memo_->mu); return {memo_->hits, memo_->misses}; }
 };
 }
