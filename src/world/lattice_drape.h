@@ -61,6 +61,14 @@ public:
     // on a deck-deck edge (the plane) and a ground-ground edge (the terrain), which the neighbouring quads share.
     void add_ramp(RoadRibbonTile& mesh, const DrapeVertex& a, const DrapeVertex& b, const DrapeVertex& c, double raise);
 
+    // Ribbon LOD (item M): edges within `band_m` of a line of the global tile grid (multiples of `tile_size_m` in absolute metres) are
+    // judged with `fine_tolerance_m` instead of the plain-drape tolerance, so two neighbouring tiles built at different LOD steps
+    // decide every shared edge alike (see near_tile_grid). Marking drapes (explicit tolerance) are never affected. band_m 0 = off.
+    void set_seam(double fine_tolerance_m, double band_m, double tile_size_m) { seam_fine_ = fine_tolerance_m; seam_band_ = band_m; seam_size_ = tile_size_m; }
+    // True when the axis-aligned box [x0,x1] x [y0,y1] (tile-local metres) reaches within the seam band of a tile grid line. A pure
+    // function of the box (an edge's own two end points) and the global grid: both tiles that share the edge compute the same answer.
+    bool near_tile_grid(double x0, double x1, double y0, double y1) const;
+
     const DrapeStats& stats() const { return stats_; }
 
 private:
@@ -72,6 +80,7 @@ private:
 
     RoadRibbonGround ground_;
     double ox_, oy_, tol_;
+    double seam_fine_ = 0, seam_band_ = 0, seam_size_ = 0;
     // Lattice node heights: a dense window around the tile (NaN: not read yet, +inf: no ground), a map beyond it.
     static constexpr std::int64_t kWindowMargin = 64, kWindowSize = 1024 + 2 * kWindowMargin;
     std::vector<double> window_;

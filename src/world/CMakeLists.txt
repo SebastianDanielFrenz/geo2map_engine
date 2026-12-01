@@ -24,6 +24,7 @@ set(G2M_WORLD_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/road_ribbons.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/road_paint.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/lattice_drape.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/ribbon_lod.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/buildings.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/building_mesh.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/dsm_ground.cpp
@@ -38,6 +39,6 @@ add_library(g2m_world STATIC ${G2M_WORLD_SOURCES})
 target_include_directories(g2m_world PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(g2m_world
   PUBLIC  g2m_client g2m_mesh g2m_phys g2m_server
-  PRIVATE g2m_warnings g2m_options Threads::Threads
+  PRIVATE g2m_dep_json g2m_warnings g2m_options Threads::Threads
 )
 
