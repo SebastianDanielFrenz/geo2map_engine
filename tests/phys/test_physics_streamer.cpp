@@ -768,11 +768,12 @@ TEST_CASE("PhysicsTerrainStreamer: queued-key invariant negative control (gate_m
 // order (StreamerConfig::rank_by_time_to_reach). Each test names the sabotage
 // it is run against (the build edited, the test run, the edit reverted):
 //  - "time-to-reach at rest keeps the distance order": time_to_reach_s returns
-//    (|ex| + |ey|) / floor for a slow point. RESULT: pending.
+//    (|ex| + |ey|) / floor for a slow point. RESULT 2026-12-01: fails (1 of 1
+//    test cases failed); unsabotaged it passes.
 //  - "a swept gate covers the corridor": the sweep loop runs i < n instead of
-//    i <= n (the last square dropped). RESULT: pending.
+//    i <= n (the last square dropped). RESULT 2026-12-01: fails (1 of 1).
 //  - "time-to-reach puts tiles ahead first": ttr_behind_weight forced to 0.
-//    RESULT: pending.
+//    RESULT 2026-12-01: fails (1 of 1).
 
 namespace {
 // Request order of one update() from `points` with `config`: one closed worker,
@@ -881,17 +882,21 @@ TEST_CASE("PhysicsTerrainStreamer: time-to-reach puts tiles ahead first", "[phys
     };
     // Outside the gate square (half-width (3 + 0.5) * 255 m), a key ahead is
     // requested before its mirror key behind - same distance, so the distance
-    // order alone would not decide it.
+    // order alone would not decide it. Gate keys are always requested before the
+    // rest, and the 255 m gate square covers whole 256 m L0 keys asymmetrically
+    // (here the -1024 m column is in the gate, its +1024 m mirror is not), so a
+    // pair is compared only when both keys are in the same group.
     const double half_m = 3.5 * make_grid().tile_size_m();
+    const auto in_gate = [&](std::ptrdiff_t k) { return k < static_cast<std::ptrdiff_t>(gate_size); };
     int pairs = 0;
     for (std::size_t i = 0; i < order.size(); ++i) {
         const double a = along(order[i]);
         if (!(a < -half_m - 128.0)) continue; // a whole L0 tile behind the square
         const std::int32_t mirror_x = order[i].x + static_cast<std::int32_t>(std::lround(-2.0 * a / 256.0));
         const std::ptrdiff_t j = index_of(mirror_x, order[i].y);
-        if (j < 0) continue;
+        if (j < 0 || in_gate(j) != in_gate(static_cast<std::ptrdiff_t>(i))) continue;
         ++pairs;
-        INFO("behind key " << order[i].x << "," << order[i].y << " at " << a << " m");
+        INFO("behind key " << order[i].x << "," << order[i].y << " at " << a << " m, index " << i << ", mirror " << j);
         CHECK(j < static_cast<std::ptrdiff_t>(i));
     }
     CHECK(pairs > 0);
