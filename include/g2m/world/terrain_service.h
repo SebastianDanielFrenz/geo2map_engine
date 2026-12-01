@@ -32,6 +32,7 @@
 #include "g2m/layer/deriver.h"
 #include "g2m/layer/release.h"
 #include "g2m/phys/height_tile_loader.h"
+#include "g2m/server/layer_counters.h"
 #include "g2m/world/products.h"
 #include "g2m/world/ticket.h"
 
@@ -231,6 +232,10 @@ public:
     // folded to coarser ones. Empty for an unknown layer or a level the layer does not have.
     std::vector<TileKey> covered_tiles(std::string_view layer, int level) const;
     ServiceStats stats() const;
+    // Per-layer resolve counters of the in-process server (derived-store hit/miss, derive count and time, put ok/fail),
+    // sorted by layer; empty in remote mode. Poll at a human rate (it allocates), the counters themselves cost a relaxed
+    // atomic add on the resolve path. See g2m/server/server.h LayerCounters.
+    std::vector<LayerCounters> layer_counters() const;
     int worker_count() const;
     bool stopping() const noexcept;
 

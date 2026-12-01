@@ -51,8 +51,10 @@ Result<CarryReport> carry_layers(TileStore& sources, TileStore& derived, const s
     report.old_rid_hex = to_hex(old_manifest.rid);
     report.new_rid_hex = to_hex(target.rid);
     report.dry_run = options.dry_run;
+    // A name must be a valid layer name; an ineligible but valid one is NOT an error here: it is reported below as a skipped
+    // layer ("not carry-eligible"), so a caller can pass any layer list and read the reasons.
     for (const std::string& name : options.carry_layers) {
-        if (std::find(kEligible.begin(), kEligible.end(), name) == kEligible.end() && !is_valid_layer_name(name)) {
+        if (!is_valid_layer_name(name)) {
             return make_error(ErrorCode::InvalidArgument, "carry: invalid layer name '" + name + "'");
         }
     }
@@ -181,7 +183,11 @@ Result<CarryReport> carry_layers(TileStore& sources, TileStore& derived, const s
         report.apply_skipped = applied->skipped_changed + applied->skipped_existing;
     }
     // Persist the target manifest too, so the next change can carry from this scope. Dry runs write nothing.
-    if (!options.dry_run) (void)write_release_manifest_file(derived.config().dir, target);
+    if (!options.dry_run) {
+        if (auto w = write_release_manifest_file(derived.config().dir, target); !w)
+            report.warnings.push_back("the target release manifest was not written (" + w.error().message +
+                                      "): the next carry from this scope cannot verify its config hashes");
+    }
     return report;
 }
 

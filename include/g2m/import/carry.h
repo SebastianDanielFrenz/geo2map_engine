@@ -69,6 +69,9 @@ struct CarryReport {
     // planning and applying).
     std::uint64_t applied = 0;
     std::uint64_t apply_skipped = 0;
+    // Things that did not stop the carry but matter: e.g. the target manifest file could not be written, which makes
+    // the next carry from the new scope impossible. g2m_tiler prints them and exits non-zero with --strict.
+    std::vector<std::string> warnings;
 };
 
 Result<CarryReport> carry_layers(TileStore& sources, TileStore& derived, const std::string& source_scope,

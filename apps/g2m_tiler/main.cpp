@@ -60,11 +60,14 @@
 //        resolver an on-demand server would use (PLAN.md decision 10), so
 //        the result is deterministic across --jobs.)
 //
+//   (bake, carry and check-store print the release id and the layers it contains to stderr; --expect-rid HEX makes
+//   them refuse, before writing anything, when the layer list defines another release)
 //   manifest --store DIR --scope SCOPE --layers L[,L...] [--no-lane-surfaces] [--out PATH]
 //        (prints, and with --out writes, the release manifest bake with the same arguments would use; with
 //        --derived DIR also stores it as <DIR>/releases/<rid>.json for a later `carry`)
 //   carry --store DIR --scope SCOPE --derived DIR --layers L[,L...] --old-rid HEX [--old-manifest PATH]
-//         [--carry-layers L[,L...]] [--no-lane-surfaces] [--dry-run]
+//         [--carry-layers L[,L...]] [--no-lane-surfaces] [--dry-run] [--strict]
+//        (--strict: a warning, e.g. the target manifest file could not be written, makes the exit code 1)
 //        (re-scopes the unchanged rows of g2m.elev.base / g2m.terrain.height from the old release id's scope to the
 //        release `--layers` define now; see g2m/import/carry.h for the strict rules. --dry-run only prints the
 //        rows carried and skipped per layer and reason. The old manifest is read from
@@ -1306,6 +1309,28 @@ bool parse_level_range(const std::string& s, int& lo, int& hi) {
     return lo <= hi;
 }
 
+// Prints the release a layer list defines (id and the layers it contains) and, with --expect-rid, refuses when the id
+// differs: the layer list is part of the release id (opt-in layers move it), so `--layers g2m.terrain.height` alone is
+// NOT the release a game with the road layers uses. Returns false (message printed) to stop before anything is written.
+bool announce_release(const Args& args, g2m::TileStore& sources, const std::string& scope, const std::vector<std::string>& layers,
+                      bool lane_surfaces, const char* who) {
+    auto manifest = g2m::import::detail::target_manifest(sources, scope, layers, lane_surfaces);
+    if (!manifest) {
+        std::cerr << "g2m_tiler " << who << ": " << manifest.error().message << "\n";
+        return false;
+    }
+    const std::string rid = g2m::to_hex(manifest->rid);
+    std::cerr << "g2m_tiler " << who << ": release " << rid << " with layers";
+    for (const auto& l : manifest->layers) std::cerr << ' ' << l.desc.id.name;
+    std::cerr << " (from --layers " << layers.size() << " name(s); opt-in layers are part of the id)\n";
+    if (const auto expect = args.get("expect-rid"); expect && *expect != rid) {
+        std::cerr << "g2m_tiler " << who << ": --expect-rid " << *expect << " does not match the release these layers define ("
+                  << rid << "); nothing was written. Add the layers of the expected release (e.g. g2m.roads.geom)\n";
+        return false;
+    }
+    return true;
+}
+
 // Opens a source store read-only (the same rule as bake: a finished, pinned scope).
 std::unique_ptr<g2m::TileStore> open_sources_ro(const std::string& dir, const char* who) {
     g2m::TileStoreConfig c;
@@ -1319,9 +1344,12 @@ std::unique_ptr<g2m::TileStore> open_sources_ro(const std::string& dir, const ch
     return std::move(*s);
 }
 
-std::unique_ptr<g2m::TileStore> open_derived(const std::string& dir, const char* who) {
+// read_only: for a dry run and for check-store - the file is opened immutable, nothing is created or written (a finished store
+// that no other process writes to).
+std::unique_ptr<g2m::TileStore> open_derived(const std::string& dir, const char* who, bool read_only = false) {
     g2m::TileStoreConfig c;
     c.dir = dir;
+    c.read_only = read_only;
     auto s = g2m::TileStore::open(c);
     if (!s) {
         std::cerr << "g2m_tiler " << who << ": --derived: " << s.error().message << "\n";
@@ -1375,7 +1403,7 @@ int cmd_carry(const Args& args) {
         return 1;
     }
     auto sources = open_sources_ro(*store_dir, "carry");
-    auto derived = open_derived(*derived_dir, "carry");
+    auto derived = open_derived(*derived_dir, "carry", args.flag("dry-run"));
     if (!sources || !derived) return 1;
 
     g2m::Result<g2m::ReleaseManifest> old_manifest = g2m::make_error(g2m::ErrorCode::NotFound, "no old manifest");
@@ -1401,6 +1429,7 @@ int cmd_carry(const Args& args) {
         return 1;
     }
 
+    if (!announce_release(args, *sources, *scope, split_comma(*layers_arg), !args.flag("no-lane-surfaces"), "carry")) return 1;
     g2m::import::CarryOptions options;
     options.release_layers = split_comma(*layers_arg);
     options.lane_surfaces = !args.flag("no-lane-surfaces");
@@ -1443,9 +1472,10 @@ int cmd_check_store(const Args& args) {
         }
     }
     auto sources = open_sources_ro(*store_dir, "check-store");
-    auto derived = open_derived(*derived_dir, "check-store");
+    auto derived = open_derived(*derived_dir, "check-store", true);
     if (!sources || !derived) return 1;
     const std::vector<std::string> layers = split_comma(*layers_arg);
+    if (!announce_release(args, *sources, *scope, layers, !args.flag("no-lane-surfaces"), "check-store")) return 1;
     auto manifest = g2m::import::detail::target_manifest(*sources, *scope, layers, !args.flag("no-lane-surfaces"));
     if (!manifest) {
         std::cerr << "g2m_tiler check-store: " << manifest.error().message << "\n";
@@ -1531,6 +1561,7 @@ int cmd_bake(const Args& args) {
         return 1;
     }
 
+    if (!announce_release(args, **sources, *scope, options.layers, options.lane_surfaces, "bake")) return 1;
     const auto t0 = std::chrono::steady_clock::now();
     const auto report = g2m::import::bake(**sources, **derived, *scope, options);
     const auto t1 = std::chrono::steady_clock::now();
@@ -1587,7 +1618,7 @@ int cmd_bake(const Args& args) {
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     const std::string command = argv[1];
-    const Args args = g2m_tiler::parse_args(argc, argv, 2, {"pin", "interior-only", "keep-going", "no-lane-surfaces"});
+    const Args args = g2m_tiler::parse_args(argc, argv, 2, {"pin", "interior-only", "keep-going", "no-lane-surfaces", "dry-run", "strict", "require-complete"});
 
     if (command == "find-admin") return cmd_find_admin(args);
     if (command == "resolve") return cmd_resolve(args);

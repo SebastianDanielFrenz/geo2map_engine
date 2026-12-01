@@ -738,6 +738,10 @@ ServiceStats TerrainService::stats() const {
     return o;
 }
 
+std::vector<LayerCounters> TerrainService::layer_counters() const {
+    return impl_->server ? impl_->server->layer_counters() : std::vector<LayerCounters>{};
+}
+
 // ---- async requests ------------------------------------------------------------------------
 
 Ticket<HeightTile> TerrainService::height(const TileKey& key, Priority priority) {
