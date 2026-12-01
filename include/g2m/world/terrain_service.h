@@ -33,6 +33,7 @@
 #include "g2m/layer/release.h"
 #include "g2m/phys/height_tile_loader.h"
 #include "g2m/server/layer_counters.h"
+#include "g2m/server/store_check.h"
 #include "g2m/world/products.h"
 #include "g2m/world/ticket.h"
 
@@ -236,6 +237,12 @@ public:
     // sorted by layer; empty in remote mode. Poll at a human rate (it allocates), the counters themselves cost a relaxed
     // atomic add on the resolve path. See g2m/server/server.h LayerCounters.
     std::vector<LayerCounters> layer_counters() const;
+    // Pre-bake check (start check): is the derived store complete for this release? For each listed layer (empty = every
+    // derived layer of the manifest, i.e. not g2m.src.*) and each level in [min_level, max_level] it reports how many
+    // tiles of the layer's coverage have a row, how many are missing and how many rows lie outside the coverage; one
+    // pass over the scope's index, no bodies read, no derive. Measured cost: see docs/pipeline/terrain.md "Pre-bake rule".
+    // Local mode only (a remote service has no derived store here: ErrorCode::Unsupported). Does not change anything.
+    Result<StoreCheckReport> check_release_complete(const std::vector<std::string>& layers = {}, int min_level = 0, int max_level = TileKey::kMaxLevel) const;
     int worker_count() const;
     bool stopping() const noexcept;
 

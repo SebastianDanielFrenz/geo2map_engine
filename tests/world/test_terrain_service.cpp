@@ -825,6 +825,35 @@ TEST_CASE("service: warm fills the derived store and leaves the memory cache alo
     CHECK(t.state() == TileState::Ready);
 }
 
+TEST_CASE("service: check_release_complete reports a half-baked store and sees it complete after the warm", "[world][terrain_service][warm][store_check]") {
+    World w;
+    auto svc = w.open("derived", 2);
+    const std::vector<TileKey> geom_keys = svc->covered_tiles(kRoadGeomLayer, 2);
+    REQUIRE(!geom_keys.empty());
+    auto before = svc->check_release_complete({std::string(kRoadGeomLayer)}, 2, 2);
+    REQUIRE(before.ok());
+    REQUIRE(before->levels.size() == 1);
+    CHECK(before->levels[0].expected == geom_keys.size());
+    CHECK(before->levels[0].present == 0);
+    CHECK_FALSE(before->complete());
+    // Warm all but one: exactly one missing.
+    WarmRequest req = WarmRequest::of(kRoadGeomLayer, std::vector<TileKey>(geom_keys.begin() + 1, geom_keys.end()));
+    WarmJob job = svc->warm(req);
+    REQUIRE(job.wait_for(kLong));
+    auto part = svc->check_release_complete({std::string(kRoadGeomLayer)}, 2, 2);
+    REQUIRE(part.ok());
+    CHECK(part->levels[0].missing() == 1);
+    WarmJob rest = svc->warm(WarmRequest::of(kRoadGeomLayer, std::vector<TileKey>{geom_keys.front()}));
+    REQUIRE(rest.wait_for(kLong));
+    auto full = svc->check_release_complete({std::string(kRoadGeomLayer)}, 2, 2);
+    REQUIRE(full.ok());
+    CHECK(full->complete());
+    CHECK(full->levels[0].extra == 0);
+    // The default layer list covers every derived layer of the manifest and does not throw on the raw ones.
+    auto all = svc->check_release_complete();
+    CHECK(all.ok());
+}
+
 TEST_CASE("service: warm can be cancelled", "[world][terrain_service][warm]") {
     World w;
     auto svc = w.open("derived", 2);

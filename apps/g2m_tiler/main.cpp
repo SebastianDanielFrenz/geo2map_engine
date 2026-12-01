@@ -1533,7 +1533,9 @@ int cmd_check_store(const Args& args) {
         std::cerr << "g2m_tiler check-store: " << manifest.error().message << "\n";
         return 1;
     }
+    const auto check_t0 = std::chrono::steady_clock::now();
     auto report = g2m::import::check_store(*derived, *manifest, layers, lo, hi);
+    const double check_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - check_t0).count();
     if (!report) {
         std::cerr << "g2m_tiler check-store: " << report.error().message << "\n";
         return 1;
@@ -1541,9 +1543,10 @@ int cmd_check_store(const Args& args) {
     std::cout << "check-store rid " << report->rid_hex << "\n";
     for (const auto& l : report->levels) {
         std::cout << "  " << l.layer << " L" << l.level << ": " << l.present << " / " << l.expected << " present"
-                  << (l.missing() ? ", MISSING " + std::to_string(l.missing()) : std::string()) << "\n";
+                  << (l.missing() ? ", MISSING " + std::to_string(l.missing()) : std::string())
+                  << (l.extra ? ", extra rows " + std::to_string(l.extra) : std::string()) << "\n";
     }
-    std::cout << (report->complete() ? "complete\n" : "INCOMPLETE\n");
+    std::cout << (report->complete() ? "complete" : "INCOMPLETE") << " (check " << check_ms << " ms)\n";
     return (!report->complete() && args.flag("require-complete")) ? 4 : 0;
 }
 

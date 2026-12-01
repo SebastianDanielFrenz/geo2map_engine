@@ -742,6 +742,15 @@ std::vector<LayerCounters> TerrainService::layer_counters() const {
     return impl_->server ? impl_->server->layer_counters() : std::vector<LayerCounters>{};
 }
 
+Result<StoreCheckReport> TerrainService::check_release_complete(const std::vector<std::string>& layers, int min_level, int max_level) const {
+    if (!impl_->derived) return make_error(ErrorCode::Unsupported, "check_release_complete: no local derived store (remote mode)");
+    std::vector<std::string> names = layers;
+    if (names.empty())
+        for (const ReleaseLayer& rl : impl_->manifest.layers)
+            if (rl.desc.id.name.rfind("g2m.src.", 0) != 0 && !rl.coverage.global) names.push_back(rl.desc.id.name);
+    return check_release_store(*impl_->derived, impl_->manifest, names, min_level, max_level);
+}
+
 // ---- async requests ------------------------------------------------------------------------
 
 Ticket<HeightTile> TerrainService::height(const TileKey& key, Priority priority) {

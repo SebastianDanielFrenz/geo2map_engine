@@ -27,6 +27,7 @@
 #include "g2m/core/result.h"
 #include "g2m/core/tile_key.h"
 #include "g2m/layer/release.h"
+#include "g2m/server/store_check.h"
 
 #include <cstdint>
 #include <map>
@@ -77,23 +78,9 @@ struct CarryReport {
 Result<CarryReport> carry_layers(TileStore& sources, TileStore& derived, const std::string& source_scope,
                                  const ReleaseManifest& old_manifest, const CarryOptions& options);
 
-struct StoreCheckLevel {
-    std::string layer;
-    int level = 0;
-    std::uint64_t expected = 0; // tiles of the release's coverage at this level
-    std::uint64_t present = 0;  // rows under the release's scope at this level
-    std::uint64_t missing() const { return expected > present ? expected - present : 0; }
-};
-
-struct StoreCheckReport {
-    std::string rid_hex;
-    std::vector<StoreCheckLevel> levels;
-    bool complete() const {
-        for (const StoreCheckLevel& l : levels)
-            if (l.missing() != 0) return false;
-        return true;
-    }
-};
+// The check itself lives in g2m/server/store_check.h (a consumer needs it without the importer).
+using g2m::StoreCheckLevel;
+using g2m::StoreCheckReport;
 
 // Rows present per (layer, level) of `manifest`'s scope in `derived` against what its coverage lists - a client
 // calls this at start so a half-baked store is reported instead of silently derived into. Layers named in
