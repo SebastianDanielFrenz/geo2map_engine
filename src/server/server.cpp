@@ -44,7 +44,7 @@ constexpr int kMaxDeriveDepth = 16;
 
 // Per-layer resolve counters of one release (Server::layer_counters). Fixed at add_release (one block of atomics per
 // manifest layer), so the hot path is a relaxed fetch_add and never allocates or locks.
-enum CounterSlot : std::size_t { kHit, kMiss, kDerive, kDeriveNs, kPutOk, kPutFail, kCounterSlots };
+enum CounterSlot : std::size_t { kHit, kMiss, kDerive, kDeriveNs, kPutOk, kPutFail, kNotBaked, kCounterSlots };
 
 struct LiveRelease {
     ReleaseManifest manifest;
@@ -58,7 +58,7 @@ struct LiveRelease {
 };
 
 struct Resolved {
-    enum class Kind : std::uint8_t { Found, NotFound, Unavailable, Degraded, Error };
+    enum class Kind : std::uint8_t { Found, NotFound, Unavailable, Degraded, Error, NotBaked };
     Kind kind = Kind::NotFound;
     TileHeader header; // Found: rid set to the release
     std::vector<std::uint8_t> body;
@@ -89,6 +89,7 @@ ResponseMeta meta_for(const Resolved& r) {
         return m;
     }
     case Resolved::Kind::Error: return meta(Status::Internal, r.message);
+    case Resolved::Kind::NotBaked: return meta(Status::NotBaked, r.message);
     }
     return meta(Status::Internal);
 }
@@ -188,7 +189,19 @@ struct Server::Impl {
     // (a flight exists only while its leader is inside resolve_chain), and the derivation graph is acyclic (a layer's
     // inputs are other layers or other tiles of strictly lower derivation depth), so the wait-for relation between
     // threads has no cycle. A thread that would wait on its OWN flight (a cyclic layer graph) gets an error instead.
-    Resolved resolve(const LiveRelease& rel, const ReleaseLayer& layer, const TileKey& key, int depth) {
+    Resolved resolve(const LiveRelease& rel, const ReleaseLayer& layer, const TileKey& key, int depth, bool never_derive = false) {
+        // never_derive: no derive step runs, so there is nothing to deduplicate and nothing to wait for - the request does
+        // not join a running derivation of the tile (it would block on it) and does not register a flight of its own.
+        if (never_derive) {
+            try {
+                return resolve_chain(rel, layer, key, depth, true);
+            } catch (...) {
+                Resolved r;
+                r.kind = Resolved::Kind::Error;
+                r.message = "resolver exception";
+                return r;
+            }
+        }
         FlightKey fk{rel.rid_hex, layer.desc.id.name, key.packed()};
         std::shared_ptr<Flight> flight;
         {
@@ -227,7 +240,7 @@ struct Server::Impl {
         return r;
     }
 
-    Resolved resolve_chain(const LiveRelease& rel, const ReleaseLayer& layer, const TileKey& key, int depth) {
+    Resolved resolve_chain(const LiveRelease& rel, const ReleaseLayer& layer, const TileKey& key, int depth, bool never_derive = false) {
         Resolved out;
         if (depth > kMaxDeriveDepth) {
             out.kind = Resolved::Kind::Error;
@@ -235,7 +248,7 @@ struct Server::Impl {
             return out;
         }
         const std::string& name = layer.desc.id.name;
-        bool unavailable = false, skipped_network = false;
+        bool unavailable = false, skipped_network = false, skipped_derive = false, upstream_not_baked = false;
         std::uint32_t retry_after = 0;
         std::string message;
         const auto note_unavailable = [&](std::uint32_t after, const std::string& msg) {
@@ -264,6 +277,10 @@ struct Server::Impl {
             } else if (step == ResolveStep::Derive) {
                 const IDeriver* d = deriver_for(layer.desc);
                 if (!d) continue;
+                if (never_derive) { // before any input is looked at: no dependency derives either
+                    skipped_derive = true;
+                    continue;
+                }
                 std::vector<InputTile> inputs;
                 for (const InputTileRef& ref : d->inputs_for(key)) {
                     InputTile in;
@@ -374,8 +391,13 @@ struct Server::Impl {
                     ctx.fetcher = net ? fetcher : nullptr;
                     ctx.release = &rel.manifest;
                     ctx.source_scope = rel.source_scope;
+                    ctx.never_derive = never_derive;
                     UpstreamReply reply = up->fetch(ctx, name, key);
                     if (reply.kind == UpstreamReply::Kind::NotFound) continue;
+                    if (reply.kind == UpstreamReply::Kind::NotBaked) {
+                        upstream_not_baked = true;
+                        continue;
+                    }
                     if (reply.kind == UpstreamReply::Kind::Unavailable) {
                         note_unavailable(reply.retry_after_s, std::string(up->name()) + ": " + reply.message);
                         continue;
@@ -399,6 +421,11 @@ struct Server::Impl {
             out.kind = Resolved::Kind::Unavailable;
             out.retry_after_s = retry_after;
             out.message = message;
+        } else if (skipped_derive || upstream_not_baked) {
+            out.kind = Resolved::Kind::NotBaked;
+            out.message = upstream_not_baked ? "not baked (an upstream does not hold it and the request said never_derive)"
+                                             : "not baked: the derived store does not hold this tile and the request said never_derive";
+            rel.counter(layer, kNotBaked).fetch_add(1, std::memory_order_relaxed);
         } else if (skipped_network) {
             out.kind = Resolved::Kind::Degraded;
             out.message = "offline: not cached";
@@ -497,6 +524,7 @@ struct Server::Impl {
                 any_missing_now = true;
                 degraded = true;
                 break;
+            case Resolved::Kind::NotBaked: // packs never carry never_derive; treated like any other unavailable tile
             case Resolved::Kind::Unavailable:
             case Resolved::Kind::Error:
                 e.state = PackTileState::Unavailable;
@@ -563,7 +591,7 @@ std::vector<LayerCounters> Server::layer_counters() const {
             if (it == out.end()) { out.push_back(LayerCounters{}); it = out.end() - 1; it->layer = name; }
             const auto get = [&](CounterSlot slot) { return rel->counters[i * kCounterSlots + slot].load(std::memory_order_relaxed); };
             it->hit += get(kHit); it->miss += get(kMiss); it->derive += get(kDerive); it->derive_ns += get(kDeriveNs);
-            it->put_ok += get(kPutOk); it->put_fail += get(kPutFail);
+            it->put_ok += get(kPutOk); it->put_fail += get(kPutFail); it->not_baked += get(kNotBaked);
         }
     }
     std::sort(out.begin(), out.end(), [](const LayerCounters& a, const LayerCounters& b) { return a.layer < b.layer; });
@@ -620,7 +648,7 @@ TileResponse Server::tile(const TileRequest& request) {
         r.meta = std::move(*m);
         return r;
     }
-    Resolved res = impl_->resolve(*rel, *layer, request.key, 0);
+    Resolved res = impl_->resolve(*rel, *layer, request.key, 0, request.never_derive);
     if (res.kind != Resolved::Kind::Found) {
         r.meta = meta_for(res);
         return r;

@@ -31,6 +31,8 @@ struct HttpServer::Impl {
     httplib::Server::HandlerResponse serve(const httplib::Request& req, httplib::Response& res) {
         std::vector<std::string_view> inm;
         for (auto [it, end] = req.headers.equal_range("If-None-Match"); it != end; ++it) inm.push_back(it->second);
+        std::vector<std::string_view> derive;
+        for (auto [it, end] = req.headers.equal_range("G2M-Derive"); it != end; ++it) derive.push_back(it->second);
         Message m;
         if (req.target == cfg.base_path + std::string(kApiPath) + "/acquisition/status") {
             requests.fetch_add(1, std::memory_order_relaxed);
@@ -98,6 +100,9 @@ struct HttpServer::Impl {
             if (cfg.tile_batch_max_keys == 0) return reject(404, "batched tile fetch is not enabled");
             auto breq = parse_batch_target(cfg.base_path, req.method, req.target, cfg.tile_batch_max_keys);
             if (!breq) return reject(breq.error().code == ErrorCode::Unsupported ? 405 : 400, breq.error().message);
+            if (derive.size() > 1 || (derive.size() == 1 && derive.front() != kDeriveNever))
+                return reject(400, "G2M-Derive: the only value is \"never\", once");
+            breq->never_derive = !derive.empty();
             auto results = run_tile_batch(*backend, *breq, cfg.tile_batch_max_keys);
             if (!results) return reject(400, results.error().message);
             const Message ok = encode_batch_response(*results);
@@ -106,7 +111,7 @@ struct HttpServer::Impl {
             res.body.assign(ok.body.begin(), ok.body.end());
             return httplib::Server::HandlerResponse::Handled;
         }
-        auto parsed = parse_request(cfg.base_path, req.method, req.target, inm);
+        auto parsed = parse_request(cfg.base_path, req.method, req.target, inm, derive);
         if (!parsed) {
             const ErrorCode c = parsed.error().code;
             m = error_response(c == ErrorCode::NotFound ? 404 : c == ErrorCode::Unsupported ? 405 : 400,

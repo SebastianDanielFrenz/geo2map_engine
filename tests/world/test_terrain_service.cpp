@@ -854,6 +854,34 @@ TEST_CASE("service: check_release_complete reports a half-baked store and sees i
     CHECK(all.ok());
 }
 
+TEST_CASE("service: road_geom with DerivePolicy::Never reports NotBaked without deriving, then serves what was baked", "[world][terrain_service][never_derive]") {
+    World w;
+    auto svc = w.open("derived", 2);
+    const std::vector<TileKey> keys = svc->covered_tiles(kRoadGeomLayer, 2);
+    REQUIRE(keys.size() >= 2);
+    auto cold = svc->road_geom(keys[0], Priority::Gate, DerivePolicy::Never);
+    REQUIRE(cold.wait_for(kLong));
+    CHECK(cold.state() == TileState::NotBaked);
+    CHECK(cold.value() == nullptr);
+    for (const LayerCounters& c : svc->layer_counters())
+        if (c.layer == kRoadGeomLayer) {
+            CHECK(c.derive == 0);
+            CHECK(c.not_baked == 1);
+        }
+    // Not cached: asking again still answers from the store, and a deriving request builds the tile...
+    auto built = svc->road_geom(keys[0], Priority::Gate);
+    REQUIRE(built.wait_for(kLong));
+    CHECK(built.state() == TileState::Ready);
+    // ...after which the same Never request is Ready.
+    auto warm = svc->road_geom(keys[0], Priority::Gate, DerivePolicy::Never);
+    REQUIRE(warm.wait_for(kLong));
+    CHECK(warm.state() == TileState::Ready);
+    // Another tile is still not baked.
+    auto other = svc->road_geom(keys[1], Priority::Gate, DerivePolicy::Never);
+    REQUIRE(other.wait_for(kLong));
+    CHECK(other.state() == TileState::NotBaked);
+}
+
 TEST_CASE("service: warm can be cancelled", "[world][terrain_service][warm]") {
     World w;
     auto svc = w.open("derived", 2);

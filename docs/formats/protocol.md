@@ -35,6 +35,7 @@ header says which release answered.
 | 400 | malformed request (layer name, key, level) |
 | 404 | definitive for the release: unknown release or layer, a level the layer lacks, outside coverage, or no store, deriver or upstream has the tile |
 | 410 | release retired; `newest_rid` names its successor |
+| 424 | not baked: the request said `never_derive` (header `G2M-Derive: never`), the layer is derivable, the tile is inside coverage and the derived store does not hold it. Nothing was derived or written; never cacheable. See docs/protocol/README.md "never_derive" |
 | 503 | not available now. With `degraded`: offline and not cached, `retry_after_s` = 0. Otherwise `retry_after_s` > 0: an upstream or a derivation failed transiently or is busy |
 | 500 | server-side failure (store I/O, deriver error) |
 

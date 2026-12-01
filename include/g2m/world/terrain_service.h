@@ -254,6 +254,11 @@ public:
     // road_geom / road_segments / source_osm: `key` is the level-2 tile (a finer key is mapped to its level-2
     // ancestor, so L0 and L2 requests for the same area share one job).
     Ticket<RoadGeomTile> road_geom(const TileKey& l2, Priority priority);
+    // With DerivePolicy::Never the request never runs the roads.geom deriver (nor anything it depends on): a tile the
+    // derived store does not hold ends as TileState::NotBaked (nothing cached, nothing written). Allow = the call above.
+    // The drive path uses Never for g2m.roads.geom (docs/pipeline/terrain.md "Pre-bake rule"). Job identity includes the
+    // policy, so a Never request never joins a deriving one.
+    Ticket<RoadGeomTile> road_geom(const TileKey& l2, Priority priority, DerivePolicy policy);
     // The decoded g2m.rail.geom tile (level 2; railway pieces owned by the tile). Failed at once when the release has no
     // rail layer (LayerOptIn::rail off).
     Ticket<RailGeomTile> rail_geom(const TileKey& l2, Priority priority);
@@ -351,7 +356,7 @@ namespace detail {
 template <class T>
 ErasedOutcome erase(Outcome<T> o) {
     ErasedOutcome e;
-    e.state = o.state == TileState::Ready || o.state == TileState::Absent ? o.state : TileState::Failed;
+    e.state = o.state == TileState::Ready || o.state == TileState::Absent || o.state == TileState::NotBaked ? o.state : TileState::Failed;
     e.value = std::move(o.value);
     e.message = std::move(o.message);
     e.bytes = o.bytes;

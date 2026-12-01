@@ -40,6 +40,11 @@ inline constexpr std::string_view kTypeText = "text/plain; charset=utf-8";
 
 inline constexpr std::string_view kHeaderMessage = "X-G2M-Message";
 inline constexpr std::string_view kHeaderDegraded = "X-G2M-Degraded";
+// Request header "G2M-Derive: never" = TileRequest::never_derive (also the batch flag). An own header, not
+// Cache-Control: only-if-cached - an HTTP cache or proxy may answer that directive itself (RFC 9111: 504) without
+// reaching the server, and its semantics differ (we still ask upstreams). Any other value is a 400.
+inline constexpr std::string_view kHeaderDerive = "G2M-Derive";
+inline constexpr std::string_view kDeriveNever = "never";
 inline constexpr std::string_view kHeaderNewestRid = "X-G2M-Newest-Rid";
 
 // The longest request target the front end accepts (a tile path is ~130).
@@ -117,8 +122,10 @@ Response transport_failure(const Request& request, std::string what, std::uint32
 //   ErrorCode::Malformed    anything else not canonical       -> 400
 // The target must be exactly base_path + kApiPath + to_path(request): no
 // query, no fragment, no percent escapes, no trailing slash.
+// `derive` holds the G2M-Derive header values ("never" sets TileRequest::never_derive; only tile requests read it).
 Result<Request> parse_request(std::string_view base_path, std::string_view method, std::string_view target,
-                              const std::vector<std::string_view>& if_none_match);
+                              const std::vector<std::string_view>& if_none_match,
+                              const std::vector<std::string_view>& derive = {});
 
 Message encode_response(const Request& request, const Response& response);
 
@@ -128,6 +135,7 @@ Message error_response(int status, std::string_view message);
 // parse_request, then backend.send(), then encode_response (or
 // error_response on a parse failure).
 Message handle_request(ITransport& backend, std::string_view base_path, std::string_view method,
-                       std::string_view target, const std::vector<std::string_view>& if_none_match);
+                       std::string_view target, const std::vector<std::string_view>& if_none_match,
+                       const std::vector<std::string_view>& derive = {});
 
 } // namespace g2m::http

@@ -336,3 +336,36 @@ TEST_CASE("pack directory: canonical round trip and strict decode", "[http][pack
     tampered[dir_at] = 4; // bad state
     CHECK_FALSE(decode_pack_directory(tampered));
 }
+
+TEST_CASE("http wire: G2M-Derive: never maps to TileRequest::never_derive and 424 maps to NotBaked", "[http][wire][never_derive]") {
+    World w;
+    TileRequest tile{w.release.rid, kLc, home_tile(), std::nullopt};
+    const std::string t = request_target("", Request{tile});
+    // Without the header nothing changes.
+    auto plain = parse_request("", "GET", t, {});
+    REQUIRE(plain);
+    CHECK_FALSE(std::get<TileRequest>(*plain).never_derive);
+    CHECK(request_headers(*plain).empty());
+    // With it the flag is set, and the client side writes the same header back.
+    auto flagged = parse_request("", "GET", t, {}, {"never"});
+    REQUIRE(flagged);
+    CHECK(std::get<TileRequest>(*flagged).never_derive);
+    CHECK(request_headers(*flagged) == std::vector<Header>{{"G2M-Derive", "never"}});
+    // Any other value, or two headers, is malformed (400), not silently ignored.
+    CHECK(parse_request("", "GET", t, {}, {"always"}).error().code == ErrorCode::Malformed);
+    CHECK(parse_request("", "GET", t, {}, {"never", "never"}).error().code == ErrorCode::Malformed);
+    // Other endpoints ignore the header.
+    CHECK(parse_request("", "GET", "/g2m/v1/manifest", {}, {"never"}).ok());
+    // 424: status mapping both ways, never cacheable.
+    Response r = TileResponse{};
+    std::get<TileResponse>(r).meta.status = Status::NotBaked;
+    std::get<TileResponse>(r).meta.message = "not baked";
+    const Message m = encode_response(*flagged, r);
+    CHECK(m.status == 424);
+    bool no_store = false;
+    for (const Header& h : m.headers)
+        if (h.name == "Cache-Control" && h.value == "no-store") no_store = true;
+    CHECK(no_store);
+    const Response back = decode_response(*flagged, m);
+    CHECK(meta_of(back).status == Status::NotBaked);
+}

@@ -24,6 +24,9 @@ struct UpstreamContext {
     const ReleaseManifest* release = nullptr;
     // The release's source snapshot scope in the source store.
     std::string_view source_scope;
+    // The request said never_derive: an upstream that could derive (another g2m server) must be asked not to (forward
+    // the "G2M-Derive: never" header) and answers NotBaked when it does not hold the tile.
+    bool never_derive = false;
 };
 
 struct UpstreamReply {
@@ -31,6 +34,7 @@ struct UpstreamReply {
         Found,       // header + body: a tile of exactly the requested layer and key
         NotFound,    // this upstream does not have it; try the next
         Unavailable, // transient failure; retry_after_s says when to retry
+        NotBaked,    // ctx.never_derive was set and this upstream would have to derive it; ours answers NotBaked if no one has it
     };
     Kind kind = Kind::NotFound;
     TileHeader header;              // Found: header.rid may be zero (rewritten by the server)

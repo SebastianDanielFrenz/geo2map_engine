@@ -33,6 +33,8 @@ bool is_batch_target(std::string_view base_path, std::string_view target);
 
 // The request target of `request` (client side; the exact inverse of parse_batch_target).
 std::string batch_target(std::string_view base_path, const BatchRequest& request);
+// The G2M-Derive request header of a batch (empty unless request.never_derive); the flag covers every item.
+std::vector<Header> batch_request_headers(const BatchRequest& request);
 
 // The client side of the target limit: `request` cut, in order, into parts that each hold at most `max_keys` items AND whose
 // batch_target(base_path, part) is at most kMaxBatchTargetLength bytes (the same constant parse_batch_target checks), so a
