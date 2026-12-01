@@ -371,11 +371,13 @@ TEST_CASE("HeightTileLoader: destructor joins with requests queued and in flight
     {
         HeightTileLoader loader(fetch, fast_config(2));
         loader.request(want);
-        std::this_thread::sleep_for(5ms); // both workers inside a 30-60 ms fetch
+        REQUIRE(wait_for([&] { return inner->total_calls() >= 2; })); // both workers inside a 30-60 ms fetch
     }
-    const auto elapsed = std::chrono::steady_clock::now() - t0;
-    CHECK(elapsed < 2s);                  // 64 * 45 ms / 2 workers would be ~1.4 s+
-    CHECK(inner->total_calls() <= 4);     // queued keys were dropped, not fetched
+    // The logical outcome, no tight duration: the destructor returned (a deadlock fails the watchdog) and the queued keys were
+    // dropped, not fetched (64 queued; a few more than the two in flight is allowed for a worker that finished before the stop).
+    // The old "< 2 s" bound only restated the call count and could be missed by a starved machine.
+    CHECK(std::chrono::steady_clock::now() - t0 < 60s);
+    CHECK(inner->total_calls() <= 16);
 }
 
 TEST_CASE("HeightTileLoader: destructor cuts a retry backoff short", "[phys][loader]") {

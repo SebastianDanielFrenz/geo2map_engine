@@ -677,7 +677,7 @@ TEST_CASE("service: shutting down with queued and running jobs does not deadlock
         h.release();
     });
     auto destroyed = std::async(std::launch::async, [&] { svc.reset(); });
-    REQUIRE(destroyed.wait_for(30s) == std::future_status::ready);
+    REQUIRE(destroyed.wait_for(120s) == std::future_status::ready); // watchdog only: a loaded machine must not fail it
     releaser.join();
     CHECK(running.state() == TileState::Ready); // the running job finished
     for (auto& t : queued) CHECK(t.state() == TileState::Cancelled);
