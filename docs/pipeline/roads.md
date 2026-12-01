@@ -147,6 +147,17 @@ Measured 2026-12-01 (release, workers = 1, a copy of the baked drive_home store 
 | `deps.bridges` + `deps.tunnel_components` (all calls) | 184 | 216 | 208 |
 
 Reading: `all_dependencies` runs once per discovery stage (6-7) plus once in `derive`, and its lane-ring step is ~75 % of the whole request (21 of 27 s on the spawn tile); the actual tile build (`lane_solve`, `junctions`) is ~20 %; decode, merge, DEM sampler and encode are negligible. Candidates (not done): compute the lane ring once and reuse it across the discovery stages and the derive (incremental, input-set keyed); speed up `lane_solve` and `junctions` after that.
+
+### Closure-round memo (ROADS G)
+
+Every discovery stage and the derive itself recomputed the tunnel-component and lane-ring closure rounds from scratch (the ring
+was 70-80 % of a heavy tile's wall time). `RoadClosureMemo` (in the deriver, `road_geom_tile.h`) keys one round by its FULL input
+set - walk kind, the target graph's body hash, and the ordered (ref, body hash) of every context graph tile merged into the
+round - so a hit returns exactly what the round would compute. Bounded (2048 rounds, cleared when full), mutex guarded, and a
+target's entries are dropped when its `derive()` returns, so nothing outlives the request that made it. No data key, no change to
+the derive's input set or the config hash. Measured on a cold copy (workers 1, wall of `road_geom` incl. input resolution):
+454,5422 23.8 -> 9.2 s, 444,5415 22.6 -> 8.6 s, 458,5431 15.9 -> 6.6 s, mean of the 21-tile sample 15.0 -> 4.3 s; all 21 stored
+rows have identical content hashes before/after (golden unchanged).
 
 ## Who uses it
 

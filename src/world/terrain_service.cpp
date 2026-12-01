@@ -369,6 +369,9 @@ Outcome<RailGeomTile> ProductContext::rail_geom(const TileKey& l2) {
 Outcome<RoadGeomTile> ProductContext::road_geom(const TileKey& l2) {
     return svc_.impl_->join<RoadGeomTile>(svc_.impl_->job_road_geom(to_level2(l2)));
 }
+Outcome<RoadGeomTile> ProductContext::road_geom(const TileKey& l2, DerivePolicy policy) {
+    return svc_.impl_->join<RoadGeomTile>(svc_.impl_->job_road_geom(to_level2(l2), policy == DerivePolicy::Never));
+}
 Outcome<RoadSegmentsTile> ProductContext::road_segments(const TileKey& l2) {
     return svc_.impl_->join<RoadSegmentsTile>(svc_.impl_->job_road_segments(to_level2(l2)));
 }

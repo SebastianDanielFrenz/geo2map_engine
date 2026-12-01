@@ -116,7 +116,11 @@ class ProductContext {
 public:
     Outcome<HeightTile> height(const TileKey& key);
     Outcome<RoadGeomTile> road_geom(const TileKey& l2);
-    Outcome<RailGeomTile> rail_geom(const TileKey& l2);
+    // With DerivePolicy::Never the join never runs the roads.geom deriver: a tile the derived store does not hold comes back
+    // with state NotBaked (not Failed). The job key carries the policy (Derive = option 0, Never = option 1), so a Never join and
+    // a Derive join of one tile are two jobs: the Never caller never waits for a derive and the Derive caller never gets NotBaked
+    // (a baked tile is served to both from the store). The one-argument overload is the Derive policy, unchanged.
+    Outcome<RoadGeomTile> road_geom(const TileKey& l2, DerivePolicy policy);    Outcome<RailGeomTile> rail_geom(const TileKey& l2);
     Outcome<RoadSegmentsTile> road_segments(const TileKey& l2);
     Outcome<OsmTile> source_osm(const TileKey& l2);
     Outcome<RawTile> raw_tile(const std::string& layer, const TileKey& key);

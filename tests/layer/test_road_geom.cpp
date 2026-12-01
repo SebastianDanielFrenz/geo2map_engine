@@ -300,3 +300,41 @@ TEST_CASE("roads.geom stage timers: off changes nothing, on records the stages a
     REQUIRE(deriver.derive({graph.key, 0, inputs}));
     CHECK(sink.entries().empty());
 }
+
+TEST_CASE("roads.geom closure rounds are memoised per request: later stages and the derive hit, bytes unchanged, nothing outlives the derive", "[layer][road_geom][memo]") {
+    RoadGraph world;
+    for (const auto& [id, x] : std::vector<std::pair<std::int64_t, std::int64_t>>{{1, 100000}, {2, 500000}, {3, 900000}, {4, 1200000}, {5, 1700000}})
+        world.nodes.push_back({id, {x, 128000}});
+    world.ways = {{10, 3, {1, 2, 3, 4, 5}, {{"highway", "tertiary"}}}};
+    for (const auto& w : world.ways) for (std::size_t i = 1; i < w.node_ids.size(); ++i)
+        world.edges.push_back({w.osm_id, static_cast<std::uint32_t>(i - 1), w.node_ids[i - 1], w.node_ids[i]});
+    const TileKey target{zone, 2, 0, 0};
+    const auto graph = select_road_graph_tile(world, target); REQUIRE(graph);
+    RoadGeomDeriver deriver;   // lane surfaces on: the lane ring runs in every discovery stage and in derive
+    const auto run = [&]() {
+        std::vector<InputTile> inputs{input(std::string(kRoadGraphLayer), target, *encode_road_graph(*graph))};
+        for (int stage = 0; stage < 8; ++stage) {
+            const auto more = deriver.additional_inputs_for({target, 0, inputs}); REQUIRE(more);
+            bool added = false;
+            for (const auto& ref : *more) {
+                if (std::any_of(inputs.begin(), inputs.end(), [&](const auto& in) { return in.ref == ref; })) continue;
+                added = true;
+                if (ref.layer == kRoadGraphLayer) inputs.push_back(input(ref.layer, ref.key, *encode_road_graph(*select_road_graph_tile(world, ref.key))));
+                else { HeightTile t; t.key = ref.key; t.h.fill(25600); inputs.push_back(input(ref.layer, ref.key, *encode_height_tile(t), VerticalDatum::DHHN2016)); }
+            }
+            std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) { return a.ref < b.ref; });
+            if (!added) break;
+        }
+        auto result = deriver.derive({target, 0, inputs}); REQUIRE(result);
+        return result->body;
+    };
+    const auto before = deriver.memo_counts();
+    const auto first = run();
+    const auto after1 = deriver.memo_counts();
+    CHECK(after1.first > before.first);          // a later stage or the derive reused a round
+    CHECK(after1.second > before.second);        // and the first computation of each round was a miss
+    const auto second = run();
+    const auto after2 = deriver.memo_counts();
+    CHECK(first == second);                       // identical derived bytes
+    CHECK(after2.second - after1.second == after1.second - before.second);   // nothing outlived the first derive: same number of misses again
+}
