@@ -11,6 +11,7 @@
 // classified by their vertex attributes: bed (the asphalt strip, verge 0), verge (gravel strips, verge 1), patch (junction
 // asphalt), paint (marking triangles, which sit a few mm above the road on purpose). With --site only probes within
 // RADIUS_M of the point count. Reports probe counts above 1 cm / 10 cm, the maximum, vertices, triangles and build time.
+// --profile FILE (with --box): per-stage time of one tile (item P, profile.cpp).
 // --lod FILE [--lod-pairs 0|1] (with --box): the ribbon LOD steps of data/ribbon_lod (item M, lod.cpp): triangles, build time, terrain deviation per step and the seams between adjacent tiles.
 // --spots (with --box): instead, the served road data at every stretch end in the box tied to the ribbon rows drawn there
 // (record format in spots.cpp).
@@ -121,6 +122,7 @@ int run_spots(TerrainService& svc, const geo::UtmZone& zone, const double box[4]
 int run_trimsteps(TerrainService& svc, const geo::UtmZone& zone, const double box[4]);
 int run_refusals(TerrainService& svc, const geo::UtmZone& zone, const double box[4]);
 int run_lod(TerrainService& svc, const geo::UtmZone& zone, const double box[4], const std::string& lod_path, bool pairs);
+int run_profile(TerrainService& svc, const geo::UtmZone& zone, const double box[4], const std::string& lod_path);
 
 int main(int argc, char** argv) {
     if (argc < 7) {
@@ -138,6 +140,7 @@ int main(int argc, char** argv) {
     double dump_e = 0, dump_n = 0, dump_r = -1;
     bool spots = false, trimsteps = false, refusals = false, lod_pairs = true;
     std::string lod_path;
+    bool profile = false;
     for (int i = 5; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--site" && i + 3 < argc) {
@@ -156,6 +159,7 @@ int main(int argc, char** argv) {
         else if (a == "--worst" && i + 1 < argc) worst_n = static_cast<std::size_t>(std::atoi(argv[++i]));
         else if (a == "--dump" && i + 3 < argc) { dump_e = std::atof(argv[++i]); dump_n = std::atof(argv[++i]); dump_r = std::atof(argv[++i]); }
         else if (a == "--lod" && i + 1 < argc) lod_path = argv[++i];
+        else if (a == "--profile" && i + 1 < argc) { lod_path = argv[++i]; profile = true; }
         else if (a == "--lod-pairs" && i + 1 < argc) lod_pairs = std::atoi(argv[++i]) != 0;
         else if (a == "--spots") spots = true;
         else if (a == "--trimsteps") trimsteps = true;
@@ -178,7 +182,7 @@ int main(int argc, char** argv) {
     TerrainService& svc = **opened;
     if (!lod_path.empty()) {
         if (!have_box) { std::cerr << "--lod needs --box\n"; return 2; }
-        return run_lod(svc, zone, box, lod_path, lod_pairs);
+        return profile ? run_profile(svc, zone, box, lod_path) : run_lod(svc, zone, box, lod_path, lod_pairs);
     }
     if (spots) {
         if (!have_box) { std::cerr << "--spots needs --box\n"; return 2; }

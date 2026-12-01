@@ -1,5 +1,6 @@
 // g2m/world/lattice_drape.cpp - see lattice_drape.h.
 #include "lattice_drape.h"
+#include "g2m/layer/stage_timer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -80,6 +81,7 @@ std::optional<double> LatticeDrape::node(std::int64_t c, std::int64_t r) {
         double& slot = window_[static_cast<std::size_t>(wr * kWindowSize + wc)];
         if (std::isnan(slot)) {
             ++stats_.node_reads;
+            const StageTimer timer("drape.node_read");
             const auto h = ground_(ox_ + static_cast<double>(c) + 0.5, oy_ + static_cast<double>(r) + 0.5);
             slot = h ? *h : std::numeric_limits<double>::infinity();
         }
@@ -90,6 +92,7 @@ std::optional<double> LatticeDrape::node(std::int64_t c, std::int64_t r) {
     const auto it = far_nodes_.find(key);
     if (it != far_nodes_.end()) return it->second;
     ++stats_.node_reads;
+    const StageTimer timer("drape.node_read");
     const auto h = ground_(ox_ + static_cast<double>(c) + 0.5, oy_ + static_cast<double>(r) + 0.5);
     far_nodes_.emplace(key, h);
     return h;
@@ -235,6 +238,7 @@ void LatticeDrape::cut_emit(RoadRibbonTile& mesh, const DrapeVertex& a, const Dr
 }
 
 void LatticeDrape::add(RoadRibbonTile& mesh, const DrapeVertex& a, const DrapeVertex& b, const DrapeVertex& c, double raise, double tolerance_m) {
+    const StageTimer timer("drape.add");
     ++stats_.triangles_in;
     const double tol = tolerance_m >= 0 ? tolerance_m : tol_;
     {
@@ -322,6 +326,7 @@ void LatticeDrape::add(RoadRibbonTile& mesh, const DrapeVertex& a, const DrapeVe
 }
 
 void LatticeDrape::add_ramp(RoadRibbonTile& mesh, const DrapeVertex& a, const DrapeVertex& b, const DrapeVertex& c, double raise) {
+    const StageTimer timer("drape.add_ramp");
     ++stats_.triangles_in;
     const DrapeVertex* corner[3] = {&a, &b, &c};
     double zc[3];
