@@ -1,5 +1,6 @@
 // Railways R1/R2: the g2m.rail.geom deriver (inputs, DEM discovery, derive). See g2m/layer/rail_geom_tile.h.
 #include "g2m/layer/rail_geom_tile.h"
+#include "g2m/core/cancel.h"
 #include "g2m/core/hash.h"
 #include "g2m/layer/src_osm.h"
 #include "g2m/layer/terrain_layers.h"
@@ -64,6 +65,7 @@ Result<std::vector<InputTileRef>> RailGeomDeriver::additional_inputs_for(const D
 }
 
 Result<DeriveResult> RailGeomDeriver::derive(const DeriveRequest& request) const {
+    if (cancel_requested()) return cancelled_error();   // item K: first check; deeper ones where a step runs long
     auto window = make_window(request); if (!window) return window.error();
     auto expected = inputs_for(request.target);
     auto dem_refs = rail_dem_dependencies(window->world, request.target, builtin_rail_rules_de(), 1024, true); if (!dem_refs) return dem_refs.error();

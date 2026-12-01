@@ -1,4 +1,5 @@
 #include "g2m/layer/road_junction.h"
+#include "g2m/core/cancel.h"
 #include "g2m/core/det_math.h"
 #include "g2m/layer/road_attributes.h"
 #include "g2m/layer/road_cross_section.h"
@@ -1041,6 +1042,7 @@ Result<std::vector<RoadJunction>> build_road_junctions(const RoadGeomTile& tile,
     std::map<std::int64_t, Info> info;   // ascending node id
     std::size_t junction_nodes = 0;
     for (const auto& node : graph.nodes) {
+        if (cancel_requested()) return cancelled_error();   // item K
         const std::uint32_t degree = context.degree(node.osm_id);
         if (degree < 3) continue;
         ++junction_nodes;

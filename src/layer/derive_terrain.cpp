@@ -1,6 +1,7 @@
 // src/layer/derive_terrain.cpp - see g2m/layer/derive_terrain.h.
 
 #include "g2m/layer/derive_terrain.h"
+#include "g2m/core/cancel.h"
 
 #include "decoded_elev_memo.h"
 #include "g2m/core/hash.h"
@@ -57,6 +58,7 @@ std::vector<InputTileRef> ElevBaseDeriver::inputs_for(const TileKey& target) con
 }
 
 Result<DeriveResult> ElevBaseDeriver::derive(const DeriveRequest& request) const {
+    if (cancel_requested()) return cancelled_error();   // item K: first check; deeper ones where a step runs long
     if (request.target.level != 0) {
         return make_error(ErrorCode::InvalidArgument, "elev.base: only level 0 is implemented");
     }
@@ -145,6 +147,7 @@ std::vector<InputTileRef> TerrainHeightDeriver::inputs_for(const TileKey& target
 }
 
 Result<DeriveResult> TerrainHeightDeriver::derive(const DeriveRequest& request) const {
+    if (cancel_requested()) return cancelled_error();   // item K: first check; deeper ones where a step runs long
     const int level = request.target.level;
     if (level < 0 || level > kTerrainMaxLevel) {
         return make_error(ErrorCode::InvalidArgument, "terrain.height: level out of range [0, kTerrainMaxLevel]");

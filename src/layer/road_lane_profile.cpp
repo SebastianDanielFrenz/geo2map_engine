@@ -1,5 +1,6 @@
 // Street fidelity P3, layer 3, phase R3 (road_lane_profile.h; design docs/street_fidelity/p3_lane_surface_design.md 2.4).
 #include "g2m/layer/road_lane_profile.h"
+#include "g2m/core/cancel.h"
 #include "g2m/core/det_math.h"
 #include "strict_json.h"
 #include <algorithm>
@@ -3983,7 +3984,10 @@ std::size_t uf_find(std::vector<std::size_t>& p, std::size_t x) {
 MergedProfiles solve_components(const LaneProfileSolver& solver, const SurfacePlan& plan, const SurfacePlanRules& sr, const LaneProfileRules& rules) {
     std::vector<ComponentProfile> profiles;
     profiles.reserve(plan.components.size());
-    for (std::size_t i = 0; i < plan.components.size(); ++i) profiles.push_back(solver.solve(i));
+    for (std::size_t i = 0; i < plan.components.size(); ++i) {
+        if (cancel_requested()) return MergedProfiles{};   // item K: the caller (solve_lane_surfaces) discards a cancelled solve
+        profiles.push_back(solver.solve(i));
+    }
     return merge_components(plan.components, std::move(profiles), [&](const SurfaceComponent& m) { return solver.solve(m); }, sr, rules);
 }
 
@@ -4048,6 +4052,7 @@ MergedProfiles merge_components(std::vector<SurfaceComponent> components, std::v
             if (m.truncated) m.fallback = SurfaceFallback::Truncated;
             else if (static_cast<std::int64_t>(m.ways.size()) > sr.component_max_ways) m.fallback = SurfaceFallback::OverWays;
             else if (m.extent_m > static_cast<double>(sr.component_max_extent_m)) m.fallback = SurfaceFallback::OverExtent;
+            if (cancel_requested()) return out;   // item K: partial, discarded by the caller
             np.push_back(resolve(m));
             nc.push_back(std::move(m));
             nr.push_back(round);

@@ -94,6 +94,13 @@ public:
 
     bool offline() const;
 
+    // Cooperative cancel of RUNNING derivations (item K, g2m/core/cancel.h): with `on`, every derive in flight stops at its
+    // next check (between discovery stages, inputs and the deriver's own loops) and answers 503 "cancelled" (kCancelledMessage);
+    // nothing is written for it and it is never cached. New requests that would derive answer the same until the flag is cleared
+    // with cancel_derives(false); requests served from the store are unaffected. Any thread.
+    void cancel_derives(bool on = true);
+    bool derives_cancelled() const;
+
     // What on-demand acquisition is doing now (the client's progress line). enabled = false when no acquisition status
     // source is configured.
     AcquisitionStatus acquisition_status() const override;

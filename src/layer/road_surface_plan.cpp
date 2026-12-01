@@ -1,5 +1,6 @@
 // Street fidelity P3, layer 2 planning, phase R2 (road_surface_plan.h; design docs/street_fidelity/p3_lane_surface_design.md 2.3/2.5).
 #include "g2m/layer/road_surface_plan.h"
+#include "g2m/core/cancel.h"
 #include "g2m/core/det_math.h"
 #include "strict_json.h"
 #include <algorithm>
@@ -814,7 +815,7 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
     for (std::size_t i = 1; i < nw.size(); ++i)
         if (nw[i].first == nw[i - 1].first && !is_outside(nw[i].first) && (shared.empty() || shared.back() != nw[i].first)) shared.push_back(nw[i].first);
     GraphCache cache;
-    for (const auto id : shared) graph_at(cache, builder, id, rr, lg);
+    for (const auto id : shared) { if (cancel_requested()) return plan; graph_at(cache, builder, id, rr, lg); }   // item K: partial plan, discarded by solve_lane_surfaces
     // R6 item 9: an aux-lane walk reads only covered nodes (an absent graph tile's node gives the empty graph, which stops it)
     static const NodeLaneGraph kNoGraph{};
     const auto graph_of = [&](std::int64_t n) -> const NodeLaneGraph& { return is_outside(n) ? kNoGraph : graph_at(cache, builder, n, rr, lg); };
@@ -829,6 +830,7 @@ SurfacePlan plan_road_surfaces(const RoadReferenceBuilder& builder, const RoadRu
     std::vector<SurfaceWay> sw(nways);
     std::vector<WayGeom> geom(nways);
     for (std::size_t i = 0; i < nways; ++i) {
+        if (cancel_requested()) return plan;   // item K
         sw[i].way_id = g.ways[i].osm_id;
         geom[i] = way_geom(g, g.ways[i]);
         sw[i].length_m = geom[i].length;

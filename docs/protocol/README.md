@@ -226,3 +226,9 @@ layer; the credits screen) answer the full entry, the Mapterhorn `catalogue` lis
 `credits_screen_note` line (GLO-30: it is a surface model). Geofabrik is not named in any of it.
 Other methods than GET/HEAD: 405; no credits provider configured: 404. See docs/pipeline/acquisition.md, "Credits and licences".
 
+## Cancelled derivations (503 "cancelled")
+
+A server whose `cancel_derives` flag is set (the in-process service does this when it shuts down) answers a request that would
+derive, or is deriving, with 503 and the message `cancelled` (`kCancelledMessage`), no `Retry-After` beyond the usual minimum, no
+body. It is not a failure of the tile: nothing was written, nothing is cached, and the same request derives normally once the flag
+is cleared. Requests the derived store can answer are served as before. docs/pipeline/terrain.md "Cancelling running derives".

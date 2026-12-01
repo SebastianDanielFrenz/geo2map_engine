@@ -241,6 +241,13 @@ public:
     // sorted by layer; empty in remote mode. Poll at a human rate (it allocates), the counters themselves cost a relaxed
     // atomic add on the resolve path. See g2m/server/server.h LayerCounters.
     std::vector<LayerCounters> layer_counters() const;
+
+    // Cooperative cancel of RUNNING derivations (item K; Server::cancel_derives): with `on`, every derive in flight stops at its
+    // next check and its tickets end as TileState::Cancelled; nothing is written for it and nothing is cached. New requests that
+    // would derive are cancelled the same way until cancel_derives(false) (requests served from the store are unaffected). The
+    // destructor does this itself, so quitting no longer waits for the longest running derive. A world switch calls it, lets the
+    // running jobs drain, and clears it. Any thread.
+    void cancel_derives(bool on = true);
     // Pre-bake check (start check): is the derived store complete for this release? For each listed layer (empty = every
     // derived layer of the manifest, i.e. not g2m.src.*) and each level in [min_level, max_level] it reports how many
     // tiles of the layer's coverage have a row, how many are missing and how many rows lie outside the coverage; one
