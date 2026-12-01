@@ -8,6 +8,7 @@
 //   - the shadowing check of later extracts removed                        -> "(e) two extracts ..."
 //   - relation choice "longer wins" turned into "first wins"               -> "(e) two extracts ..." (when the fixtures differ in a relation)
 
+#include "test_tmp.h"
 #include "g2m/core/geo/utm.h"
 #include "g2m/core/geom/project.h"
 #include "g2m/decode/osm/pbf_reader.h"
@@ -38,7 +39,7 @@ std::string fixture(const char* name) { return std::string(G2M_SOURCE_DIR) + "/t
 
 fs::path fresh_dir(const char* name) {
     static std::atomic<int> n{0};
-    auto p = fs::temp_directory_path() / ("g2m_osmtile_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
+    auto p = g2m_test::temp_root() / ("g2m_osmtile_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
     fs::remove_all(p);
     return p;
 }

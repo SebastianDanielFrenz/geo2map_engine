@@ -1,6 +1,7 @@
 // tests/unit/test_store_import.cpp - g2m::import::import_store (docs/pipeline/terrain.md "Importing a finished bake
 // from another store"): same-rid merge of one derived store into another, in-sqlite and blob-file bodies.
 
+#include "test_tmp.h"
 #include "g2m/core/tile_key.h"
 #include "g2m/import/store_import.h"
 #include "g2m/layer/release.h"
@@ -22,25 +23,9 @@ using namespace g2m::import;
 
 namespace {
 
-class TempDir {
+class TempDir : public g2m_test::ScopedTempDir {
 public:
-    explicit TempDir(const std::string& tag) {
-        static std::atomic<std::uint64_t> counter{0};
-        const auto now = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        path_ = std::filesystem::temp_directory_path() /
-                ("g2m_test_" + tag + "_" + std::to_string(now) + "_" + std::to_string(counter.fetch_add(1)));
-        std::filesystem::create_directories(path_);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
+    explicit TempDir(const std::string& tag) : ScopedTempDir(tag) {}
 };
 
 ReleaseId make_rid(std::uint8_t v) {

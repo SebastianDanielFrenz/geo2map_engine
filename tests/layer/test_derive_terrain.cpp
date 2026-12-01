@@ -9,6 +9,7 @@
 // dem.cpp) - so this is a correctness check against the raw DGM1 data, not
 // just a round-trip-through-the-same-pipeline self-consistency check.
 
+#include "test_tmp.h"
 #include "g2m/core/cancel.h"
 #include <atomic>
 #include "g2m/core/raster.h"
@@ -53,25 +54,9 @@ namespace {
 // Same collision-avoidance shape as tests/unit/test_import_e2e.cpp's own
 // TempDir (duplicated rather than shared - that one is private to
 // tests/unit, this test lives in tests/layer).
-class TempDir {
+class TempDir : public g2m_test::ScopedTempDir {
 public:
-    explicit TempDir(const std::string& tag) {
-        static std::atomic<std::uint64_t> counter{0};
-        const auto now = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        path_ = std::filesystem::temp_directory_path() /
-                ("g2m_test_" + tag + "_" + std::to_string(now) + "_" + std::to_string(counter.fetch_add(1)));
-        std::filesystem::create_directories(path_);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
+    explicit TempDir(const std::string& tag) : ScopedTempDir(tag) {}
 };
 
 // The fixture region itself (testdata/fixtures/regions.json's "fixture"

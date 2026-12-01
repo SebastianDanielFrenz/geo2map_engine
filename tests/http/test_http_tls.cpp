@@ -2,6 +2,7 @@
 // closed. A local TLS server with a self-signed, test-only certificate (tools/tls_fixture_server.py, run with Python)
 // stands in for a remote source; nothing leaves 127.0.0.1. Skips with a message when no Python is on the path.
 
+#include "test_tmp.h"
 #include "g2m/http/http_fetcher.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -55,7 +56,7 @@ struct TlsServer {
 
     TlsServer(int max_connections, const std::string& tag, const std::string& leaf = "test_server") {
         const std::filesystem::path src = G2M_SOURCE_DIR;
-        port_file = std::filesystem::temp_directory_path() / ("g2m_tls_port_" + tag + ".txt");
+        port_file = g2m_test::temp_root() / ("g2m_tls_port_" + tag + ".txt");
         std::filesystem::remove(port_file);
         const std::string cmd = "\"" + python_exe() + "\" \"" + (src / "tools" / "tls_fixture_server.py").string() + "\" \"" +
                                 (src / "testdata" / "tls" / (leaf + "_cert.pem")).string() + "\" \"" +
@@ -125,7 +126,7 @@ TEST_CASE("https: an untrusted certificate is refused; naming it as the CA accep
     }
     {
         // a bundle that exists but is not this server's certificate: refused
-        const auto other = std::filesystem::temp_directory_path() / "g2m_tls_other_ca.pem";
+        const auto other = g2m_test::temp_root() / "g2m_tls_other_ca.pem";
         {
             std::ofstream o(other);
             o << "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUZ3JhbmRvbWNlcnRpZmljYXRlMAoGCCqGSM49BAMCMBEx\n-----END CERTIFICATE-----\n";

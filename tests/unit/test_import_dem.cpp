@@ -6,6 +6,7 @@
 // 474/5560 and 475/5560). Mirrors test_import_resolve.cpp's own fixture-
 // reading conventions (fixtures_dir(), read_file()).
 
+#include "test_tmp.h"
 #include "g2m/core/raster.h"
 #include "g2m/core/tile_key.h"
 #include "g2m/decode/dgm1.h"
@@ -251,7 +252,7 @@ TEST_CASE("import: a synthetic differing duplicate is reported and copies[0] win
     const std::vector<std::byte> outer_bytes = outer.build();
 
     const std::string path =
-        (std::filesystem::temp_directory_path() / "g2m_test_dgm1_differing_dup.zip").string();
+        (g2m_test::temp_root() / "g2m_test_dgm1_differing_dup.zip").string();
     {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(outer_bytes.data()), static_cast<std::streamsize>(outer_bytes.size()));
@@ -447,7 +448,7 @@ TEST_CASE("import: a level-2 tile spanning three DGM1 km squares on one axis is 
     const std::vector<std::byte> outer_bytes = outer.build();
 
     const std::string path =
-        (std::filesystem::temp_directory_path() / "g2m_test_dgm1_three_square_span.zip").string();
+        (g2m_test::temp_root() / "g2m_test_dgm1_three_square_span.zip").string();
     {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(outer_bytes.data()), static_cast<std::streamsize>(outer_bytes.size()));

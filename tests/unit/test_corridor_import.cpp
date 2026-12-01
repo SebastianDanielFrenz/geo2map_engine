@@ -6,6 +6,7 @@
 // Every check carries a recorded sabotage in its comment: the one-line source
 // change that makes it fail (verified by hand when the test was written).
 
+#include "test_tmp.h"
 #include "g2m/core/hash.h"
 #include "g2m/core/raster.h"
 #include "g2m/core/tile_key.h"
@@ -81,7 +82,7 @@ std::vector<std::byte> bytes_of(const std::string& s) {
 
 std::string write_zip(const std::string& name, const ZipBuilder& zb) {
     const std::vector<std::byte> bytes = zb.build();
-    const std::string path = (std::filesystem::temp_directory_path() / name).string();
+    const std::string path = (g2m_test::temp_root() / name).string();
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     return path;

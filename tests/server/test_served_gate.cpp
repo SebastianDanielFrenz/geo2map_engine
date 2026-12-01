@@ -6,6 +6,7 @@
 //                                                                                "a tile whose halo is not final" (the Refused step)
 //   - ServedGate::serve skipping the missing-inputs check (`if (false)`)     -> "a tile whose halo is not final"
 
+#include "test_tmp.h"
 #include "g2m/server/served_gate.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -23,7 +24,7 @@ namespace {
 
 std::filesystem::path fresh_dir(const char* name) {
     static std::atomic<int> n{0};
-    auto p = std::filesystem::temp_directory_path() / ("g2m_served_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
+    auto p = g2m_test::temp_root() / ("g2m_served_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
     std::filesystem::remove_all(p);
     return p;
 }

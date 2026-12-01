@@ -438,6 +438,8 @@ cmake --build --preset release
 ctest --preset release --output-on-failure
 ```
 
+**Test temp directories.** Tests never create folders in the system temp dir. `tests/support/test_tmp.h` is the one helper: each test process gets its own root `<base>/g2m_run_<pid>_<time>` (`temp_root()`, `fresh_path(tag)`, RAII `ScopedTempDir` that retries removal on Windows and reports a leftover on stderr), removed when the process ends, pass or fail (Catch listener in `catch_main.cpp` plus `atexit`). `<base>` is env `G2M_TEST_TMP`, else `<build tree>/test_tmp` (compile definition), else the system temp dir. A test that needs a temp path uses these; a new `std::filesystem::temp_directory_path()` in a test is a leak.
+
 CI (see `tools/ci.ps1` header and `CLAUDE.md` for the exact legs):
 
 ```powershell

@@ -9,6 +9,7 @@
 //   - Terrarium offset 32768 -> 32767 in the test's encoder is not a sabotage of the product; the product-side one is
 //     decode/terrarium_dem.cpp's offset: every height check fails by 1 m.
 
+#include "test_tmp.h"
 #include "g2m/acquire/mapterhorn.h"
 #include "g2m/core/det_math.h"
 #include "g2m/core/geo/utm.h"
@@ -39,7 +40,7 @@ constexpr double kLon = 8.5, kLat = 50.0;    // inside UTM 32N
 
 std::filesystem::path fresh_dir(const char* name) {
     static std::atomic<int> n{0};
-    auto p = std::filesystem::temp_directory_path() / ("g2m_mh_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
+    auto p = g2m_test::temp_root() / ("g2m_mh_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
     std::filesystem::remove_all(p);
     return p;
 }

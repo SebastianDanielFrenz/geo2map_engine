@@ -12,6 +12,7 @@
 // imported tile ends up pinned and that evicting under a tiny cap
 // therefore leaves them all in place.
 
+#include "test_tmp.h"
 #include "g2m/client/cache.h"
 #include "g2m/client/in_process_transport.h"
 #include "g2m/core/tile_key.h"
@@ -56,25 +57,9 @@ std::string fixtures_dir() { return std::string(G2M_SOURCE_DIR) + "/testdata/fix
 // server_test_util.h's own TempDir uses, duplicated here rather than
 // pulled into g2m_unit_tests from the g2m_server_tests-only helper
 // header), removed (best effort) on destruction.
-class TempDir {
+class TempDir : public g2m_test::ScopedTempDir {
 public:
-    explicit TempDir(const std::string& tag) {
-        static std::atomic<std::uint64_t> counter{0};
-        const auto now = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        path_ = std::filesystem::temp_directory_path() /
-                ("g2m_test_" + tag + "_" + std::to_string(now) + "_" + std::to_string(counter.fetch_add(1)));
-        std::filesystem::create_directories(path_);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
+    explicit TempDir(const std::string& tag) : ScopedTempDir(tag) {}
 };
 
 // Same bbox-only region helper as test_import_dem.cpp's resolve_bbox_region:

@@ -4,6 +4,7 @@
 // size is exact).
 #pragma once
 
+#include "test_tmp.h"
 #include "splitmix64.h"
 #include "synthetic.h"
 
@@ -23,25 +24,9 @@ namespace g2m_test {
 
 // A fresh directory under the system temp dir, removed (best effort) on
 // destruction. Anything holding files in it must be destroyed first.
-class TempDir {
+class TempDir : public g2m_test::ScopedTempDir {
 public:
-    explicit TempDir(const std::string& tag) {
-        static std::atomic<std::uint64_t> counter{0};
-        const auto now = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        path_ = std::filesystem::temp_directory_path() /
-                ("g2m_test_" + tag + "_" + std::to_string(now) + "_" + std::to_string(counter.fetch_add(1)));
-        std::filesystem::create_directories(path_);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
+    explicit TempDir(const std::string& tag) : ScopedTempDir(tag) {}
 };
 
 // An encoded tile body of exactly `size` bytes (size >= 16), content from `seed`.

@@ -9,6 +9,7 @@
 // behind a shared_ptr, never by value or as a stack local.
 #pragma once
 
+#include "test_tmp.h"
 #include "g2m/core/geo/session_frame.h"
 #include "g2m/core/geo/utm.h"
 #include "g2m/core/tile_key.h"
@@ -135,25 +136,9 @@ private:
 
 // Same collision-avoidance shape as tests/layer/test_derive_terrain.cpp's
 // own TempDir (duplicated: that one is private to tests/layer).
-class TempDir {
+class TempDir : public g2m_test::ScopedTempDir {
 public:
-    explicit TempDir(const std::string& tag) {
-        static std::atomic<std::uint64_t> counter{0};
-        const auto now = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        path_ = std::filesystem::temp_directory_path() /
-                ("g2m_bridge_" + tag + "_" + std::to_string(now) + "_" + std::to_string(counter.fetch_add(1)));
-        std::filesystem::create_directories(path_);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
+    explicit TempDir(const std::string& tag) : ScopedTempDir(tag) {}
 };
 
 } // namespace g2m_bridge_test

@@ -1,6 +1,7 @@
 // Street fidelity P1 slice 5: roads.geom encoding 6 (design section 7) - cross-section and feature sections,
 // every validation rule of 7.2 on a crafted tile or body, encoding-5 read compatibility (7.3), the config hash
 // and release id (7.4).
+#include "test_tmp.h"
 #include "road_fixture.h"
 #include "g2m/core/bytes.h"
 #include "g2m/core/hash.h"
@@ -413,7 +414,7 @@ TEST_CASE("roads.geom config hash and release id carry the cross-section encodin
     }
 
     struct Temp {
-        std::filesystem::path path = std::filesystem::temp_directory_path() /
+        std::filesystem::path path = g2m_test::temp_root() /
             ("g2m_geom_rid_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         ~Temp() { std::error_code ec; std::filesystem::remove_all(path, ec); }
     } temp;

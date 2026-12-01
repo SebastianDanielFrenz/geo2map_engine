@@ -19,9 +19,15 @@ add_library(g2m_headless_env STATIC headless_env.cpp)
 target_include_directories(g2m_headless_env PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(g2m_headless_env PRIVATE g2m_warnings g2m_options)
 
+# Temp directories for tests (test_tmp.h): root from env G2M_TEST_TMP, else <build>/test_tmp, else the system temp dir.
+add_library(g2m_test_tmp STATIC test_tmp.cpp)
+target_include_directories(g2m_test_tmp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(g2m_test_tmp PRIVATE G2M_TEST_TMP_DEFAULT="${CMAKE_BINARY_DIR}/test_tmp")
+target_link_libraries(g2m_test_tmp PRIVATE g2m_warnings g2m_options)
+
 add_library(g2m_test_catch_main STATIC catch_main.cpp)
 target_link_libraries(g2m_test_catch_main
-  PUBLIC  Catch2::Catch2 g2m_headless_env
+  PUBLIC  Catch2::Catch2 g2m_headless_env g2m_test_tmp
   PRIVATE g2m_warnings g2m_options
 )
 

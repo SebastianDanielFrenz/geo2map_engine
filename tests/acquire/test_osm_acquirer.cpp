@@ -1,5 +1,6 @@
 // [acquisition][osm]: the OSM acquirer against an in-memory Geofabrik double that serves the committed Hoechst fixture
 // PBF (testdata/fixtures/osm) under dated URLs, with Range, If-Match, ETag and .md5 files. No outside network.
+#include "test_tmp.h"
 #include "g2m/acquire/md5.h"
 #include "g2m/acquire/osm_acquirer.h"
 #include "g2m/acquire/raw_acquirers.h"
@@ -34,7 +35,7 @@ namespace {
 
 std::filesystem::path fresh_dir(const char* name) {
     static std::atomic<int> n{0};
-    auto p = std::filesystem::temp_directory_path() / ("g2m_osm_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
+    auto p = g2m_test::temp_root() / ("g2m_osm_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
     std::filesystem::remove_all(p);
     return p;
 }
