@@ -10,6 +10,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <system_error>
 #include <map>
 
 namespace g2m {
@@ -387,6 +390,53 @@ Result<ReleaseManifest> release_manifest_from_json(std::string_view text) {
         if (!rd.str(c, "name", cr.name) || !rd.hash(c, "table_hash", cr.table_hash)) return fail();
         m.classifiers.push_back(std::move(cr));
     }
+    return m;
+}
+
+} // namespace g2m
+
+namespace g2m {
+
+Result<void> write_release_manifest_file(const std::filesystem::path& store_dir, const ReleaseManifest& manifest) {
+    const std::filesystem::path dir = store_dir / "releases";
+    const std::filesystem::path file = dir / (to_hex(manifest.rid) + ".json");
+    const std::string text = to_json(manifest);
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec)) {
+        std::ifstream in(file, std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        if (in && ss.str() == text) return {};
+    }
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return make_error(ErrorCode::Io, "release manifest: cannot create " + dir.string());
+    std::filesystem::path tmp = file;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.flush();
+        if (!out) return make_error(ErrorCode::Io, "release manifest: cannot write " + tmp.string());
+    }
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::filesystem::remove(file, ec);
+        std::error_code ec2;
+        std::filesystem::rename(tmp, file, ec2);
+        if (ec2) return make_error(ErrorCode::Io, "release manifest: cannot rename " + tmp.string());
+    }
+    return {};
+}
+
+Result<ReleaseManifest> read_release_manifest_file(const std::filesystem::path& store_dir, std::string_view rid_hex) {
+    const std::filesystem::path file = store_dir / "releases" / (std::string(rid_hex) + ".json");
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return make_error(ErrorCode::NotFound, "release manifest: no file " + file.string());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    auto m = release_manifest_from_json(ss.str());
+    if (!m) return m.error();
+    if (to_hex(m->rid) != rid_hex) return make_error(ErrorCode::Malformed, "release manifest: file " + file.string() + " holds another release id");
     return m;
 }
 

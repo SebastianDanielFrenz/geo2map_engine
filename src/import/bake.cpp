@@ -30,6 +30,33 @@ TileKey ancestor_at(TileKey cur, int level) {
     return cur;
 }
 
+} // namespace
+
+namespace detail {
+
+ReleaseFlags release_flags_for(const std::vector<std::string>& layers) {
+    const auto has = [&](std::string_view name) { return std::find(layers.begin(), layers.end(), std::string(name)) != layers.end(); };
+    ReleaseFlags f;
+    f.classes = has(kTerrainClassLayer);
+    f.rail = has(kRailGeomLayer);
+    f.carved = f.classes || has(kTerrainCarvedLayer);
+    f.geometry = f.carved || has(kRoadGeomLayer);
+    f.roads = f.geometry || has(kRoadGraphLayer);
+    f.fields = has(kFieldsGeomLayer);
+    f.soil = has(kSoilGridLayer);
+    return f;
+}
+
+Result<ReleaseManifest> target_manifest(TileStore& sources, const std::string& scope, const std::vector<std::string>& layers,
+                                        bool lane_surfaces) {
+    const ReleaseFlags f = release_flags_for(layers);
+    BuiltinTerrainDerivers derivers;
+    derivers.geometry = RoadGeomDeriver(RoadGeomDeriverOptions{lane_surfaces});
+    LocalReleaseParams params = builtin_local_release_params(scope, derivers, /*sources=*/{}, f.roads, f.geometry, f.carved,
+                                                             f.classes, f.rail, f.fields, f.soil);
+    return make_local_release(sources, params);
+}
+
 // Every level-2 (1024 m) tile a Coverage lists, in no particular order
 // (release.h's own ZoneCoverage/CoverageRun fields are public exactly so
 // callers like this one can walk them directly).
@@ -85,6 +112,10 @@ std::vector<TileKey> targets_at_level(const std::vector<TileKey>& l2_tiles, int 
     return cur;
 }
 
+} // namespace detail
+
+namespace {
+
 } // namespace
 
 Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::string& scope, const BakeOptions& options) {
@@ -95,13 +126,10 @@ Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::strin
         return make_error(ErrorCode::InvalidArgument, "bake: options.layers is empty");
     }
 
-    const bool include_classes = std::find(options.layers.begin(), options.layers.end(), std::string(kTerrainClassLayer)) != options.layers.end();
-    const bool include_rail = std::find(options.layers.begin(), options.layers.end(), std::string(kRailGeomLayer)) != options.layers.end();
-    const bool include_carved = include_classes || std::find(options.layers.begin(), options.layers.end(), std::string(kTerrainCarvedLayer)) != options.layers.end();
-    const bool include_geometry = include_carved || std::find(options.layers.begin(), options.layers.end(), std::string(kRoadGeomLayer)) != options.layers.end();
-    const bool include_roads = include_geometry || std::find(options.layers.begin(), options.layers.end(), std::string(kRoadGraphLayer)) != options.layers.end();
-    const bool include_fields = std::find(options.layers.begin(), options.layers.end(), std::string(kFieldsGeomLayer)) != options.layers.end();
-    const bool include_soil = std::find(options.layers.begin(), options.layers.end(), std::string(kSoilGridLayer)) != options.layers.end();
+    const detail::ReleaseFlags flags = detail::release_flags_for(options.layers);
+    const bool include_classes = flags.classes, include_rail = flags.rail, include_carved = flags.carved,
+               include_geometry = flags.geometry, include_roads = flags.roads, include_fields = flags.fields,
+               include_soil = flags.soil;
     BuiltinTerrainDerivers derivers;
     derivers.geometry = RoadGeomDeriver(RoadGeomDeriverOptions{options.lane_surfaces});
     LocalReleaseParams params = builtin_local_release_params(scope, derivers, /*sources=*/{}, include_roads, include_geometry, include_carved, include_classes, include_rail, include_fields, include_soil);
@@ -109,6 +137,9 @@ Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::strin
     if (!manifest_r) return manifest_r.error();
     const ReleaseManifest manifest = std::move(manifest_r).value();
     const std::string rid_hex = to_hex(manifest.rid);
+    // The manifest next to the derived store: a later release reads the old layer versions and config hashes from it
+    // when it carries rows across a release id change (carry.h). Best effort, never fails a bake.
+    (void)write_release_manifest_file(derived.config().dir, manifest);
 
     LocalSourceUpstream local_upstream(sources);
     ServerConfig config;
@@ -128,14 +159,14 @@ Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::strin
         if (!rl) {
             return make_error(ErrorCode::InvalidArgument, "bake: unknown layer '" + layer + "'");
         }
-        Result<std::vector<TileKey>> l2_tiles = level2_tiles_of(rl->coverage);
+        Result<std::vector<TileKey>> l2_tiles = detail::level2_tiles_of(rl->coverage);
         if (!l2_tiles) return l2_tiles.error();
 
         BakeLayerReport layer_report;
         layer_report.layer = layer;
         for (int level = options.min_level; level <= options.max_level; ++level) {
             if (!has_level(rl->desc.levels, level)) continue;
-            std::vector<TileKey> targets = targets_at_level(*l2_tiles, level);
+            std::vector<TileKey> targets = detail::targets_at_level(*l2_tiles, level);
             if (!options.only_keys.empty())
                 std::erase_if(targets, [&](const TileKey& t) { return std::find(options.only_keys.begin(), options.only_keys.end(), t) == options.only_keys.end(); });
             std::sort(targets.begin(), targets.end(), [](const TileKey& a, const TileKey& b) {
