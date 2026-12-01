@@ -1,4 +1,5 @@
 #include "g2m/layer/road_geom_tile.h"
+#include "g2m/layer/stage_timer.h"
 #include "g2m/layer/road_completion.h"
 #include "g2m/layer/road_furniture.h"
 #include "g2m/layer/road_junction.h"
@@ -297,6 +298,8 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
     const RoadProfileLimits& limits, const RoadGraph* context, const RoadRules& rules,
     const RoadCompletionOptions& completion, RoadCompletionStats* completion_stats, const RoadUnderpassOptions& underpass,
     const RoadLaneSurfaceOptions& lanes) {
+    std::optional<StageTimer> st;   // stage timers (stage_timer.h): off unless a sink is installed
+    st.emplace("derive.build_tile.validate");
     const auto valid = validate_road_graph_tile(graph); if (!valid) return valid.error();
     const auto contains_tile_ways = [&](const RoadGraph& g) -> Result<void> {
         const auto contained = validate_road_graph(g); if (!contained) return contained.error();
@@ -315,6 +318,7 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
             if (it == context->ways.end() || !(*it == way)) return invalid("context lacks a tile way");
         }
     }
+st.emplace("derive.build_tile.reference_builder");
     const auto builder = RoadReferenceBuilder::make(context ? *context : graph.graph); if (!builder) return builder.error();
     // Underpass decks (D53): the finder masks every ground profile below (strict, retry, ground completion) through
     // the limits, and names the decks served afterwards.
@@ -323,6 +327,7 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
     // G2M-024: the chord bound of the reference fits is de.json's reference block (zero = off), whatever the caller set.
     profile_limits.reference.chord_half_width_factor = static_cast<double>(rules.reference.chord_half_width_percent) / 100.0;
     profile_limits.reference.chord_margin_m = static_cast<double>(rules.reference.chord_margin_mm) / 1000.0;
+st.emplace("derive.build_tile.underpass_finder");
     if (underpass.enabled && rules.underpass.enabled) {
         const RoadGraph& crossings = underpass.crossings ? *underpass.crossings : context ? *context : graph.graph;
         if (underpass.crossings) { const auto ok = contains_tile_ways(crossings); if (!ok) return invalid("crossing graph lacks a tile way"); }
@@ -332,6 +337,7 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
     RoadGeomTile result; result.source = graph;
     if (underpass.enabled) result.encoding = kRoadGeomEncoding;
     // Lane surfaces (R5): the solver over the context first; its solved ways are fitted on its frame below.
+st.emplace("derive.build_tile.lane_solve");
     const LaneSurfaceRules lane_rules = lanes.rules ? *lanes.rules : LaneSurfaceRules{};
     std::optional<ServedLaneSurfaces> served;
     RoadProfileLimits lane_limits = profile_limits;
@@ -343,6 +349,7 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
     }
     // per entry (lane surfaces on): the cut station along the solver's whole-way fit of a kind-1 candidate, else -1
     std::vector<double> lane_cut;
+st.emplace("derive.build_tile.strict_profiles");
     // Strict pass: one accepted profile or one explicit decline per stretch.
     for (const auto& way : graph.graph.ways) {
         const auto stretches = builder->stretches(way.osm_id); if (!stretches) return stretches.error();
@@ -363,10 +370,12 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
         }
     }
     // Completion tier (design 6.6): off unless asked for; adds flagged profiles, never touches an accepted one.
+st.emplace("derive.build_tile.completion");
     if (completion.enabled) {
         const auto done = complete_road_profiles(result.entries, result.origins, *builder, dem, graph.key.zone, profile_limits, completion, completion_stats);
         if (!done) return done.error();
     }
+st.emplace("derive.build_tile.cross_sections_features");
     // Cross-sections never read the DEM; they are stored only where a profile (hence a reference) exists.
     for (std::size_t index = 0; index < result.entries.size(); ++index) {
         auto& entry = result.entries[index];
@@ -403,6 +412,7 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
         result.features.insert(result.features.end(), features->begin(), features->end());
     }
     // Section 9 records (R5): before the junctions and the furniture, which read a kind-1 entry's solved edges through them.
+st.emplace("derive.build_tile.lane_records");
     if (served) {
         const auto& L = lane_rules.surface_limits();
         auto& section = result.lane_surfaces;
@@ -430,16 +440,19 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
     }
     // Encoding 7 (design 5.1): the junctions the tile can resolve, kept where the owner node lies in this tile; then the
     // furniture of the tile's entries and of the owned junctions; then one origin per entry.
+st.emplace("derive.build_tile.junctions");
     auto junctions = build_road_junctions(result, *builder, rules); if (!junctions) return junctions.error();
     for (auto& j : *junctions) {
         const auto* owner = graph_node(graph.graph, j.nodes.front());
         if (owner && road_tile_contains(graph.key, owner->position)) result.junctions.push_back(std::move(j));
     }
+st.emplace("derive.build_tile.furniture");
     auto furniture = build_road_furniture(result, *builder, result.junctions, rules); if (!furniture) return furniture.error();
     result.furniture = std::move(*furniture);
     if (result.origins.empty()) result.origins.assign(result.entries.size(), RoadProfileOrigin{});
     // Encoding 9 (D56): the decks the masked ground profiles were fitted over, recomputed on the stored reference (the
     // very reference the profile pass masked on, so the same spans).
+st.emplace("derive.build_tile.underpass_spans");
     if (finder) for (std::size_t index = 0; index < result.entries.size(); ++index) {
         const auto& entry = result.entries[index];
         if (!entry.profile || entry.profile->attributes.bridge || entry.profile->attributes.tunnel) continue;
@@ -452,6 +465,7 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
             result.underpasses.push_back(std::move(u));
         }
     }
+st.emplace("derive.build_tile.gores_components");
     if (served) {
         auto& section = result.lane_surfaces;
         for (const auto& g : served->gores) {
@@ -469,6 +483,7 @@ Result<RoadGeomTile> build_road_geom_tile(const RoadGraphTile& graph, const Road
         std::sort(section.components.begin(), section.components.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         section.components.erase(std::unique(section.components.begin(), section.components.end()), section.components.end());
     }
+st.emplace("derive.build_tile.final_validate");
     const auto check = validate_road_geom_tile(result); if (!check) return check.error();
     return result;
 }

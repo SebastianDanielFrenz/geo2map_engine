@@ -1,4 +1,5 @@
 #include "g2m/layer/road_geom_tile.h"
+#include "g2m/layer/stage_timer.h"
 #include "g2m/layer/terrain_layers.h"
 #include "g2m/core/hash.h"
 #include "g2m/server/builtin_release.h"
@@ -258,4 +259,44 @@ TEST_CASE("roads.geom dependency closure keeps every tile an earlier round named
     REQUIRE(partial);
     CHECK_FALSE(complete);
     CHECK(*partial == std::vector<InputTileRef>{a, b});
+}
+TEST_CASE("roads.geom stage timers: off changes nothing, on records the stages and leaves the bytes alone", "[layer][road_geom][stage_timer]") {
+    const auto graph = source(); RoadGeomDeriver deriver;
+    std::vector<InputTile> inputs{input(std::string(kRoadGraphLayer), graph.key, *encode_road_graph(graph))};
+    const auto deps = deriver.additional_inputs_for({graph.key, 0, inputs}); REQUIRE(deps);
+    for (const auto& dep : *deps) {
+        if (dep.layer == kRoadGraphLayer) { inputs.push_back(input(dep.layer, dep.key, *encode_road_graph(*select_road_graph_tile(RoadGraph{}, dep.key)))); continue; }
+        HeightTile t; t.key = dep.key; t.h.fill(25600);
+        inputs.push_back(input(dep.layer, dep.key, *encode_height_tile(t), VerticalDatum::DHHN2016));
+    }
+    std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) { return a.ref < b.ref; });
+    set_stage_sink(nullptr);
+    const auto off = deriver.derive({graph.key, 0, inputs}); REQUIRE(off);
+    StageSink sink;
+    set_stage_sink(&sink);
+    const auto extra = deriver.additional_inputs_for({graph.key, 0, inputs}); REQUIRE(extra);
+    const auto on = deriver.derive({graph.key, 0, inputs});
+    set_stage_sink(nullptr);
+    REQUIRE(on);
+    CHECK(on->body == off->body);   // the timers never change the output
+    CHECK(on->datum == off->datum);
+    const auto entries = sink.entries();
+    const auto find = [&](const std::string& name) -> const StageSink::Entry* {
+        for (const auto& e : entries) if (e.name == name) return &e;
+        return nullptr;
+    };
+    for (const char* name : {"discover", "derive", "derive.decode_graph", "derive.dependencies", "derive.decode_inputs", "derive.merge_graphs",
+                             "derive.dem_sampler", "derive.build_tile", "derive.encode", "derive.build_tile.strict_profiles", "derive.build_tile.final_validate"}) {
+        CAPTURE(name);
+        const auto* e = find(name);
+        REQUIRE(e != nullptr);
+        CHECK(e->calls >= 1);
+    }
+    // inclusive: the whole derive is at least the sum of its direct children (clock jitter aside the exclusive time is >= 0)
+    const auto* whole = find("derive"); REQUIRE(whole);
+    CHECK(StageSink::exclusive_ns(entries, *whole) <= whole->ns);
+    // off again: nothing is recorded
+    sink.clear();
+    REQUIRE(deriver.derive({graph.key, 0, inputs}));
+    CHECK(sink.entries().empty());
 }
