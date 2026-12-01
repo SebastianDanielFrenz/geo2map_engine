@@ -24,7 +24,17 @@
 //                    until it goes online; retry_after_s = 0). Otherwise
 //                    retry_after_s > 0: an upstream or derivation is busy
 //                    or failed transiently; retry later.
+//   424 NotBaked     the layer is derivable and the tile is inside its coverage, but the derived store does not hold it
+//                    and the request said never_derive (TileRequest::never_derive; wire: request header "G2M-Derive:
+//                    never"). Nothing was derived or written; asking again without the flag derives it. Not definitive
+//                    (a later bake fills it): never cached ("no-store"). Only a request that carries the flag can get it.
 //   500 Internal     a server-side failure (store I/O, a deriver error).
+// never_derive covers exactly the requested layer's own derive step for that one request: the chain is derived store,
+// then upstreams (an upstream Ok counts; the flag is forwarded to it, and its NotBaked is ours), and a miss is NotBaked.
+// A request WITHOUT the flag for a layer that depends on another (carved/class need roads.geom) still derives the
+// dependency internally - keeping a dependency from deriving is the caller's job (request the dependency with the flag
+// first). With the flag on such a dependent layer no dependency is resolved at all: its derive step is skipped before any
+// input is looked at. A layer with no deriver (raw layers) ignores the flag: a miss stays 404 as before.
 // A pack or hashes response is 200 when every tile of the pack is present
 // or definitively absent, 404 when all 256 are absent, and 503 otherwise -
 // a 503 pack still carries every tile that was available, and its
@@ -54,6 +64,7 @@ enum class Status : std::uint16_t {
     BadRequest = 400,
     NotFound = 404,
     Gone = 410,
+    NotBaked = 424,
     Internal = 500,
     Unavailable = 503,
 };
@@ -107,6 +118,7 @@ struct TileRequest {
     std::string layer;
     TileKey key;
     std::optional<ContentHash> if_none_match;
+    bool never_derive = false; // true: never run a deriver for this request; a miss answers NotBaked (see above)
     friend bool operator==(const TileRequest&, const TileRequest&) = default;
 };
 struct TileResponse {

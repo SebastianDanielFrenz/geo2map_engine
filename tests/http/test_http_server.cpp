@@ -506,3 +506,21 @@ TEST_CASE("http: the credits route without a provider is 404", "[http][credits][
     REQUIRE(r);
     CHECK(r->status == 404);
 }
+
+TEST_CASE("http: G2M-Derive: never travels the header, answers 424 for a tile that is not baked and derives nothing", "[http][never_derive]") {
+    Stack st;
+    World& w = st.world;
+    // A derivable tile the store has not seen: with the flag, over HTTP and in process alike, 424 and no derive.
+    const TileKey k = home_tile(1, 0);
+    const Request flagged = TileRequest{w.release.rid, kSum, k, std::nullopt, true};
+    const Response over_http = st.client->send(flagged);
+    CHECK(meta_of(over_http).status == Status::NotBaked);
+    CHECK(same_response(over_http, w.in_process->send(flagged)));
+    // The same tile without the flag derives (200); afterwards the flag is served from the store (200, same bytes).
+    const Request plain = TileRequest{w.release.rid, kSum, k, std::nullopt};
+    const Response derived = st.client->send(plain);
+    REQUIRE(meta_of(derived).status == Status::Ok);
+    const Response now_baked = st.client->send(flagged);
+    CHECK(meta_of(now_baked).status == Status::Ok);
+    CHECK(same_response(derived, now_baked));
+}

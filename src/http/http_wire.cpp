@@ -98,6 +98,7 @@ std::optional<Status> protocol_status(int code) {
     case 400: return Status::BadRequest;
     case 404: return Status::NotFound;
     case 410: return Status::Gone;
+    case 424: return Status::NotBaked;
     case 500: return Status::Internal;
     case 503: return Status::Unavailable;
     default: return std::nullopt;
@@ -279,6 +280,9 @@ std::vector<Header> request_headers(const Request& request) {
     if (const auto* t = std::get_if<TileRequest>(&request); t && t->if_none_match) {
         add(h, "If-None-Match", etag_value(*t->if_none_match));
     }
+    if (const auto* t = std::get_if<TileRequest>(&request); t && t->never_derive) {
+        add(h, kHeaderDerive, std::string(kDeriveNever));
+    }
     return h;
 }
 
@@ -400,7 +404,8 @@ Response transport_failure(const Request& request, std::string what, std::uint32
 // ---- server side ----
 
 Result<Request> parse_request(std::string_view base_path, std::string_view method, std::string_view target,
-                              const std::vector<std::string_view>& if_none_match) {
+                              const std::vector<std::string_view>& if_none_match,
+                              const std::vector<std::string_view>& derive) {
     const auto malformed = [](std::string why) { return make_error(ErrorCode::Malformed, std::move(why)); };
     if (target.size() > kMaxTargetLength) return malformed("request target too long");
     const std::string prefix = std::string(base_path) + std::string(kApiPath);
@@ -421,6 +426,11 @@ Result<Request> parse_request(std::string_view base_path, std::string_view metho
             tile->if_none_match = *tag;
         }
         // Other endpoints ignore it (their bodies are not addressed by one hash).
+    }
+    if (derive.size() > 1) return malformed("more than one G2M-Derive header");
+    if (!derive.empty()) {
+        if (derive.front() != kDeriveNever) return malformed("G2M-Derive: the only value is \"never\"");
+        if (auto* tile = std::get_if<TileRequest>(&*parsed)) tile->never_derive = true;
     }
     return std::move(*parsed);
 }
@@ -494,8 +504,9 @@ Message encode_response(const Request& request, const Response& response) {
 }
 
 Message handle_request(ITransport& backend, std::string_view base_path, std::string_view method,
-                       std::string_view target, const std::vector<std::string_view>& if_none_match) {
-    auto req = parse_request(base_path, method, target, if_none_match);
+                       std::string_view target, const std::vector<std::string_view>& if_none_match,
+                       const std::vector<std::string_view>& derive) {
+    auto req = parse_request(base_path, method, target, if_none_match, derive);
     if (!req) {
         const ErrorCode c = req.error().code;
         const int status = c == ErrorCode::NotFound ? 404 : c == ErrorCode::Unsupported ? 405 : 400;

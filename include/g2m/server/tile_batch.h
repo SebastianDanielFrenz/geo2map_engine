@@ -28,6 +28,7 @@ struct BatchItem {
 struct BatchRequest {
     ReleaseId rid{};
     std::vector<BatchItem> items;
+    bool never_derive = false;   // one flag for the whole batch: every item is a TileRequest with never_derive (wire: G2M-Derive: never)
     friend bool operator==(const BatchRequest&, const BatchRequest&) = default;
 };
 
@@ -35,9 +36,11 @@ struct BatchRequest {
 //   Data         200: the container is in the result
 //   NotModified  304: the item's if_none_match equals the body hash
 //   Tombstone    404: definitively no data for this release (a tile no store, deriver or upstream has, outside coverage)
+//   NotBaked     424: the batch said never_derive and the derived store does not hold the item (see protocol.h); asking again
+//                without the flag derives it
 //   Pending      503: not available NOW; meta.retry_after_s > 0, or meta.degraded (offline: retrying will not help)
 //   Error        400 / 410 / 500 (meta.status, meta.message, 410: meta.newest_rid)
-enum class BatchState : std::uint8_t { Data = 0, NotModified = 1, Tombstone = 2, Pending = 3, Error = 4 };
+enum class BatchState : std::uint8_t { Data = 0, NotModified = 1, Tombstone = 2, Pending = 3, Error = 4, NotBaked = 5 };
 
 struct BatchResult {
     std::string layer;

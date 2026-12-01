@@ -366,4 +366,22 @@ TEST_CASE("check_store: reports rows missing per layer and level", "[import][car
         if (l.missing()) { CHECK(l.layer == "g2m.terrain.height"); CHECK(l.level == 3); }
     }
     CHECK(missing == 1);
+    // A row outside the coverage (same layer and level, a key the release does not name) is counted as extra and does
+    // not fill the hole: the row count is back at what it was, but the tile is still missing.
+    {
+        TileKey stray = gone->key;
+        stray.x += 100000;
+        TileHeader sh;
+        sh.layer = gone->layer;
+        sh.layer_version = 1;
+        sh.rid = m2->rid;
+        sh.key = stray;
+        REQUIRE(carry->put(TileAddress{w.r2, gone->layer, stray}, sh, std::vector<std::uint8_t>{1, 2, 3}).ok());
+        auto stray_check = check_store(*carry, *m2, kCarried, 0, 6);
+        REQUIRE(stray_check.ok());
+        CHECK_FALSE(stray_check->complete());
+        std::uint64_t extra = 0;
+        for (const auto& l : stray_check->levels) extra += l.extra;
+        CHECK(extra == 1);
+    }
 }

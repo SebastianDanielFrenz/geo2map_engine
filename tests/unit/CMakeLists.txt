@@ -36,6 +36,7 @@ add_executable(g2m_unit_tests
   test_tiler_cli_args.cpp
   test_bake.cpp
   test_carry.cpp
+  test_store_import.cpp
   test_osm_tag_probe.cpp
   test_structure_classify.cpp
   test_structure_floor.cpp

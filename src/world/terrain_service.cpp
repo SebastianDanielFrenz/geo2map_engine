@@ -176,8 +176,8 @@ struct TerrainService::Impl {
         return Ticket<T>(JobScheduler::make_finished(jk, type_id(typeid(T)), std::move(o)), nullptr);
     }
 
-    Fetched fetch_container(std::string_view layer, const TileKey& key) {
-        Response r = transport->send(Request{TileRequest{manifest.rid, std::string(layer), key, std::nullopt}});
+    Fetched fetch_container(std::string_view layer, const TileKey& key, bool never_derive = false) {
+        Response r = transport->send(Request{TileRequest{manifest.rid, std::string(layer), key, std::nullopt, never_derive}});
         auto* t = std::get_if<TileResponse>(&r);
         if (t == nullptr) return Fetched{Status::Internal, "non-tile response", {}};
         return Fetched{t->meta.status, std::move(t->meta.message), std::move(t->container)};
@@ -188,6 +188,11 @@ struct TerrainService::Impl {
         if (f.status == Status::NotFound) {
             o.state = TileState::Absent;
             o.message = f.message.empty() ? "not found" : f.message;
+            return o;
+        }
+        if (f.status == Status::NotBaked) {
+            o.state = TileState::NotBaked;
+            o.message = std::string(layer) + " " + to_string(key) + ": not baked" + (f.message.empty() ? "" : " (" + f.message + ")");
             return o;
         }
         o.state = TileState::Failed;
@@ -233,10 +238,10 @@ struct TerrainService::Impl {
                    }};
     }
 
-    Job job_road_geom(const TileKey& l2) {
-        return Job{{kKindRoadGeom, l2.packed(), 0}, &typeid(RoadGeomTile), [this, l2]() -> ErasedOutcome {
+    Job job_road_geom(const TileKey& l2, bool never_derive = false) {
+        return Job{{kKindRoadGeom, l2.packed(), never_derive ? 1u : 0u}, &typeid(RoadGeomTile), [this, l2, never_derive]() -> ErasedOutcome {
                        const std::string_view layer = kRoadGeomLayer;
-                       const Fetched f = fetch_container(layer, l2);
+                       const Fetched f = fetch_container(layer, l2, never_derive);
                        if (f.status != Status::Ok) return status_outcome(f, layer, l2);
                        const Result<TileBody> body = open_body(f, layer, l2);
                        if (!body.ok()) return failed(std::string(layer) + " " + to_string(l2) + ": " + body.error().message);
@@ -742,6 +747,15 @@ std::vector<LayerCounters> TerrainService::layer_counters() const {
     return impl_->server ? impl_->server->layer_counters() : std::vector<LayerCounters>{};
 }
 
+Result<StoreCheckReport> TerrainService::check_release_complete(const std::vector<std::string>& layers, int min_level, int max_level) const {
+    if (!impl_->derived) return make_error(ErrorCode::Unsupported, "check_release_complete: no local derived store (remote mode)");
+    std::vector<std::string> names = layers;
+    if (names.empty())
+        for (const ReleaseLayer& rl : impl_->manifest.layers)
+            if (rl.desc.id.name.rfind("g2m.src.", 0) != 0 && !rl.coverage.global) names.push_back(rl.desc.id.name);
+    return check_release_store(*impl_->derived, impl_->manifest, names, min_level, max_level);
+}
+
 // ---- async requests ------------------------------------------------------------------------
 
 Ticket<HeightTile> TerrainService::height(const TileKey& key, Priority priority) {
@@ -760,6 +774,9 @@ Ticket<RailGeomTile> TerrainService::rail_geom(const TileKey& l2, Priority prior
 }
 Ticket<RoadGeomTile> TerrainService::road_geom(const TileKey& l2, Priority priority) {
     return impl_->ticket<RoadGeomTile>(impl_->job_road_geom(to_level2(l2)), priority);
+}
+Ticket<RoadGeomTile> TerrainService::road_geom(const TileKey& l2, Priority priority, DerivePolicy policy) {
+    return impl_->ticket<RoadGeomTile>(impl_->job_road_geom(to_level2(l2), policy == DerivePolicy::Never), priority);
 }
 Ticket<RoadSegmentsTile> TerrainService::road_segments(const TileKey& l2, Priority priority) {
     return impl_->ticket<RoadSegmentsTile>(impl_->job_road_segments(to_level2(l2)), priority);

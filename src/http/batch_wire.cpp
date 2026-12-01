@@ -18,12 +18,13 @@ const char* state_name(BatchState s) {
     case BatchState::Tombstone: return "tombstone";
     case BatchState::Pending: return "pending";
     case BatchState::Error: return "error";
+    case BatchState::NotBaked: return "not_baked";
     }
     return "error";
 }
 
 std::optional<BatchState> state_from(const std::string& s) {
-    for (BatchState b : {BatchState::Data, BatchState::NotModified, BatchState::Tombstone, BatchState::Pending, BatchState::Error})
+    for (BatchState b : {BatchState::Data, BatchState::NotModified, BatchState::Tombstone, BatchState::Pending, BatchState::Error, BatchState::NotBaked})
         if (s == state_name(b)) return b;
     return std::nullopt;
 }
@@ -60,6 +61,12 @@ std::string batch_target(std::string_view base_path, const BatchRequest& request
     return t;
 }
 
+std::vector<Header> batch_request_headers(const BatchRequest& request) {
+    std::vector<Header> h;
+    if (request.never_derive) add(h, std::string(kHeaderDerive), std::string(kDeriveNever));
+    return h;
+}
+
 std::vector<BatchRequest> split_batch_request(std::string_view base_path, const BatchRequest& request, std::size_t max_keys) {
     std::vector<BatchRequest> parts;
     if (max_keys == 0) max_keys = 1;
@@ -69,7 +76,7 @@ std::vector<BatchRequest> split_batch_request(std::string_view base_path, const 
         // "?" or "&", "t=", layer, "/", tile key, and "@" + 64 hex with an ETag: exactly what batch_target appends
         const std::size_t item_len = 3 + it.layer.size() + 1 + to_string(it.key).size() + (it.if_none_match ? 65 : 0);
         if (parts.empty() || parts.back().items.size() >= max_keys || fixed + length + item_len > kMaxBatchTargetLength) {
-            parts.push_back(BatchRequest{request.rid, {}});
+            parts.push_back(BatchRequest{request.rid, {}, request.never_derive});
             length = 0;
         }
         parts.back().items.push_back(it);
@@ -208,6 +215,7 @@ Result<std::vector<BatchResult>> decode_batch_response(const BatchRequest& reque
         }
         case BatchState::NotModified: r.meta.status = Status::NotModified; break;
         case BatchState::Tombstone: r.meta.status = Status::NotFound; break;
+        case BatchState::NotBaked: r.meta.status = Status::NotBaked; break;
         case BatchState::Pending:
             r.meta.status = Status::Unavailable;
             r.meta.retry_after_s = o.value("retry_after_s", 0u);

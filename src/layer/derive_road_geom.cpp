@@ -1,4 +1,5 @@
 #include "g2m/layer/road_geom_tile.h"
+#include "g2m/layer/stage_timer.h"
 #include "g2m/layer/road_dem_dependencies.h"
 #include "g2m/layer/road_lane_serving.h"
 #include "g2m/layer/road_underpass.h"
@@ -141,19 +142,24 @@ Result<std::vector<InputTileRef>> crossing_dependencies(const RoadGraphTile& gra
 // crossing tiles (D57), which are part of the set but never of the stretch context.
 Result<std::vector<InputTileRef>> all_dependencies(const RoadGraphTile& graph, geo::UtmZone zone, std::span<const InputTile> inputs,
     bool lanes, bool* complete = nullptr, std::vector<InputTileRef>* context_out = nullptr, std::vector<InputTileRef>* crossings_out = nullptr) {
+    std::optional<StageTimer> st;   // stage timers (stage_timer.h): off unless a sink is installed
+    st.emplace("deps.stage1");
     auto deps = dependencies(graph, zone); if (!deps) return deps.error();
+    st.emplace("deps.bridges");
     const auto bridges = bridge_dependencies(graph, zone, inputs); if (!bridges) return bridges.error();
     bool is_complete = bridges->has_value();
     if (*bridges) {
         deps->insert(deps->end(), (*bridges)->begin(), (*bridges)->end());
         std::sort(deps->begin(), deps->end()); deps->erase(std::unique(deps->begin(), deps->end()), deps->end());
     }
+    st.emplace("deps.tunnel_components");
     if (is_complete && served_road_completion_options().tunnel_design_floor) {   // 7a-2: the tunnel components of the tile
         const auto stage = *deps;
         const auto components = component_dependencies(graph, zone, inputs, stage, &is_complete); if (!components) return components.error();
         deps->insert(deps->end(), components->begin(), components->end());
         std::sort(deps->begin(), deps->end()); deps->erase(std::unique(deps->begin(), deps->end()), deps->end());
     }
+    st.emplace("deps.lane_ring");
     if (is_complete && lanes) {   // R5 D2: the lane-surface ring, after the tunnel walk
         const auto stage = *deps;
         const auto ring = lane_dependencies(graph, zone, inputs, stage, &is_complete); if (!ring) return ring.error();
@@ -162,6 +168,7 @@ Result<std::vector<InputTileRef>> all_dependencies(const RoadGraphTile& graph, g
     }
     if (complete) *complete = is_complete;
     if (context_out) *context_out = *deps;
+    st.emplace("deps.crossings");
     const auto crossings = crossing_dependencies(graph, zone); if (!crossings) return crossings.error();
     if (crossings_out) *crossings_out = *crossings;
     deps->insert(deps->end(), crossings->begin(), crossings->end());
@@ -247,11 +254,18 @@ std::vector<InputTileRef> RoadGeomDeriver::inputs_for(const TileKey& target) con
     if (!target.valid() || target.level != 2) return {}; return {{std::string(kRoadGraphLayer), target}};
 }
 Result<std::vector<InputTileRef>> RoadGeomDeriver::additional_inputs_for(const DeriveRequest& request) const {
+    StageTimer discover("discover");
+    std::optional<StageTimer> st; st.emplace("discover.decode_graph");
     const auto graph = graph_input(request); if (!graph) return graph.error();
+    st.reset();
     return all_dependencies(*graph, request.target.zone, request.inputs, options_.lane_surfaces);
 }
 Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const {
+    StageTimer whole("derive");
+    std::optional<StageTimer> st;   // stage timers (stage_timer.h): off unless a sink is installed
+    st.emplace("derive.decode_graph");
     const auto graph = graph_input(request); if (!graph) return graph.error();
+    st.emplace("derive.dependencies");
     bool complete = false;
     std::vector<InputTileRef> context_refs, crossing_refs;
     auto expected = all_dependencies(*graph, request.target.zone, request.inputs, options_.lane_surfaces, &complete, &context_refs, &crossing_refs);
@@ -259,6 +273,7 @@ Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const
     if (!complete) return dependency_cap_error("roads.geom", "discovery stages", "incomplete dependency set");   // served: the stage budget ran out
     expected->push_back({std::string(kRoadGraphLayer), request.target}); std::sort(expected->begin(), expected->end());
     if (request.inputs.size() != expected->size()) return make_error(ErrorCode::InvalidArgument, "roads.geom: incomplete dependency set");
+    st.emplace("derive.decode_inputs");
     std::set<InputTileRef> seen; std::vector<HeightTile> heights; std::vector<RoadGraphTile> context_tiles, crossing_tiles;
     std::optional<VerticalDatum> datum, known_datum; std::size_t bytes = 0;
     std::vector<TileKey> absent_graph;   // the lane plan's coverage edge (ROADS ruling 2026-11-25, 2b)
@@ -303,6 +318,7 @@ Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const
             height = static_cast<std::int32_t>(adjusted);
         }
     }
+    st.emplace("derive.merge_graphs");
     std::vector<const RoadGraph*> graphs{&graph->graph};
     for (const auto& tile : context_tiles) graphs.push_back(&tile.graph);
     const auto context = merge_road_graphs(graphs); if (!context) return context.error();
@@ -312,13 +328,16 @@ Result<DeriveResult> RoadGeomDeriver::derive(const DeriveRequest& request) const
     const auto crossings = merge_road_graphs(crossing_graphs); if (!crossings) return crossings.error();
     RoadUnderpassOptions underpass; underpass.enabled = true; underpass.crossings = &*crossings;
     std::vector<const HeightTile*> views; for (const auto& height : heights) views.push_back(&height);
+    st.emplace("derive.dem_sampler");
     const auto dem = RoadDemSampler::make(views); if (!dem) return dem.error();
     RoadProfileLimits limits; limits.reference.allow_curvature_exceptions = true;
     std::sort(absent_graph.begin(), absent_graph.end());
     RoadLaneSurfaceOptions lanes; lanes.enabled = options_.lane_surfaces; lanes.absent_graph_tiles = absent_graph;
+    st.emplace("derive.build_tile");
     const auto geometry = build_road_geom_tile(*graph, *dem, limits, &*context, builtin_road_rules_de(), served_road_completion_options(),
         nullptr, underpass, lanes);
     if (!geometry) return geometry.error();
+    st.emplace("derive.encode");
     const auto body = encode_road_geom(*geometry); if (!body) return body.error();
     auto encoded = encode_body(*body); if (!encoded) return encoded.error();
     return DeriveResult{std::move(*encoded), datum.value_or(VerticalDatum::None), 0};

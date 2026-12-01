@@ -34,12 +34,17 @@ namespace g2m::world {
 // tile that is already queued at a lower priority raises that tile's priority.
 enum class Priority : std::uint8_t { Gate = 0, Physics = 1, Prefetch = 2, Render = 3, Warm = 4 };
 
+// Whether a request may run a deriver (TerrainService::road_geom; protocol.h TileRequest::never_derive).
+enum class DerivePolicy : std::uint8_t { Allow, Never };
+
 enum class TileState : std::uint8_t {
     Pending,   // queued or running
     Ready,     // value() is non-null
     Absent,    // the release has no such tile (outside coverage, layer not in the release): final, cached
     Failed,    // message() says why; NOT cached, a later request retries
     Cancelled, // this holder cancelled, or the service shut down before the job started
+    NotBaked,  // only for a request with DerivePolicy::Never: the tile is derivable and inside coverage, the derived store does
+               // not hold it, nothing was derived; NOT cached (a later bake fills it), message() says so
 };
 
 namespace detail {

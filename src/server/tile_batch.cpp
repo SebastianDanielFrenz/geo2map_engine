@@ -8,6 +8,7 @@ BatchState batch_state_of(Status s) {
     case Status::NotModified: return BatchState::NotModified;
     case Status::NotFound: return BatchState::Tombstone;
     case Status::Unavailable: return BatchState::Pending;
+    case Status::NotBaked: return BatchState::NotBaked;
     default: return BatchState::Error;
     }
 }
@@ -24,7 +25,7 @@ Result<std::vector<BatchResult>> run_tile_batch(ITransport& transport, const Bat
         BatchResult r;
         r.layer = it.layer;
         r.key = it.key;
-        const Response resp = transport.send(TileRequest{request.rid, it.layer, it.key, it.if_none_match});
+        const Response resp = transport.send(TileRequest{request.rid, it.layer, it.key, it.if_none_match, request.never_derive});
         if (const auto* t = std::get_if<TileResponse>(&resp)) {
             r.meta = t->meta;
             r.state = batch_state_of(t->meta.status);

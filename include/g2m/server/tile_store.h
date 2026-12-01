@@ -53,6 +53,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -139,6 +140,19 @@ struct CarryRowsResult {
     std::uint64_t skipped_existing = 0;  // the target scope already has a row at that address (never replaced)
 };
 
+// One row for TileStore::import_rows: a complete container (header || body) plus its pin state.
+struct ImportItem {
+    TileAddress addr;
+    std::vector<std::uint8_t> container;
+    bool pinned = false;
+};
+
+struct ImportRowsResult {
+    std::uint64_t imported = 0;       // rows (and, when new, bodies) added
+    std::uint64_t already_equal = 0;  // the address already holds the same body (header left as it is)
+    std::vector<TileAddress> conflicts; // the address already holds ANOTHER body: left untouched, listed
+};
+
 class TileStore {
 public:
     static Result<std::unique_ptr<TileStore>> open(const TileStoreConfig& config);
@@ -187,6 +201,13 @@ public:
     // nothing on an error. The size cap is not applied (no body bytes are added).
     Result<CarryRowsResult> carry_rows(const std::string& from_scope, const std::string& to_scope,
                                        std::span<const CarryRow> rows);
+    // Adds rows from another store in ONE transaction. `next` is called until it returns an empty optional (an error
+    // aborts everything). Each container is parsed and its body hash verified; a new body is stored like put() does
+    // (inline or blob file), a body already there is reused (reference count +1). An address that already holds the
+    // same body counts as already_equal; one that holds another body is listed in `conflicts` and never replaced.
+    // Re-runnable. The size cap is not applied. All or nothing on an error; a blob file written before an abort stays
+    // as an orphan (never a row without its body).
+    Result<ImportRowsResult> import_rows(const std::function<Result<std::optional<ImportItem>>()>& next);
     // Full consistency check: reference counts, the size total, every blob
     // file present with the right size. Does not re-hash bodies. For tests
     // and diagnostics.

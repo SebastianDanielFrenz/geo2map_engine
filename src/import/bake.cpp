@@ -1,6 +1,7 @@
 // src/import/bake.cpp - see g2m/import/bake.h.
 
 #include "g2m/import/bake.h"
+#include "g2m/server/store_check.h"
 
 #include "g2m/import/ordered_parallel.h"
 #include "g2m/layer/layer_id.h"
@@ -57,60 +58,8 @@ Result<ReleaseManifest> target_manifest(TileStore& sources, const std::string& s
     return make_local_release(sources, params);
 }
 
-// Every level-2 (1024 m) tile a Coverage lists, in no particular order
-// (release.h's own ZoneCoverage/CoverageRun fields are public exactly so
-// callers like this one can walk them directly).
-Result<std::vector<TileKey>> level2_tiles_of(const Coverage& cov) {
-    if (cov.global) {
-        return make_error(ErrorCode::InvalidArgument, "bake: cannot enumerate a global coverage");
-    }
-    std::vector<TileKey> out;
-    for (const ZoneCoverage& zc : cov.zones) {
-        for (const CoverageRun& run : zc.runs) {
-            for (std::int32_t x = run.x0; x <= run.x1; ++x) {
-                TileKey k;
-                k.zone = zc.zone;
-                k.level = kRawTileLevel;
-                k.x = x;
-                k.y = run.y;
-                out.push_back(k);
-            }
-        }
-    }
-    return out;
-}
-
-// Every level-`level` tile touched by `l2_tiles` (a layer's covered
-// level-2 set): for level < kRawTileLevel, every descendant; for
-// level == kRawTileLevel, the tiles themselves; for level > kRawTileLevel,
-// the distinct ancestors - matching Coverage::covers()'s own "any
-// descendant/ancestor L2 tile is covered" rule (release.h), so this is
-// exactly the set Server::tile() would answer Ok for at `level`.
-std::vector<TileKey> targets_at_level(const std::vector<TileKey>& l2_tiles, int level) {
-    if (level == kRawTileLevel) return l2_tiles;
-    if (level > kRawTileLevel) {
-        std::set<TileKey> ancestors;
-        for (const TileKey& t2 : l2_tiles) ancestors.insert(ancestor_at(t2, level));
-        return std::vector<TileKey>(ancestors.begin(), ancestors.end());
-    }
-    // level < kRawTileLevel: expand each L2 tile down (kRawTileLevel - level)
-    // steps of 4 children each. Disjoint L2 tiles have disjoint descendants,
-    // so no dedup is needed.
-    const int steps = kRawTileLevel - level;
-    std::vector<TileKey> cur = l2_tiles;
-    for (int s = 0; s < steps; ++s) {
-        std::vector<TileKey> next;
-        next.reserve(cur.size() * 4);
-        for (const TileKey& k : cur) {
-            next.push_back(k.child(0, 0));
-            next.push_back(k.child(1, 0));
-            next.push_back(k.child(0, 1));
-            next.push_back(k.child(1, 1));
-        }
-        cur = std::move(next);
-    }
-    return cur;
-}
+Result<std::vector<TileKey>> level2_tiles_of(const Coverage& cov) { return coverage_level2_tiles(cov); }
+std::vector<TileKey> targets_at_level(const std::vector<TileKey>& l2_tiles, int level) { return coverage_targets_at_level(l2_tiles, level); }
 
 } // namespace detail
 

@@ -193,28 +193,7 @@ Result<CarryReport> carry_layers(TileStore& sources, TileStore& derived, const s
 
 Result<StoreCheckReport> check_store(TileStore& derived, const ReleaseManifest& manifest,
                                      const std::vector<std::string>& layers, int min_level, int max_level) {
-    StoreCheckReport report;
-    report.rid_hex = to_hex(manifest.rid);
-    Result<std::vector<TileIndexEntry>> index = derived.index(report.rid_hex);
-    if (!index) return index.error();
-    std::map<std::pair<std::string, int>, std::uint64_t> present;
-    for (const TileIndexEntry& e : *index) ++present[{e.layer, e.key.level}];
-    for (const std::string& layer : layers) {
-        const ReleaseLayer* rl = manifest.find_layer(layer);
-        if (rl == nullptr) return make_error(ErrorCode::InvalidArgument, "check-store: the release has no layer '" + layer + "'");
-        Result<std::vector<TileKey>> l2 = detail::level2_tiles_of(rl->coverage);
-        if (!l2) return l2.error();
-        for (int level = min_level; level <= max_level; ++level) {
-            if (!has_level(rl->desc.levels, level)) continue;
-            StoreCheckLevel lv;
-            lv.layer = layer;
-            lv.level = level;
-            lv.expected = detail::targets_at_level(*l2, level).size();
-            if (auto it = present.find({layer, level}); it != present.end()) lv.present = it->second;
-            report.levels.push_back(lv);
-        }
-    }
-    return report;
+    return check_release_store(derived, manifest, layers, min_level, max_level);
 }
 
 } // namespace g2m::import

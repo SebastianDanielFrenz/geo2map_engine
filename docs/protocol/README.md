@@ -40,7 +40,7 @@ with `if_none_match`, `If-None-Match: "<hex>"`. It never follows redirects.
 
 ## Responses
 
-The HTTP status is the protocol status (200, 304, 400, 404, 410, 500, 503).
+The HTTP status is the protocol status (200, 304, 400, 404, 410, 424, 500, 503).
 `ResponseMeta` travels in headers:
 
 | Field | Header |
@@ -68,11 +68,32 @@ Body and `Content-Type`:
 immutable` (a release's content never changes); 404/410
 `public, max-age=300`; everything else `no-store`.
 
+## never_derive (status 424, header `G2M-Derive: never`)
+
+`TileRequest::never_derive` (batch: `BatchRequest::never_derive`, one flag for every item) tells the server never to run a
+deriver for this request - the drive path uses it for `g2m.roads.geom`, which must be baked beforehand (docs/pipeline/terrain.md
+"Pre-bake rule"). On the wire it is the request header `G2M-Derive: never` (an own header: `Cache-Control: only-if-cached`
+is not used, a cache or proxy may answer that directive itself); any other value, or two headers, is a 400. Other
+endpoints ignore it.
+
+Resolution with the flag: the derived store, then the upstreams, and a miss is **424 NotBaked** (batch item state
+`not_baked`). An upstream's Ok counts; the flag is forwarded to every upstream (`UpstreamContext::never_derive`) so an
+upstream that could derive does not, and an upstream's NotBaked is ours. The request does not join a derivation that is
+running for the same tile and registers none. 424 is not definitive (a later bake fills it): `Cache-Control: no-store`.
+A layer with no deriver (raw layers) ignores the flag: a miss stays 404, as does a tile outside coverage.
+
+Scope: the flag covers only the requested layer's own derive step for that request. A request WITHOUT the flag for a layer
+that depends on `roads.geom` (carved, class) still derives `roads.geom` internally - keeping a dependency from deriving is the
+caller's job (ask for the dependency with the flag first). With the flag on such a dependent layer no dependency derive runs
+either: its derive step is skipped before any input is looked at. Without the flag nothing changes (bit-identical default).
+Counters: `LayerCounters::not_baked` per layer. In-process: `TerrainService::road_geom(key, priority, DerivePolicy::Never)`
+ends as `TileState::NotBaked` (not cached).
+
 ## Client status mapping
 
 | HTTP answer | Protocol response |
 |---|---|
-| 200, 304, 400, 404, 410, 500, 503 | the same status; the meta from the headers; the payload checked against the request |
+| 200, 304, 400, 404, 410, 424, 500, 503 | the same status; the meta from the headers; the payload checked against the request |
 | 429, other 5xx | 503 with `retry_after_s` from `Retry-After`, else 5 (`default_retry_after_s`); message `http <code>[: ...]` |
 | other 4xx (e.g. a front end's 405) | 400, message `http <code>[: ...]` |
 | anything else (1xx, other 2xx, 3xx) | 500 |

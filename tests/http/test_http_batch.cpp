@@ -247,3 +247,37 @@ TEST_CASE("batch: a client splits a batch by keys and by target length, so no li
     CHECK(joined == keys.items);
     CHECK(split_batch_request("", BatchRequest{w.release.rid, {}}, 4).empty());
 }
+
+TEST_CASE("batch: never_derive reaches every item and a NotBaked item round-trips", "[http][batch][never_derive]") {
+    struct Recording final : ITransport {
+        Response send(const Request& request) override {
+            const auto& t = std::get<TileRequest>(request);
+            if (t.never_derive) ++flagged;
+            TileResponse r;
+            r.meta.status = Status::NotBaked;
+            r.meta.message = "not baked";
+            return r;
+        }
+        int flagged = 0;
+    } transport;
+    BatchRequest req;
+    req.rid = ReleaseId{};
+    req.never_derive = true;
+    req.items = {BatchItem{"g2m.roads.geom", TileKey{geo::UtmZone{32, geo::Hemisphere::North}, 2, 350, 5450}, std::nullopt},
+                 BatchItem{"g2m.roads.geom", TileKey{geo::UtmZone{32, geo::Hemisphere::North}, 2, 351, 5450}, std::nullopt}};
+    auto out = run_tile_batch(transport, req, 16);
+    REQUIRE(out);
+    CHECK(transport.flagged == 2);
+    for (const BatchResult& r : *out) CHECK(r.state == BatchState::NotBaked);
+    const Message m = encode_batch_response(*out);
+    auto back = decode_batch_response(req, m);
+    REQUIRE(back);
+    for (const BatchResult& r : *back) {
+        CHECK(r.state == BatchState::NotBaked);
+        CHECK(r.meta.status == Status::NotBaked);
+    }
+    CHECK(batch_request_headers(req) == std::vector<Header>{{"G2M-Derive", "never"}});
+    for (const BatchRequest& part : split_batch_request("", req, 1)) CHECK(part.never_derive); // a split keeps the flag
+    req.never_derive = false;
+    CHECK(batch_request_headers(req).empty());
+}

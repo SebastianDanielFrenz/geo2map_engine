@@ -12,7 +12,7 @@ namespace g2m {
 // derive() call only, not the resolution of its inputs), and the derived-store writes that succeeded or failed.
 struct LayerCounters {
     std::string layer;
-    std::uint64_t hit = 0, miss = 0, derive = 0, derive_ns = 0, put_ok = 0, put_fail = 0;
+    std::uint64_t hit = 0, miss = 0, derive = 0, derive_ns = 0, put_ok = 0, put_fail = 0, not_baked = 0;
 };
 
 } // namespace g2m

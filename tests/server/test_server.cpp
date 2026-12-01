@@ -797,3 +797,187 @@ TEST_CASE("server: per-layer resolve counters and loud failed cache puts", "[ser
         CHECK(a.put_fail == 2);
     }
 }
+
+namespace {
+
+// test.over = f(test.sum at the same tile): a layer that depends on a baked layer (the carved/class shape).
+class OverDeriver final : public IDeriver {
+public:
+    OverDeriver() {
+        desc_.id = LayerId{"test.over", 1};
+        desc_.kind = LayerKind::Baked;
+        desc_.encoding = 0x8002;
+        desc_.levels = level_bit(kRawTileLevel);
+        desc_.inputs = {kSum};
+        desc_.content = "test layer over test.sum";
+        config_[0] = 0x6b;
+    }
+    const LayerDesc& output() const override { return desc_; }
+    ContentHash config_hash() const override { return config_; }
+    std::vector<InputTileRef> inputs_for(const TileKey& t) const override { return {InputTileRef{kSum, t}}; }
+    Result<DeriveResult> derive(const DeriveRequest& req) const override {
+        calls++;
+        TileBody b;
+        b.encoding = desc_.encoding;
+        b.encoding_version = 1;
+        Section s{1, SectionCodec::Zstd, {}};
+        for (const InputTile& in : req.inputs)
+            if (in.header) s.data.insert(s.data.end(), in.header->body_hash.begin(), in.header->body_hash.end());
+        b.sections.push_back(std::move(s));
+        auto body = encode_body(b);
+        if (!body) return body.error();
+        DeriveResult r;
+        r.body = std::move(*body);
+        return r;
+    }
+    mutable std::atomic<int> calls{0};
+
+private:
+    LayerDesc desc_;
+    ContentHash config_{};
+};
+
+// An upstream that records the never_derive flag it is asked with and answers NotBaked, or a prepared container.
+class FlagUpstream final : public IUpstream {
+public:
+    std::string_view name() const override { return "test-flag"; }
+    bool needs_network() const override { return false; }
+    UpstreamReply fetch(const UpstreamContext& ctx, std::string_view, const TileKey&) override {
+        ++calls;
+        if (ctx.never_derive) ++flagged;
+        UpstreamReply r;
+        if (container.empty()) {
+            r.kind = UpstreamReply::Kind::NotBaked;
+            return r;
+        }
+        auto v = parse_container(container);
+        REQUIRE(v);
+        r.kind = UpstreamReply::Kind::Found;
+        r.header = v->header;
+        r.body.assign(v->body.begin(), v->body.end());
+        return r;
+    }
+    std::atomic<int> calls{0}, flagged{0};
+    std::vector<std::uint8_t> container;
+};
+
+TileResponse get_tile_never(Server& s, const ReleaseId& rid, const std::string& layer, const TileKey& k) {
+    return s.tile(TileRequest{rid, layer, k, std::nullopt, true});
+}
+
+} // namespace
+
+TEST_CASE("server: never_derive answers NotBaked instead of deriving, and changes nothing else", "[server][never_derive]") {
+    World w;
+    LocalSourceUpstream local(*w.sources);
+    ServerConfig c;
+    c.derived_store = w.derived.get();
+    c.upstreams = {&local};
+    c.derivers = {&w.sum};
+    Server s(c);
+    REQUIRE(s.add_release(w.release, "snap1"));
+    const ReleaseId rid = w.release.rid;
+    const auto counters_of = [&](const std::string& layer) {
+        for (const LayerCounters& lc : s.layer_counters())
+            if (lc.layer == layer) return lc;
+        return LayerCounters{};
+    };
+
+    // Empty store: the flag answers 424 and nothing is derived or written.
+    const auto nb = get_tile_never(s, rid, kSum, home_tile(0, 0));
+    CHECK(nb.meta.status == Status::NotBaked);
+    CHECK(nb.container.empty());
+    CHECK(w.sum.calls == 0);
+    LayerCounters a = counters_of(kSum);
+    CHECK(a.not_baked == 1);
+    CHECK(a.derive == 0);
+    CHECK(a.put_ok == 0);
+    // Without the flag the tile derives as it always did...
+    const auto plain = get_tile(s, rid, kSum, home_tile(0, 0));
+    REQUIRE(plain.meta.status == Status::Ok);
+    CHECK(w.sum.calls == 1);
+    // ...and the flag is then served from the store, bytes equal.
+    const auto hit = get_tile_never(s, rid, kSum, home_tile(0, 0));
+    CHECK(hit.meta.status == Status::Ok);
+    CHECK(hit.container == plain.container);
+    CHECK(w.sum.calls == 1);
+    CHECK(counters_of(kSum).not_baked == 1);
+    // A raw layer (no deriver) ignores the flag: a miss is the 404 it always was, a present tile is served.
+    CHECK(get_tile_never(s, rid, kLc, home_tile(0, 0)).meta.status == Status::Ok);
+    CHECK(get_tile_never(s, rid, kLc, home_tile(40, 40)).meta.status == Status::NotFound);
+    // Outside the layer's coverage stays 404, not 424.
+    CHECK(get_tile_never(s, rid, kSum, home_tile(40, 40)).meta.status == Status::NotFound);
+}
+
+TEST_CASE("server: never_derive on a dependent layer resolves no dependency; without it the dependency derives", "[server][never_derive]") {
+    World w;
+    OverDeriver over;
+    LocalSourceUpstream local(*w.sources);
+    LocalReleaseParams p;
+    p.source_scope = "snap1";
+    p.world_seed = 42;
+    p.derivers = {&w.sum, &over};
+    p.sources = {ReleaseSource{"synthetic", "2026-09-25", "none", "test", false}};
+    auto m = make_local_release(*w.sources, p);
+    REQUIRE(m);
+    ServerConfig c;
+    c.derived_store = w.derived.get();
+    c.upstreams = {&local};
+    c.derivers = {&w.sum, &over};
+    Server s(c);
+    REQUIRE(s.add_release(*m, "snap1"));
+    const auto counters_of = [&](const std::string& layer) {
+        for (const LayerCounters& lc : s.layer_counters())
+            if (lc.layer == layer) return lc;
+        return LayerCounters{};
+    };
+    const auto nb = get_tile_never(s, m->rid, "test.over", home_tile(0, 0));
+    CHECK(nb.meta.status == Status::NotBaked);
+    CHECK(over.calls == 0);
+    CHECK(w.sum.calls == 0);
+    const LayerCounters dep = counters_of(kSum);
+    CHECK(dep.hit == 0);
+    CHECK(dep.miss == 0);
+    CHECK(dep.derive == 0);
+    CHECK(dep.not_baked == 0);
+    // The caller's responsibility: the same request without the flag derives the dependency internally.
+    CHECK(get_tile(s, m->rid, "test.over", home_tile(0, 0)).meta.status == Status::Ok);
+    CHECK(over.calls == 1);
+    CHECK(w.sum.calls == 1);
+    CHECK(counters_of(kSum).derive == 1);
+}
+
+TEST_CASE("server: never_derive is forwarded to upstreams; their NotBaked is ours, their Ok counts", "[server][never_derive]") {
+    World w;
+    FlagUpstream up;
+    ServerConfig c;
+    c.derived_store = w.derived.get();
+    c.upstreams = {&up};
+    c.derivers = {&w.sum};
+    Server s(c);
+    REQUIRE(s.add_release(w.release, "snap1"));
+    const ReleaseId rid = w.release.rid;
+    // Flag set: the upstream is asked (with the flag), says NotBaked, so do we; no derive ran.
+    CHECK(get_tile_never(s, rid, kSum, home_tile(0, 0)).meta.status == Status::NotBaked);
+    CHECK(up.calls == 1);
+    CHECK(up.flagged == 1);
+    CHECK(w.sum.calls == 0);
+    // An upstream that has the tile answers Ok under the flag.
+    {
+        World ref;
+        LocalSourceUpstream local(*ref.sources);
+        ServerConfig rc;
+        rc.derived_store = ref.derived.get();
+        rc.upstreams = {&local};
+        rc.derivers = {&ref.sum};
+        Server rs(rc);
+        REQUIRE(rs.add_release(ref.release, "snap1"));
+        const auto made = get_tile(rs, ref.release.rid, kSum, home_tile(0, 0));
+        REQUIRE(made.meta.status == Status::Ok);
+        up.container = made.container;
+        const auto got = get_tile_never(s, rid, kSum, home_tile(0, 0));
+        CHECK(got.meta.status == Status::Ok);
+        CHECK(up.flagged == 2);
+        CHECK(w.sum.calls == 0);
+    }
+}

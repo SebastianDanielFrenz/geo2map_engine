@@ -124,6 +124,30 @@ Design: [../street_fidelity/p2_junction_design.md](../street_fidelity/p2_junctio
   - Carving parameters live in `data/carve/carve_default.json`, so re-tuning them does not re-derive `roads.geom`.
 - **Consumer switch:** racing_game then deletes its smoothing, `RoadSurfacePatch` carving, deck clearance cut, profile completion and src.osm road raster, with no fallback ([design section 10](../street_fidelity/p2_junction_design.md#10-consumer-switch-what-racing_game-needs-and-deletes)).
 
+## Where the time goes (roads.geom deriver stage timers)
+
+`include/g2m/layer/stage_timer.h` adds opt-in wall-clock stage timers to the roads.geom deriver (`additional_inputs_for`, `derive`, `build_road_geom_tile`). They are **off by default and free when off** (one relaxed atomic load per stage, no clock read, no allocation); the derived bytes and every hash are unchanged (test `roads.geom stage timers ...` compares bytes with the sink off and on; the golden stays). A measurement installs a `StageSink` with `set_stage_sink(&sink)` around one request, then reads `sink.entries()` (name, calls, inclusive ns; `StageSink::exclusive_ns` subtracts the direct children). Stage names nest as `outer.inner`.
+
+Measured 2026-12-01 (release, workers = 1, a copy of the baked drive_home store with the roads.geom rows removed, DEM and graph inputs warm; ms, `incl`):
+
+| stage | 454,5422 (spawn) | 444,5415 | 458,5431 |
+|---|---|---|---|
+| wall (request) | 27108 | 24209 | 15574 |
+| `discover` (calls 6/7/6) | 15076 | 14249 | 7951 |
+| `derive` (1 call) | 11968 | 9877 | 7543 |
+| `derive.dependencies` | 5982 | 5029 | 3037 |
+| `derive.build_tile` | 5836 | 4678 | 4344 |
+| - `lane_solve` | 4710 | 3021 | 2514 |
+| - `junctions` | 702 | 1024 | 1429 |
+| - `strict_profiles` | 285 | 483 | 295 |
+| - everything else in build_tile | ~140 | ~150 | ~105 |
+| `derive.decode_inputs` | 83 | 74 | 55 |
+| `derive.encode` | 48 | 84 | 92 |
+| `deps.lane_ring` (all 7-8 calls) | 20865 | 19048 | 10763 |
+| `deps.bridges` + `deps.tunnel_components` (all calls) | 184 | 216 | 208 |
+
+Reading: `all_dependencies` runs once per discovery stage (6-7) plus once in `derive`, and its lane-ring step is ~75 % of the whole request (21 of 27 s on the spawn tile); the actual tile build (`lane_solve`, `junctions`) is ~20 %; decode, merge, DEM sampler and encode are negligible. Candidates (not done): compute the lane ring once and reuse it across the discovery stages and the derive (incremental, input-set keyed); speed up `lane_solve` and `junctions` after that.
+
 ## Who uses it
 
 `racing_game`: `core/src/world_terrain.cpp` (fetch, decode, cache of `RoadGeomTile`, carving into the level-0 height tile), `road_surface.h`, `road_visual.h`, `road_structures.h`, `npc_traffic.cpp`, `npc_truck.cpp`. `physics_sim` sees roads only as carved heights and surface ids.

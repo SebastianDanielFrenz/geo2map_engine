@@ -486,6 +486,12 @@ g2m_tiler check-store --store STORE_DIR --scope SCOPE --derived DERIVED_DIR `
 g2m_tiler manifest --store STORE_DIR --scope SCOPE --layers L[,L...] [--out M.json] [--derived DERIVED_DIR]
 ```
 
+Merging a finished bake of the same release id from another derived store (`import-store`, see [terrain.md](terrain.md) "Importing a finished bake"):
+
+```powershell
+g2m_tiler import-store --from SOURCE_DERIVED_DIR --derived TARGET_DERIVED_DIR --rid RID_HEX [--layers g2m.roads.graph,g2m.roads.geom] [--dry-run]
+```
+
 ### 7.4 Probes
 
 ```powershell
