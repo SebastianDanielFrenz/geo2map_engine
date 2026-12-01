@@ -742,3 +742,58 @@ TEST_CASE("server: concurrent cold requests derive each tile exactly once", "[se
     CHECK(w.sum.calls == 2);
     for (int t = 1; t < kThreads; ++t) CHECK(got[static_cast<std::size_t>(t)] == got[0]);
 }
+
+TEST_CASE("server: per-layer resolve counters and loud failed cache puts", "[server][counters]") {
+    World w;
+    LocalSourceUpstream local(*w.sources);
+    const auto counters_of = [](Server& s, const std::string& layer) {
+        for (const LayerCounters& c : s.layer_counters())
+            if (c.layer == layer) return c;
+        return LayerCounters{};
+    };
+    SECTION("miss, derive and put on the first request, hit on the second") {
+        ServerConfig c;
+        c.derived_store = w.derived.get();
+        c.upstreams = {&local};
+        c.derivers = {&w.sum};
+        Server s(c);
+        REQUIRE(s.add_release(w.release, "snap1"));
+        const ReleaseId rid = w.release.rid;
+        REQUIRE(get_tile(s, rid, kSum, home_tile(0, 0)).meta.status == Status::Ok);
+        LayerCounters a = counters_of(s, kSum);
+        CHECK(a.layer == kSum);
+        CHECK(a.hit == 0);
+        CHECK(a.miss == 1);
+        CHECK(a.derive == 1);
+        CHECK(a.put_ok == 1);
+        CHECK(a.put_fail == 0);
+        REQUIRE(get_tile(s, rid, kSum, home_tile(0, 0)).meta.status == Status::Ok);
+        a = counters_of(s, kSum);
+        CHECK(a.hit == 1);
+        CHECK(a.miss == 1);
+        CHECK(a.derive == 1);
+    }
+    SECTION("a store that refuses writes is counted per layer, the tile is still served") {
+        w.derived.reset(); // closed first: a read-only (immutable) open needs the file at rest
+        TileStoreConfig rc;
+        rc.dir = w.dir.path();
+        rc.name = "derived";
+        rc.read_only = true;
+        auto ro = TileStore::open(rc);
+        INFO(std::string(ro.ok() ? "" : ro.error().message));
+        REQUIRE(ro.ok());
+        ServerConfig c;
+        c.derived_store = ro->get();
+        c.upstreams = {&local};
+        c.derivers = {&w.sum};
+        Server s(c);
+        REQUIRE(s.add_release(w.release, "snap1"));
+        const ReleaseId rid = w.release.rid;
+        REQUIRE(get_tile(s, rid, kSum, home_tile(0, 0)).meta.status == Status::Ok);
+        REQUIRE(get_tile(s, rid, kSum, home_tile(1, 0)).meta.status == Status::Ok);
+        const LayerCounters a = counters_of(s, kSum);
+        CHECK(a.derive == 2);
+        CHECK(a.put_ok == 0);
+        CHECK(a.put_fail == 2);
+    }
+}

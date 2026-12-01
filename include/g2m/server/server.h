@@ -27,6 +27,8 @@
 // thread that is running the resolution, never on queued work.
 #pragma once
 
+#include "g2m/server/layer_counters.h"
+
 #include "g2m/core/result.h"
 #include "g2m/layer/classifier.h"
 #include "g2m/layer/deriver.h"
@@ -102,6 +104,10 @@ public:
     Result<void> set_default_release(const ReleaseId& rid);
     // Requests for `rid` then answer 410 naming `successor`.
     Result<void> retire_release(const ReleaseId& rid, const ReleaseId& successor);
+
+    // Per-layer resolve counters, sorted by layer name. Any thread; the counters are relaxed atomics on the resolve
+    // path, only this call allocates (poll it at a human rate).
+    std::vector<LayerCounters> layer_counters() const;
 
     Response handle(const Request& request);
     ManifestResponse manifest();

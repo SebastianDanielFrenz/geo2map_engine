@@ -3,6 +3,9 @@
 #include "g2m/server/server.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <ctime>
 #include <condition_variable>
 #include <map>
@@ -39,10 +42,19 @@ namespace {
 
 constexpr int kMaxDeriveDepth = 16;
 
+// Per-layer resolve counters of one release (Server::layer_counters). Fixed at add_release (one block of atomics per
+// manifest layer), so the hot path is a relaxed fetch_add and never allocates or locks.
+enum CounterSlot : std::size_t { kHit, kMiss, kDerive, kDeriveNs, kPutOk, kPutFail, kCounterSlots };
+
 struct LiveRelease {
     ReleaseManifest manifest;
     std::string rid_hex;
     std::string source_scope;
+    std::unique_ptr<std::atomic<std::uint64_t>[]> counters; // manifest.layers.size() * kCounterSlots
+
+    std::atomic<std::uint64_t>& counter(const ReleaseLayer& layer, CounterSlot slot) const {
+        return counters[static_cast<std::size_t>(&layer - manifest.layers.data()) * kCounterSlots + slot];
+    }
 };
 
 struct Resolved {
@@ -135,10 +147,28 @@ struct Server::Impl {
             !layer->coverage.covers(key);
     }
 
-    void cache_put(const LiveRelease& rel, const Resolved& r) {
+    // A failed cache write only costs a later re-derive/re-fetch, but it must not be silent: it is counted per layer and
+    // reported once per distinct error text on stderr (a store locked by another process, a full disk, a read-only store).
+    std::mutex put_log_mu;
+    std::set<std::string> put_errors_logged;
+    void cache_put(const LiveRelease& rel, const ReleaseLayer& layer, const Resolved& r) {
         if (!cfg.derived_store) return;
-        // A failed cache write only costs a later re-derive/re-fetch.
-        (void)cfg.derived_store->put(TileAddress{rel.rid_hex, r.header.layer, r.header.key}, r.header, r.body);
+        auto put = cfg.derived_store->put(TileAddress{rel.rid_hex, r.header.layer, r.header.key}, r.header, r.body);
+        if (put) {
+            rel.counter(layer, kPutOk).fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        rel.counter(layer, kPutFail).fetch_add(1, std::memory_order_relaxed);
+        bool first = false;
+        {
+            std::lock_guard lock(put_log_mu);
+            if (put_errors_logged.size() < 64) first = put_errors_logged.insert(put.error().message).second;
+        }
+        if (first) {
+            std::fprintf(stderr, "g2m server: derived-store put failed (layer %s, key %s, release %s): %s "
+                                 "(logged once per distinct message; the failures are counted per layer)\n",
+                         r.header.layer.c_str(), to_string(r.header.key).c_str(), rel.rid_hex.c_str(), put.error().message.c_str());
+        }
     }
 
     // One resolution of (release, layer, key) in progress. The thread that registered it (the leader) runs the policy
@@ -219,9 +249,11 @@ struct Server::Impl {
                 if (!cfg.derived_store) continue;
                 auto t = cfg.derived_store->get(TileAddress{rel.rid_hex, name, key});
                 if (!t) {
+                    rel.counter(layer, kMiss).fetch_add(1, std::memory_order_relaxed);
                     note_unavailable(0, t.error().message);
                     continue;
                 }
+                rel.counter(layer, *t ? kHit : kMiss).fetch_add(1, std::memory_order_relaxed);
                 if (*t) {
                     out.kind = Resolved::Kind::Found;
                     out.header = std::move((*t)->header);
@@ -301,7 +333,11 @@ struct Server::Impl {
                     }
                     if (!added) break;
                 }
+                const auto derive_start = std::chrono::steady_clock::now();
                 auto res = d->derive(req);
+                rel.counter(layer, kDerive).fetch_add(1, std::memory_order_relaxed);
+                rel.counter(layer, kDeriveNs).fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - derive_start).count()), std::memory_order_relaxed);
                 if (!res) {
                     out.kind = Resolved::Kind::Error;
                     out.message = "deriver " + name + ": " + res.error().message;
@@ -324,7 +360,7 @@ struct Server::Impl {
                 out.body = std::move(res->body);
                 out.header.body_hash = content_hash(out.body);
                 out.header.body_size = out.body.size();
-                cache_put(rel, out);
+                cache_put(rel, layer, out);
                 return out;
             } else { // Upstream
                 for (IUpstream* up : cfg.upstreams) {
@@ -354,7 +390,7 @@ struct Server::Impl {
                     out.header = std::move(h);
                     out.header.rid = rel.manifest.rid;
                     out.body = std::move(reply.body);
-                    if (net) cache_put(rel, out);
+                    if (net) cache_put(rel, layer, out);
                     return out;
                 }
             }
@@ -506,6 +542,8 @@ Result<void> Server::add_release(ReleaseManifest manifest, std::string source_sc
     rel->rid_hex = to_hex(manifest.rid);
     rel->manifest = std::move(manifest);
     rel->source_scope = std::move(source_scope);
+    rel->counters = std::make_unique<std::atomic<std::uint64_t>[]>(rel->manifest.layers.size() * kCounterSlots);
+    for (std::size_t i = 0; i < rel->manifest.layers.size() * kCounterSlots; ++i) rel->counters[i].store(0, std::memory_order_relaxed);
     std::unique_lock lock(impl_->mu);
     const ReleaseId rid = rel->manifest.rid;
     if (impl_->live.contains(rid)) return make_error(ErrorCode::InvalidArgument, "release already live");
@@ -513,6 +551,23 @@ Result<void> Server::add_release(ReleaseManifest manifest, std::string source_sc
     impl_->live.emplace(rid, std::move(rel));
     if (!impl_->default_rid) impl_->default_rid = rid;
     return {};
+}
+
+std::vector<LayerCounters> Server::layer_counters() const {
+    std::vector<LayerCounters> out;
+    std::shared_lock lock(impl_->mu);
+    for (const auto& [rid, rel] : impl_->live) {
+        for (std::size_t i = 0; i < rel->manifest.layers.size(); ++i) {
+            const std::string& name = rel->manifest.layers[i].desc.id.name;
+            auto it = std::find_if(out.begin(), out.end(), [&](const LayerCounters& c) { return c.layer == name; });
+            if (it == out.end()) { out.push_back(LayerCounters{}); it = out.end() - 1; it->layer = name; }
+            const auto get = [&](CounterSlot slot) { return rel->counters[i * kCounterSlots + slot].load(std::memory_order_relaxed); };
+            it->hit += get(kHit); it->miss += get(kMiss); it->derive += get(kDerive); it->derive_ns += get(kDeriveNs);
+            it->put_ok += get(kPutOk); it->put_fail += get(kPutFail);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const LayerCounters& a, const LayerCounters& b) { return a.layer < b.layer; });
+    return out;
 }
 
 Result<void> Server::set_default_release(const ReleaseId& rid) {

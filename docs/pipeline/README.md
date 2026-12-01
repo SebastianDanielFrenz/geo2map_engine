@@ -476,6 +476,16 @@ Farm fields: `--layers g2m.fields.geom --levels 2` (level 2 only; the layer has 
 
 Soil: `--layers g2m.soil.grid --levels 2-2` (adds the soil deriver; needs `g2m.src.soil`, uses `g2m.src.landcover` when present; coverage follows the soil tiles). Rhein-Main-Hessen, 2173 tiles: 0.77 s, 3.4 MB.
 
+Carrying rows across a release id change, and checking a store (`carry`, `check-store`, `manifest`; full rules in [terrain.md](terrain.md) "Carrying rows across a release id change"):
+
+```powershell
+g2m_tiler carry --store STORE_DIR --scope SCOPE --derived DERIVED_DIR `
+    --layers g2m.terrain.height,g2m.roads.graph --old-rid OLD_RID_HEX [--old-manifest M.json] [--dry-run]
+g2m_tiler check-store --store STORE_DIR --scope SCOPE --derived DERIVED_DIR `
+    --layers g2m.elev.base,g2m.terrain.height [--levels 0-6] [--require-complete]
+g2m_tiler manifest --store STORE_DIR --scope SCOPE --layers L[,L...] [--out M.json] [--derived DERIVED_DIR]
+```
+
 ### 7.4 Probes
 
 ```powershell

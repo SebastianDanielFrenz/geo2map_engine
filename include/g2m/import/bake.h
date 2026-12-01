@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "g2m/layer/release.h"
+
 namespace g2m {
 class TileStore;
 }
@@ -124,5 +126,20 @@ struct BakeReport {
 // (tile_store.h's own doc comment) - exactly the shape a real bake source
 // (an already-imported, --pin'd release scope) has.
 Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::string& scope, const BakeOptions& options);
+
+namespace detail {
+// Shared by bake(), carry.h and the store check: which opt-in layers the release of a layer list contains (the
+// implications are the server's: classes imply carved, carved implies geometry, geometry implies roads).
+struct ReleaseFlags {
+    bool roads = false, geometry = false, carved = false, classes = false, rail = false, fields = false, soil = false;
+};
+ReleaseFlags release_flags_for(const std::vector<std::string>& layers);
+// The local release manifest bake(sources, ..., scope, {layers, lane_surfaces}) would use, without baking anything.
+Result<ReleaseManifest> target_manifest(TileStore& sources, const std::string& scope, const std::vector<std::string>& layers,
+                                        bool lane_surfaces);
+// Every level-2 tile of a coverage, and the tiles of `level` it touches (see bake.cpp).
+Result<std::vector<TileKey>> level2_tiles_of(const Coverage& cov);
+std::vector<TileKey> targets_at_level(const std::vector<TileKey>& l2_tiles, int level);
+} // namespace detail
 
 } // namespace g2m::import

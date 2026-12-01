@@ -820,6 +820,98 @@ Result<std::vector<TileIndexEntry>> TileStore::index(const std::string& scope) {
     return out;
 }
 
+Result<std::vector<TileHeaderEntry>> TileStore::headers(const std::string& scope, const std::string& layer) {
+    Impl& I = *impl_;
+    std::lock_guard lock(I.mu);
+    Impl::Query q(I, "SELECT key, header, pinned FROM tiles WHERE scope = ?1 AND layer = ?2 ORDER BY key");
+    q.text(1, scope).text(2, layer);
+    std::vector<TileHeaderEntry> out;
+    int rc = 0;
+    while ((rc = q.step()) == SQLITE_ROW) {
+        auto key = TileKey::unpack(static_cast<std::uint64_t>(q.col_i64(0)));
+        if (!key) return make_error(ErrorCode::Malformed, "tile store: bad key in headers");
+        const std::vector<std::uint8_t> hb = q.col_blob(1);
+        auto header = decode_header(hb);
+        if (!header) return header.error();
+        out.push_back(TileHeaderEntry{*key, std::move(header).value(), q.col_i64(2) != 0});
+    }
+    if (rc != SQLITE_DONE) return I.db_error(rc, "headers");
+    return out;
+}
+
+Result<CarryRowsResult> TileStore::carry_rows(const std::string& from_scope, const std::string& to_scope,
+                                              std::span<const CarryRow> rows) {
+    Impl& I = *impl_;
+    if (I.cfg.read_only) return make_error(ErrorCode::ReadOnly, "tile store: store is read-only");
+    if (from_scope.empty() || to_scope.empty() || from_scope.size() > 128 || to_scope.size() > 128 ||
+        from_scope == to_scope) {
+        return make_error(ErrorCode::InvalidArgument, "tile store: carry_rows needs two distinct valid scopes");
+    }
+    std::lock_guard lock(I.mu);
+    Impl::Txn txn(I);
+    if (auto r = txn.begin(); !r) return r.error();
+    CarryRowsResult result;
+    for (const CarryRow& row : rows) {
+        if (row.header.layer != row.layer || row.header.key != row.key) {
+            return make_error(ErrorCode::InvalidArgument, "tile store: carry row header does not match its address");
+        }
+        const TileAddress from{from_scope, row.layer, row.key};
+        const TileAddress to{to_scope, row.layer, row.key};
+        std::int64_t pinned = 0;
+        {
+            Impl::Query q(I, "SELECT hash, pinned FROM tiles WHERE scope = ?1 AND layer = ?2 AND key = ?3");
+            q.addr(from);
+            const int rc = q.step();
+            if (rc == SQLITE_DONE) {
+                ++result.skipped_changed;
+                continue;
+            }
+            if (rc != SQLITE_ROW) return I.db_error(rc, "carry select source");
+            if (q.col_hash(0) != row.old_hash) {
+                ++result.skipped_changed;
+                continue;
+            }
+            pinned = q.col_i64(1);
+        }
+        {
+            Impl::Query q(I, "SELECT 1 FROM tiles WHERE scope = ?1 AND layer = ?2 AND key = ?3");
+            q.addr(to);
+            const int rc = q.step();
+            if (rc == SQLITE_ROW) {
+                ++result.skipped_existing;
+                continue;
+            }
+            if (rc != SQLITE_DONE) return I.db_error(rc, "carry select target");
+        }
+        std::int64_t size = 0;
+        {
+            Impl::Query q(I, "SELECT size FROM bodies WHERE hash = ?1");
+            q.blob(1, row.old_hash);
+            if (q.step() != SQLITE_ROW) return make_error(ErrorCode::Malformed, "tile store: carry row has no body");
+            size = q.col_i64(0);
+        }
+        TileHeader header = row.header;
+        header.body_hash = row.old_hash;
+        header.body_size = static_cast<std::uint64_t>(size);
+        auto hb = encode_header(header);
+        if (!hb) return hb.error();
+        {
+            Impl::Query q(I, "UPDATE bodies SET refs = refs + 1 WHERE hash = ?1");
+            q.blob(1, row.old_hash);
+            if (auto r = I.run(q, "carry incref"); !r) return r.error();
+        }
+        {
+            Impl::Query q(I, "INSERT INTO tiles(scope, layer, key, hash, header, last_used, pinned) "
+                             "VALUES(?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(last_used), 0) + 1 FROM tiles), ?6)");
+            q.addr(to).blob(4, row.old_hash).blob(5, *hb).i64(6, pinned);
+            if (auto r = I.run(q, "carry insert"); !r) return r.error();
+        }
+        ++result.carried;
+    }
+    if (auto r = txn.commit(); !r) return r.error();
+    return result;
+}
+
 Result<void> TileStore::check_consistency() {
     Impl& I = *impl_;
     std::lock_guard lock(I.mu);

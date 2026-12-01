@@ -17,6 +17,7 @@
 #include "g2m/layer/tile_container.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -133,5 +134,13 @@ std::string to_json(const ReleaseManifest& m);
 // Strict parse: unknown keys are ignored (forward compatibility), missing
 // or mistyped required keys fail.
 Result<ReleaseManifest> release_manifest_from_json(std::string_view json);
+
+// The manifest a derived store was written under, kept next to the store as <store_dir>/releases/<rid hex>.json so
+// a later release can see which layer versions and config hashes the old rows were derived with (carrying rows
+// across a release id change, g2m/import/carry.h, needs exactly that: tile headers carry the layer version but not
+// the config hash). Writing is idempotent (an existing file with the same bytes is left alone) and atomic (temp
+// file, then rename).
+Result<void> write_release_manifest_file(const std::filesystem::path& store_dir, const ReleaseManifest& manifest);
+Result<ReleaseManifest> read_release_manifest_file(const std::filesystem::path& store_dir, std::string_view rid_hex);
 
 } // namespace g2m

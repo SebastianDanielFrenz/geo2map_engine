@@ -60,14 +60,32 @@
 //        resolver an on-demand server would use (PLAN.md decision 10), so
 //        the result is deterministic across --jobs.)
 //
+//   (bake, carry and check-store print the release id and the layers it contains to stderr; --expect-rid HEX makes
+//   them refuse, before writing anything, when the layer list defines another release)
+//   manifest --store DIR --scope SCOPE --layers L[,L...] [--no-lane-surfaces] [--out PATH]
+//        (prints, and with --out writes, the release manifest bake with the same arguments would use; with
+//        --derived DIR also stores it as <DIR>/releases/<rid>.json for a later `carry`)
+//   carry --store DIR --scope SCOPE --derived DIR --layers L[,L...] --old-rid HEX [--old-manifest PATH]
+//         [--carry-layers L[,L...]] [--no-lane-surfaces] [--dry-run] [--strict]
+//        (--strict: a warning, e.g. the target manifest file could not be written, makes the exit code 1)
+//        (re-scopes the unchanged rows of g2m.elev.base / g2m.terrain.height from the old release id's scope to the
+//        release `--layers` define now; see g2m/import/carry.h for the strict rules. --dry-run only prints the
+//        rows carried and skipped per layer and reason. The old manifest is read from
+//        <DIR>/releases/<old-rid>.json unless --old-manifest is given)
+//   check-store --store DIR --scope SCOPE --derived DIR --layers L[,L...] [--levels LO-HI] [--no-lane-surfaces]
+//         [--require-complete]
+//        (rows present per (layer, level) against the release's coverage; exit 4 with --require-complete when any
+//        row is missing)
+//
 // Exit codes: 0 success, 1 usage/runtime error, 2 "not implemented yet",
-// 3 bake --keep-going finished with failed tiles.
+// 3 bake --keep-going finished with failed tiles, 4 check-store --require-complete found missing rows.
 #include "cli_args.h"
 #include "rss.h"
 
 #include "g2m/decode/dgm1.h"
 #include "g2m/decode/dgm1_bw.h"
 #include "g2m/import/bake.h"
+#include "g2m/import/carry.h"
 #include "g2m/import/dem.h"
 #include "g2m/import/landcover.h"
 #include "g2m/import/soil.h"
@@ -86,6 +104,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -253,7 +272,12 @@ int usage() {
                  "  diff-scopes --a DIR:SCOPE --b DIR:SCOPE\n"
                  "  check-dem-nodata --store DIR --scope SCOPE --resolved PATH [--interior-only]\n"
                  "  bake --store DIR --scope SCOPE --derived DIR --layers L[,L...]\n"
-                 "       [--levels LO-HI] [--jobs N] [--pin] [--keep-going] [--no-lane-surfaces] [--keys K1,K2,...]\n";
+                 "       [--levels LO-HI] [--jobs N] [--pin] [--keep-going] [--no-lane-surfaces] [--keys K1,K2,...]\n"
+                 "  manifest --store DIR --scope SCOPE --layers L[,L...] [--no-lane-surfaces] [--out PATH] [--derived DIR]\n"
+                 "  carry --store DIR --scope SCOPE --derived DIR --layers L[,L...] --old-rid HEX [--old-manifest PATH]\n"
+                 "        [--carry-layers L[,L...]] [--no-lane-surfaces] [--dry-run]\n"
+                 "  check-store --store DIR --scope SCOPE --derived DIR --layers L[,L...] [--levels LO-HI]\n"
+                 "        [--no-lane-surfaces] [--require-complete]\n";
     return 1;
 }
 
@@ -1285,6 +1309,192 @@ bool parse_level_range(const std::string& s, int& lo, int& hi) {
     return lo <= hi;
 }
 
+// Prints the release a layer list defines (id and the layers it contains) and, with --expect-rid, refuses when the id
+// differs: the layer list is part of the release id (opt-in layers move it), so `--layers g2m.terrain.height` alone is
+// NOT the release a game with the road layers uses. Returns false (message printed) to stop before anything is written.
+bool announce_release(const Args& args, g2m::TileStore& sources, const std::string& scope, const std::vector<std::string>& layers,
+                      bool lane_surfaces, const char* who) {
+    auto manifest = g2m::import::detail::target_manifest(sources, scope, layers, lane_surfaces);
+    if (!manifest) {
+        std::cerr << "g2m_tiler " << who << ": " << manifest.error().message << "\n";
+        return false;
+    }
+    const std::string rid = g2m::to_hex(manifest->rid);
+    std::cerr << "g2m_tiler " << who << ": release " << rid << " with layers";
+    for (const auto& l : manifest->layers) std::cerr << ' ' << l.desc.id.name;
+    std::cerr << " (from --layers " << layers.size() << " name(s); opt-in layers are part of the id)\n";
+    if (const auto expect = args.get("expect-rid"); expect && *expect != rid) {
+        std::cerr << "g2m_tiler " << who << ": --expect-rid " << *expect << " does not match the release these layers define ("
+                  << rid << "); nothing was written. Add the layers of the expected release (e.g. g2m.roads.geom)\n";
+        return false;
+    }
+    return true;
+}
+
+// Opens a source store read-only (the same rule as bake: a finished, pinned scope).
+std::unique_ptr<g2m::TileStore> open_sources_ro(const std::string& dir, const char* who) {
+    g2m::TileStoreConfig c;
+    c.dir = dir;
+    c.read_only = true;
+    auto s = g2m::TileStore::open(c);
+    if (!s) {
+        std::cerr << "g2m_tiler " << who << ": --store: " << s.error().message << "\n";
+        return nullptr;
+    }
+    return std::move(*s);
+}
+
+// read_only: for a dry run and for check-store - the file is opened immutable, nothing is created or written (a finished store
+// that no other process writes to).
+std::unique_ptr<g2m::TileStore> open_derived(const std::string& dir, const char* who, bool read_only = false) {
+    g2m::TileStoreConfig c;
+    c.dir = dir;
+    c.read_only = read_only;
+    auto s = g2m::TileStore::open(c);
+    if (!s) {
+        std::cerr << "g2m_tiler " << who << ": --derived: " << s.error().message << "\n";
+        return nullptr;
+    }
+    return std::move(*s);
+}
+
+int cmd_manifest(const Args& args) {
+    const auto store_dir = args.get("store");
+    const auto scope = args.get("scope");
+    const auto layers_arg = args.get("layers");
+    if (!store_dir || !scope || !layers_arg) {
+        std::cerr << "g2m_tiler manifest: --store, --scope and --layers are required\n";
+        return 1;
+    }
+    auto sources = open_sources_ro(*store_dir, "manifest");
+    if (!sources) return 1;
+    auto manifest = g2m::import::detail::target_manifest(*sources, *scope, split_comma(*layers_arg), !args.flag("no-lane-surfaces"));
+    if (!manifest) {
+        std::cerr << "g2m_tiler manifest: " << manifest.error().message << "\n";
+        return 1;
+    }
+    const std::string json = g2m::to_json(*manifest);
+    if (const auto out = args.get("out")) {
+        std::ofstream f(*out, std::ios::binary | std::ios::trunc);
+        f << json;
+        if (!f) {
+            std::cerr << "g2m_tiler manifest: cannot write " << *out << "\n";
+            return 1;
+        }
+    }
+    if (const auto derived_dir = args.get("derived")) {
+        if (auto w = g2m::write_release_manifest_file(*derived_dir, *manifest); !w) {
+            std::cerr << "g2m_tiler manifest: " << w.error().message << "\n";
+            return 1;
+        }
+    }
+    std::cout << "rid " << g2m::to_hex(manifest->rid) << "\n";
+    return 0;
+}
+
+int cmd_carry(const Args& args) {
+    const auto store_dir = args.get("store");
+    const auto scope = args.get("scope");
+    const auto derived_dir = args.get("derived");
+    const auto layers_arg = args.get("layers");
+    const auto old_rid = args.get("old-rid");
+    if (!store_dir || !scope || !derived_dir || !layers_arg || !old_rid) {
+        std::cerr << "g2m_tiler carry: --store, --scope, --derived, --layers and --old-rid are required\n";
+        return 1;
+    }
+    auto sources = open_sources_ro(*store_dir, "carry");
+    auto derived = open_derived(*derived_dir, "carry", args.flag("dry-run"));
+    if (!sources || !derived) return 1;
+
+    g2m::Result<g2m::ReleaseManifest> old_manifest = g2m::make_error(g2m::ErrorCode::NotFound, "no old manifest");
+    if (const auto path = args.get("old-manifest")) {
+        std::ifstream f(*path, std::ios::binary);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        if (!f) {
+            std::cerr << "g2m_tiler carry: cannot read --old-manifest " << *path << "\n";
+            return 1;
+        }
+        old_manifest = g2m::release_manifest_from_json(ss.str());
+    } else {
+        old_manifest = g2m::read_release_manifest_file(*derived_dir, *old_rid);
+    }
+    if (!old_manifest) {
+        std::cerr << "g2m_tiler carry: old manifest: " << old_manifest.error().message
+                  << " (no config hashes of the old release, so nothing can be verified; pass --old-manifest)\n";
+        return 1;
+    }
+    if (g2m::to_hex(old_manifest->rid) != *old_rid) {
+        std::cerr << "g2m_tiler carry: the old manifest is for another release id\n";
+        return 1;
+    }
+
+    if (!announce_release(args, *sources, *scope, split_comma(*layers_arg), !args.flag("no-lane-surfaces"), "carry")) return 1;
+    g2m::import::CarryOptions options;
+    options.release_layers = split_comma(*layers_arg);
+    options.lane_surfaces = !args.flag("no-lane-surfaces");
+    options.dry_run = args.flag("dry-run");
+    if (const auto cl = args.get("carry-layers")) options.carry_layers = split_comma(*cl);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto report = g2m::import::carry_layers(*sources, *derived, *scope, *old_manifest, options);
+    if (!report) {
+        std::cerr << "g2m_tiler carry: " << report.error().message << "\n";
+        return 1;
+    }
+    const double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << (report->dry_run ? "carry (dry run) " : "carry ") << report->old_rid_hex << " -> " << report->new_rid_hex << "\n";
+    for (const auto& l : report->layers) {
+        std::cout << "  " << l.layer << ": rows " << l.rows_old << ", carried " << l.carried << ", already there " << l.already_there;
+        if (!l.layer_skipped.empty()) std::cout << ", LAYER SKIPPED: " << l.layer_skipped;
+        std::cout << "\n";
+        for (const auto& [reason, n] : l.skipped) std::cout << "    skipped " << n << ": " << reason << "\n";
+    }
+    if (!report->dry_run) std::cout << "  applied " << report->applied << ", apply-skipped " << report->apply_skipped << "\n";
+    std::cout << "  wall " << wall_s << " s\n";
+    return 0;
+}
+
+int cmd_check_store(const Args& args) {
+    const auto store_dir = args.get("store");
+    const auto scope = args.get("scope");
+    const auto derived_dir = args.get("derived");
+    const auto layers_arg = args.get("layers");
+    if (!store_dir || !scope || !derived_dir || !layers_arg) {
+        std::cerr << "g2m_tiler check-store: --store, --scope, --derived and --layers are required\n";
+        return 1;
+    }
+    int lo = 0, hi = 6;
+    if (const auto levels = args.get("levels")) {
+        if (!parse_level_range(*levels, lo, hi)) {
+            std::cerr << "g2m_tiler check-store: --levels must be \"LO-HI\" or \"N\"\n";
+            return 1;
+        }
+    }
+    auto sources = open_sources_ro(*store_dir, "check-store");
+    auto derived = open_derived(*derived_dir, "check-store", true);
+    if (!sources || !derived) return 1;
+    const std::vector<std::string> layers = split_comma(*layers_arg);
+    if (!announce_release(args, *sources, *scope, layers, !args.flag("no-lane-surfaces"), "check-store")) return 1;
+    auto manifest = g2m::import::detail::target_manifest(*sources, *scope, layers, !args.flag("no-lane-surfaces"));
+    if (!manifest) {
+        std::cerr << "g2m_tiler check-store: " << manifest.error().message << "\n";
+        return 1;
+    }
+    auto report = g2m::import::check_store(*derived, *manifest, layers, lo, hi);
+    if (!report) {
+        std::cerr << "g2m_tiler check-store: " << report.error().message << "\n";
+        return 1;
+    }
+    std::cout << "check-store rid " << report->rid_hex << "\n";
+    for (const auto& l : report->levels) {
+        std::cout << "  " << l.layer << " L" << l.level << ": " << l.present << " / " << l.expected << " present"
+                  << (l.missing() ? ", MISSING " + std::to_string(l.missing()) : std::string()) << "\n";
+    }
+    std::cout << (report->complete() ? "complete\n" : "INCOMPLETE\n");
+    return (!report->complete() && args.flag("require-complete")) ? 4 : 0;
+}
+
 int cmd_bake(const Args& args) {
     const auto store_dir = args.get("store");
     const auto scope = args.get("scope");
@@ -1351,6 +1561,7 @@ int cmd_bake(const Args& args) {
         return 1;
     }
 
+    if (!announce_release(args, **sources, *scope, options.layers, options.lane_surfaces, "bake")) return 1;
     const auto t0 = std::chrono::steady_clock::now();
     const auto report = g2m::import::bake(**sources, **derived, *scope, options);
     const auto t1 = std::chrono::steady_clock::now();
@@ -1407,7 +1618,7 @@ int cmd_bake(const Args& args) {
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     const std::string command = argv[1];
-    const Args args = g2m_tiler::parse_args(argc, argv, 2, {"pin", "interior-only", "keep-going", "no-lane-surfaces"});
+    const Args args = g2m_tiler::parse_args(argc, argv, 2, {"pin", "interior-only", "keep-going", "no-lane-surfaces", "dry-run", "strict", "require-complete"});
 
     if (command == "find-admin") return cmd_find_admin(args);
     if (command == "resolve") return cmd_resolve(args);
@@ -1421,6 +1632,9 @@ int main(int argc, char** argv) {
     if (command == "diff-scopes") return cmd_diff_scopes(args);
     if (command == "check-dem-nodata") return cmd_check_dem_nodata(args);
     if (command == "bake") return cmd_bake(args);
+    if (command == "manifest") return cmd_manifest(args);
+    if (command == "carry") return cmd_carry(args);
+    if (command == "check-store") return cmd_check_store(args);
     if (command == "--help" || command == "-h" || command == "help") return usage(), 0;
     std::cerr << "g2m_tiler: unknown command '" << command << "'\n";
     return usage();

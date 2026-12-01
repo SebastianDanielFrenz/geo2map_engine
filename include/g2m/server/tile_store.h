@@ -116,6 +116,29 @@ struct TileIndexEntry {
     ContentHash body_hash{};
 };
 
+// One row of a scope with its decoded header (the body is not read).
+struct TileHeaderEntry {
+    TileKey key;
+    TileHeader header;
+    bool pinned = false;
+};
+
+// One row to re-scope (TileStore::carry_rows): the source row is (from_scope, layer, key) and must still hold
+// `old_hash`; `header` is the complete new header for the target scope (its body_hash/body_size are set from the
+// stored body, layer/key must match).
+struct CarryRow {
+    std::string layer;
+    TileKey key;
+    ContentHash old_hash{};
+    TileHeader header;
+};
+
+struct CarryRowsResult {
+    std::uint64_t carried = 0;
+    std::uint64_t skipped_changed = 0;   // the source row is gone or holds another body than planned
+    std::uint64_t skipped_existing = 0;  // the target scope already has a row at that address (never replaced)
+};
+
 class TileStore {
 public:
     static Result<std::unique_ptr<TileStore>> open(const TileStoreConfig& config);
@@ -156,6 +179,14 @@ public:
     // Every entry of a scope, sorted by (layer, key). For release ids and
     // coverage (release.h).
     Result<std::vector<TileIndexEntry>> index(const std::string& scope);
+    // Every row of (scope, layer) with its decoded header, sorted by key; bodies are not read or verified.
+    Result<std::vector<TileHeaderEntry>> headers(const std::string& scope, const std::string& layer);
+    // Re-scopes rows within this store in ONE transaction: each planned row gets a new row in `to_scope` that refers
+    // to the same stored body (reference count +1, no body bytes copied) with the given header. A source row that is
+    // gone or changed, or a target address that is already taken, is skipped and counted, never replaced. All or
+    // nothing on an error. The size cap is not applied (no body bytes are added).
+    Result<CarryRowsResult> carry_rows(const std::string& from_scope, const std::string& to_scope,
+                                       std::span<const CarryRow> rows);
     // Full consistency check: reference counts, the size total, every blob
     // file present with the right size. Does not re-hash bodies. For tests
     // and diagnostics.

@@ -651,6 +651,9 @@ Result<std::unique_ptr<TerrainService>> TerrainService::open(const TerrainServic
         if (!manifest.ok()) return bad(manifest.error().code, "make_local_release: " + manifest.error().message);
         m.manifest = std::move(manifest.value());
         m.rid_hex = to_hex(m.manifest.rid);
+        // Best effort: the manifest next to the derived store lets a later release carry unchanged rows across a
+        // release id change (g2m/import/carry.h). A read-only or missing directory is not an error here.
+        if (!config.stores.derived_dir.empty()) (void)write_release_manifest_file(config.stores.derived_dir, m.manifest);
 
         ServerConfig sv;
         sv.server_id = "g2m.terrain_service";
@@ -733,6 +736,10 @@ ServiceStats TerrainService::stats() const {
     o.cache_bytes = c.bytes;
     o.peak_running = s.peak_running;
     return o;
+}
+
+std::vector<LayerCounters> TerrainService::layer_counters() const {
+    return impl_->server ? impl_->server->layer_counters() : std::vector<LayerCounters>{};
 }
 
 // ---- async requests ------------------------------------------------------------------------
