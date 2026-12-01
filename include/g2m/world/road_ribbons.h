@@ -79,6 +79,15 @@ struct RoadRibbonOptions {
     double drape_tolerance_m = 0.008;
     // The same for the markings, which sit a few mm above the road bed and must not fall under it.
     double drape_mark_tolerance_m = 0.003;
+    // Ribbon LOD (item M, docs/pipeline/terrain.md "Ribbon LOD"). Step 0 (default) is the mesh above, bit-identical. Step n >= 1 uses
+    // lod_drape_tolerance_m[n - 1] instead of drape_tolerance_m for the plain (road, verge, junction) drape; markings keep their own
+    // tolerance at every step. The step is constant for one build_road_ribbons call (= one level-2 tile). Edges within lod_seam_band_m
+    // of a line of the global tile grid (multiples of key.size_m()) keep drape_tolerance_m, so neighbouring tiles at different steps
+    // share identical vertices on their common edges. A step beyond the list throws std::invalid_argument. Fill from a
+    // RibbonLodTable (g2m/world/ribbon_lod.h).
+    int lod_step = 0;
+    std::vector<double> lod_drape_tolerance_m;
+    double lod_seam_band_m = 2.0;
     // The caller's road tier rules (g2m/layer/road_tier.h); nullptr = no tier information, every road_tier stays 255. Not owned;
     // must outlive the call.
     const g2m::RoadTierMap* road_tiers = nullptr;

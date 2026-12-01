@@ -11,6 +11,7 @@
 #include "g2m/layer/road_tier.h"
 #include <algorithm>
 #include <charconv>
+#include <stdexcept>
 #include <cmath>
 #include <array>
 #include <span>
@@ -249,9 +250,21 @@ bool near_ring(const std::vector<g2m::geom::PointMm>& ring,double x,double y,dou
 // (the through pair, else the highest-ranked arm) keeps its paving across the junction up to its own road bed edge
 // (the cubic between its two trim cuts, or its centre line run on into the ring) and the rest of the ring takes the
 // paving of the nearest other arm - a paving-stone side road reaches up to the asphalt edge of the road it joins.
+namespace {
+// The plain-drape tolerance of the requested LOD step (step 0 = drape_tolerance_m, bit-identical to a build without LOD).
+double lod_tolerance(const RoadRibbonOptions& o) {
+ if(o.lod_step<=0)return o.drape_tolerance_m;
+ if(static_cast<std::size_t>(o.lod_step)>o.lod_drape_tolerance_m.size())throw std::invalid_argument("RoadRibbonOptions: lod_step beyond lod_drape_tolerance_m");
+ return o.lod_drape_tolerance_m[static_cast<std::size_t>(o.lod_step)-1];
+}
+void arm_lod_seam(detail::LatticeDrape& drape,const RoadRibbonOptions& o,const g2m::TileKey& key) {
+ if(o.lod_step>0)drape.set_seam(o.drape_tolerance_m,o.lod_seam_band_m,static_cast<double>(key.size_m()));
+}
+} // namespace
 void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometry,const g2m::TileKey& key,const RoadRibbonGround& caller_ground,double lift,const RoadRibbonOptions& options) {
  const bool lattice=options.drape==RibbonDrape::Lattice;
- detail::LatticeDrape drape(caller_ground,static_cast<double>(key.min_easting()),static_cast<double>(key.min_northing()),options.drape_tolerance_m);
+ detail::LatticeDrape drape(caller_ground,static_cast<double>(key.min_easting()),static_cast<double>(key.min_northing()),lod_tolerance(options));
+ arm_lod_seam(drape,options,key);
  const RoadRibbonGround ground=lattice?RoadRibbonGround([&drape](double e,double n){return drape.height_abs(e,n);}):caller_ground;
  const double ox=static_cast<double>(key.min_easting()),oy=static_cast<double>(key.min_northing());
  constexpr double kPi=3.14159265358979323846;
@@ -407,7 +420,7 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
      std::vector<std::vector<P2>> parts;
      if(lattice) {
       const auto h00=ground(gx+ox,gy+oy),h10=ground(gx+1+ox,gy+oy),h01=ground(gx+ox,gy+1+oy),h11=ground(gx+1+ox,gy+1+oy);
-      if(h00&&h10&&h01&&h11&&std::abs(*h00+*h11-*h10-*h01)>options.drape_tolerance_m) {
+      if(h00&&h10&&h01&&h11&&std::abs(*h00+*h11-*h10-*h01)>(drape.near_tile_grid(gx,gx+1,gy,gy+1)?options.drape_tolerance_m:lod_tolerance(options))) {
        const double diag=gx+gy+1;std::vector<double> f;for(const auto& p:whole)f.push_back(p.x+p.y-diag);
        auto [sw,ne]=split(whole,f);
        if(sw.size()>=3)parts.push_back(std::move(sw));
@@ -445,7 +458,8 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
  // Lattice drape (vault G2M-025): point heights come from the terrain triangle surface, ground-drawn ribbon triangles are
  // cut on its lattice lines and diagonals (detail::LatticeDrape). PointSampled: the caller's function at every vertex.
  const bool lattice=options.drape==RibbonDrape::Lattice;
- detail::LatticeDrape drape(caller_ground,static_cast<double>(key.min_easting()),static_cast<double>(key.min_northing()),options.drape_tolerance_m);
+ detail::LatticeDrape drape(caller_ground,static_cast<double>(key.min_easting()),static_cast<double>(key.min_northing()),lod_tolerance(options));
+ arm_lod_seam(drape,options,key);
  const RoadRibbonGround ground=lattice?RoadRibbonGround([&drape](double e,double n){return drape.height_abs(e,n);}):caller_ground;
  // Deck height at a station of a separated stretch. The station is clamped into the deck so a ribbon row that lands
  // a rounding step past the deck end still finds it; a bridge without a deck falls back to its own profile.

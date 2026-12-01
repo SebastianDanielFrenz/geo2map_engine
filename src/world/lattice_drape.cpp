@@ -62,6 +62,17 @@ bool usable(const Poly& p) { return p.size() >= 3 && area(p) > kMinArea; }
 LatticeDrape::LatticeDrape(const RoadRibbonGround& ground, double ox, double oy, double tolerance_m)
     : ground_(ground), ox_(ox), oy_(oy), tol_(tolerance_m) {}
 
+bool LatticeDrape::near_tile_grid(double x0, double x1, double y0, double y1) const {
+    if (!(seam_band_ > 0) || !(seam_size_ > 0)) return false;
+    const auto reaches = [&](double lo, double hi, double origin) {
+        lo += origin;
+        hi += origin;
+        const double m = std::floor((hi + seam_band_) / seam_size_) * seam_size_; // the grid line at or below the box's upper end + band
+        return m >= lo - seam_band_;
+    };
+    return reaches(std::min(x0, x1), std::max(x0, x1), ox_) || reaches(std::min(y0, y1), std::max(y0, y1), oy_);
+}
+
 std::optional<double> LatticeDrape::node(std::int64_t c, std::int64_t r) {
     const std::int64_t wc = c + kWindowMargin, wr = r + kWindowMargin;
     if (wc >= 0 && wc < kWindowSize && wr >= 0 && wr < kWindowSize) {
@@ -269,7 +280,12 @@ void LatticeDrape::add(RoadRibbonTile& mesh, const DrapeVertex& a, const DrapeVe
     bool straight[3] = {false, false, false};
     if (grounded && tol > 0) {
         for (int k = 0; k < 3; ++k)
-            straight[k] = straight_edge(corner[k]->x, corner[k]->y, *zc[k], corner[(k + 1) % 3]->x, corner[(k + 1) % 3]->y, *zc[(k + 1) % 3], tol);
+        {
+            const DrapeVertex& e0 = *corner[k];
+            const DrapeVertex& e1 = *corner[(k + 1) % 3];
+            const bool seam = tolerance_m < 0 && near_tile_grid(e0.x, e1.x, e0.y, e1.y); // plain drape only, never a marking
+            straight[k] = straight_edge(e0.x, e0.y, *zc[k], e1.x, e1.y, *zc[(k + 1) % 3], seam ? seam_fine_ : tol);
+        }
         if (straight[0] && straight[1] && straight[2]) {
             const double det = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
             bool flat = true;
