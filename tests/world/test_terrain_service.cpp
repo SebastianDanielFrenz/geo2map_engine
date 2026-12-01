@@ -672,12 +672,20 @@ TEST_CASE("service: shutting down with queued and running jobs does not deadlock
     for (int i = 1; i <= 5; ++i) queued.push_back(h.submit(*svc, i, Priority::Render));
     auto height = svc->height(l0(0, 0), Priority::Physics); // a builtin job queued behind it
 
+    // The running job may only be freed AFTER shutdown has begun: the scheduler cancels every queued job under its lock in one
+    // step and empties its queue, so once all queued tickets read Cancelled no worker can take one any more. (A fixed delay
+    // let a late-starting destroy thread lose the race on a loaded machine: the queued jobs then ran to Ready.) Watchdog only.
     std::thread releaser([&] {
-        std::this_thread::sleep_for(150ms);
+        const auto give_up = std::chrono::steady_clock::now() + 120s;
+        const auto all_cancelled = [&] {
+            for (auto& t : queued) if (t.state() != TileState::Cancelled) return false;
+            return height.state() == TileState::Cancelled;
+        };
+        while (!all_cancelled() && std::chrono::steady_clock::now() < give_up) std::this_thread::sleep_for(1ms);
         h.release();
     });
     auto destroyed = std::async(std::launch::async, [&] { svc.reset(); });
-    REQUIRE(destroyed.wait_for(30s) == std::future_status::ready);
+    REQUIRE(destroyed.wait_for(120s) == std::future_status::ready); // watchdog only: a loaded machine must not fail it
     releaser.join();
     CHECK(running.state() == TileState::Ready); // the running job finished
     for (auto& t : queued) CHECK(t.state() == TileState::Cancelled);
