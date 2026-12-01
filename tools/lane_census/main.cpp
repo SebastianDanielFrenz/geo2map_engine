@@ -1,7 +1,7 @@
 // tools/lane_census/main.cpp - g2m_lane_census: read-only census of the street fidelity P3 lane graph (road_lane_graph.h, design
 // docs/street_fidelity/p3_lane_surface_design.md, vault G2M-037). Diagnostics only; nothing served reads it.
 //
-//   g2m_lane_census --store DIR --scope SCOPE [--box E0 N0 E1 N1] [--node ID]... [--quiet]
+//   g2m_lane_census --store DIR --scope SCOPE [--box E0 N0 E1 N1] [--node ID]... [--tmp DIR] [--quiet]
 //
 // Walks every level-2 tile of the UTM box (zone 32N; each node is counted in the tile that contains it), derives the roads.graph of
 // the tile and its eight neighbours, merges them (world node degrees) and runs match_node_lanes on every node where at least two
@@ -2952,6 +2952,7 @@ int run_gates(TileStore& store, const std::string& store_dir, const char* scope,
 // per failing tile and GSUM headroom_derive_errors. A roads.graph or elev.base tile outside the release's coverage (the manifest
 // of a terrain service opened on the store, as the server decides it) is an absent input with outside_coverage, as served.
 // elev.base is a derived layer: a tile the source store does not hold comes from that service (raw_tile), as the bake derives it.
+std::string g_work_dir;   // --tmp: the headroom run's work dir parent; default = ./g2m_lane_census_headroom in the working directory (never %TEMP%)
 constexpr int kClosureRounds = 256;   // = kRoadClosureMaxRounds (src/layer/derive_road_geom.cpp); de.json at R6
 int run_headroom(TileStore& store, const std::string& store_dir, const char* scope, const TileKey& k0, const TileKey& k1) {
     using Clock = std::chrono::steady_clock;
@@ -2960,7 +2961,7 @@ int run_headroom(TileStore& store, const std::string& store_dir, const char* sco
     svc_cfg.stores.source_dir = store_dir;
     svc_cfg.stores.source_scope = scope;
     svc_cfg.stores.source_read_only = true;
-    svc_cfg.stores.derived_dir = (std::filesystem::temp_directory_path() / "g2m_lane_census_headroom").string();
+    svc_cfg.stores.derived_dir = (g_work_dir.empty() ? std::filesystem::path("g2m_lane_census_headroom") : std::filesystem::path(g_work_dir) / "g2m_lane_census_headroom").string();
     svc_cfg.layers.lane_surfaces = true;
     svc_cfg.zone = k0.zone;
     auto svc = g2m::world::TerrainService::open(svc_cfg);
@@ -3152,6 +3153,7 @@ int main(int argc, char** argv) {
         else if (a == "--gates" && i + 1 < argc) gates_dir = argv[++i];
         else if (a == "--gate-margin" && i + 1 < argc) g_gate_margin = std::atoi(argv[++i]);
         else if (a == "--gate-tiles") g_gate_tiles = true;
+        else if (a == "--tmp" && i + 1 < argc) g_work_dir = argv[++i];
         else if (a == "--headroom") headroom = true;
         else if (a == "--surfaces") surfaces = true;
         else if (a == "--profiles") profiles = true;
@@ -3177,7 +3179,7 @@ int main(int argc, char** argv) {
             g_profile_rules = *loaded; g_profile_rules_set = true;
         }
         else if (a == "--geom-box" && i + 4 < argc) { for (int k = 0; k < 4; ++k) gbox[k] = std::atof(argv[i + 1 + k]); i += 4; geom = true; }
-        else { std::cerr << "usage: g2m_lane_census --store DIR --scope SCOPE [--box E0 N0 E1 N1] [--node ID]... [--quiet]\n"; return 1; }
+        else { std::cerr << "usage: g2m_lane_census --store DIR --scope SCOPE [--box E0 N0 E1 N1] [--node ID]... [--tmp DIR] [--quiet]\n"; return 1; }
     }
     if (store_dir.empty() || scope.empty() || !box) { std::cerr << "--store, --scope and --box are required\n"; return 1; }
     TileStoreConfig config; config.dir = store_dir; config.read_only = true;
