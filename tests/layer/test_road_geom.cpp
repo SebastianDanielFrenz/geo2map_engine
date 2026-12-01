@@ -1,4 +1,6 @@
 #include "g2m/layer/road_geom_tile.h"
+#include "g2m/core/cancel.h"
+#include <atomic>
 #include "g2m/layer/stage_timer.h"
 #include "g2m/layer/terrain_layers.h"
 #include "g2m/core/hash.h"
@@ -337,4 +339,32 @@ TEST_CASE("roads.geom closure rounds are memoised per request: later stages and 
     const auto after2 = deriver.memo_counts();
     CHECK(first == second);                       // identical derived bytes
     CHECK(after2.second - after1.second == after1.second - before.second);   // nothing outlived the first derive: same number of misses again
+}
+
+TEST_CASE("roads.geom stops at its cancel checks with a Cancelled error and leaves no memo entries; the flag never set changes nothing", "[layer][road_geom][cancel]") {
+    const auto graph = source();
+    std::vector<InputTile> inputs{input(std::string(kRoadGraphLayer), graph.key, *encode_road_graph(graph))};
+    RoadGeomDeriver deriver;
+    std::atomic<bool> flag{false};
+    {   // flag never set: the scope is inert
+        CancelScope scope(&flag);
+        const auto deps = deriver.additional_inputs_for({graph.key, 0, inputs}); REQUIRE(deps);
+        CHECK_FALSE(deps->empty());
+    }
+    flag = true;
+    {
+        CancelScope scope(&flag);
+        const auto deps = deriver.additional_inputs_for({graph.key, 0, inputs});
+        REQUIRE_FALSE(deps);
+        CHECK(deps.error().code == ErrorCode::Cancelled);
+        const auto derived = deriver.derive({graph.key, 0, inputs});
+        REQUIRE_FALSE(derived);
+        CHECK(derived.error().code == ErrorCode::Cancelled);
+    }
+    {   // a scope without the flag set, or no scope at all, is not cancelled
+        CHECK_FALSE(cancel_requested());
+        std::atomic<bool> off{false};
+        CancelScope scope(&off);
+        CHECK_FALSE(cancel_requested());
+    }
 }

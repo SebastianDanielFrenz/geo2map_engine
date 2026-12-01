@@ -1,4 +1,5 @@
 #include "g2m/layer/road_graph_tile.h"
+#include "g2m/core/cancel.h"
 #include "g2m/layer/src_osm.h"
 #include "g2m/core/hash.h"
 #include <algorithm>
@@ -114,6 +115,7 @@ std::vector<InputTileRef> RoadGraphDeriver::inputs_for(const TileKey& target) co
     std::sort(result.begin(), result.end()); return result;
 }
 Result<DeriveResult> RoadGraphDeriver::derive(const DeriveRequest& request) const {
+    if (cancel_requested()) return cancelled_error();   // item K: first check; deeper ones where a step runs long
     if (!request.target.valid() || request.target.level != 2)
         return make_error(ErrorCode::InvalidArgument, "roads.graph: level-2 target required");
     const auto expected = inputs_for(request.target);

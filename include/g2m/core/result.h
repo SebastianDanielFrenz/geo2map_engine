@@ -26,6 +26,7 @@ enum class ErrorCode : std::uint16_t {
     Io,                  // file system / database error
     Busy,                // database locked beyond the busy timeout
     ReadOnly,            // a mutating call on a TileStoreConfig::read_only store
+    Cancelled,           // a cooperative cancel (g2m/core/cancel.h): not a failure of the data, nothing was written
 };
 
 const char* to_string(ErrorCode code);

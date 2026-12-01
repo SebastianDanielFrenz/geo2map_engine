@@ -685,6 +685,29 @@ TEST_CASE("service: shutting down with queued and running jobs does not deadlock
     CHECK(h.runs == 0);
 }
 
+TEST_CASE("service: cancel_derives answers Cancelled without writing, and the tile derives normally afterwards", "[world][terrain_service][cancel]") {
+    World w;
+    auto svc = w.open("derived", 2);
+    svc->cancel_derives(true);
+    auto t = svc->height(l0(1, 1), Priority::Physics);
+    REQUIRE(t.wait_for(kLong));
+    CHECK(t.state() == TileState::Cancelled);
+    CHECK_FALSE(svc->peek_height(l0(1, 1))); // nothing cached as a failure or a result
+    svc->cancel_derives(false);
+    auto again = svc->height(l0(1, 1), Priority::Physics);
+    REQUIRE(again.wait_for(kLong));
+    CHECK(again.state() == TileState::Ready);
+}
+
+TEST_CASE("service: destroying the service with cancel pending returns promptly", "[world][terrain_service][cancel]") {
+    World w;
+    auto svc = w.open("derived", 2);
+    std::vector<Ticket<HeightTile>> ts;
+    for (int i = 0; i < 4; ++i) ts.push_back(svc->height(l0(i, 0), Priority::Physics));
+    auto destroyed = std::async(std::launch::async, [&] { svc.reset(); });
+    CHECK(destroyed.wait_for(10s) == std::future_status::ready);
+}
+
 TEST_CASE("service: results are bit-identical to the plain serial server", "[world][terrain_service][identity]") {
     World w;
     // Plain serial reference: the same release over the same sources, its own derived store.

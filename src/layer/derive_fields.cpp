@@ -14,6 +14,7 @@
 // 3072 m, above rules.block_max_extent_m (3000 m, declined TooLarge). A block found only from a neighbour is built
 // when its bounding box overlaps the target tile; its declines are recorded by the tiles its outline reaches.
 #include "g2m/core/geom/project.h"
+#include "g2m/core/cancel.h"
 #include "g2m/core/geom/ring_assembly.h"
 #include "g2m/core/hash.h"
 #include "g2m/layer/field_subdivide.h"
@@ -501,6 +502,7 @@ Result<std::vector<InputTileRef>> FieldsGeomDeriver::additional_inputs_for(const
 }
 
 Result<DeriveResult> FieldsGeomDeriver::derive(const DeriveRequest& request) const {
+    if (cancel_requested()) return cancelled_error();   // item K: first check; deeper ones where a step runs long
     if (!request.target.valid() || request.target.level != 2) return make_error(ErrorCode::InvalidArgument, "fields.geom: level-2 target required");
     const FieldRules& rules = builtin_field_rules_de();
     const Context cx{rules, request.target, geo::Utm(geo::kGRS80)};

@@ -57,6 +57,9 @@
 namespace g2m {
 
 inline constexpr std::uint32_t kProtocolVersion = 1;
+// The message of a 503 that answers a derivation cancelled by Server::cancel_derives (item K): not a failure of the tile,
+// never cached; a client that sees it maps it to its own "cancelled" state.
+inline constexpr const char* kCancelledMessage = "cancelled";
 
 enum class Status : std::uint16_t {
     Ok = 200,

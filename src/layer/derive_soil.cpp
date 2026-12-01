@@ -4,6 +4,7 @@
 // thickness-weighted integer means, the texture class comes from the rules file. Land cover (optional input) marks
 // built-up and water cells.
 #include "g2m/core/geo/utm.h"
+#include "g2m/core/cancel.h"
 #include "g2m/core/hash.h"
 #include "g2m/layer/soil_tile.h"
 #include "g2m/layer/src_landcover.h"
@@ -38,6 +39,7 @@ std::vector<InputTileRef> SoilGridDeriver::inputs_for(const TileKey& target) con
 }
 
 Result<DeriveResult> SoilGridDeriver::derive(const DeriveRequest& request) const {
+    if (cancel_requested()) return cancelled_error();   // item K: first check; deeper ones where a step runs long
     const TileKey& target = request.target;
     if (!target.valid() || target.level != 2) return make_error(ErrorCode::InvalidArgument, "soil.grid: level-2 target required");
     const SoilRules& rules = builtin_soil_rules();

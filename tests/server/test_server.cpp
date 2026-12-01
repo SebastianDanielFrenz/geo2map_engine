@@ -4,6 +4,7 @@
 
 #include "g2m/client/in_process_transport.h"
 #include "g2m/server/server.h"
+#include "g2m/core/cancel.h"
 
 #include "server_test_util.h"
 
@@ -980,4 +981,93 @@ TEST_CASE("server: never_derive is forwarded to upstreams; their NotBaked is our
         CHECK(up.flagged == 2);
         CHECK(w.sum.calls == 0);
     }
+}
+
+namespace {
+// test.spin: derives slowly on purpose - polls cancel_requested() every millisecond for up to `spin_ms` (like a deriver's
+// between-step check) and returns the cancelled error the moment the flag is set.
+class SpinDeriver final : public IDeriver {
+public:
+    SpinDeriver() {
+        desc_.id = LayerId{"test.spin", 1};
+        desc_.kind = LayerKind::Baked;
+        desc_.encoding = 0x8003;
+        desc_.levels = level_bit(kRawTileLevel);
+        desc_.inputs = {kSum};
+        desc_.content = "test layer that spins";
+        config_[0] = 0x6c;
+    }
+    const LayerDesc& output() const override { return desc_; }
+    ContentHash config_hash() const override { return config_; }
+    std::vector<InputTileRef> inputs_for(const TileKey& t) const override { return {InputTileRef{kSum, t}}; }
+    Result<DeriveResult> derive(const DeriveRequest&) const override {
+        started++;
+        for (int i = 0; i < spin_ms.load(); ++i) {
+            if (cancel_requested()) return cancelled_error();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        TileBody b;
+        b.encoding = desc_.encoding;
+        b.encoding_version = 1;
+        b.sections.push_back(Section{1, SectionCodec::Zstd, {1, 2, 3}});
+        auto body = encode_body(b);
+        if (!body) return body.error();
+        DeriveResult r;
+        r.body = std::move(*body);
+        return r;
+    }
+    mutable std::atomic<int> started{0};
+    mutable std::atomic<int> spin_ms{30000};
+
+private:
+    LayerDesc desc_;
+    ContentHash config_{};
+};
+} // namespace
+
+TEST_CASE("server: cancel_derives stops a running derive, writes nothing, caches nothing, and a later request derives normally", "[server][cancel]") {
+    World w;
+    SpinDeriver spin;
+    LocalSourceUpstream local(*w.sources);
+    LocalReleaseParams p;
+    p.source_scope = "snap1";
+    p.world_seed = 42;
+    p.derivers = {&w.sum, &spin};
+    p.sources = {ReleaseSource{"synthetic", "2026-09-25", "none", "test", false}};
+    auto m = make_local_release(*w.sources, p);
+    REQUIRE(m);
+    ServerConfig c;
+    c.derived_store = w.derived.get();
+    c.upstreams = {&local};
+    c.derivers = {&w.sum, &spin};
+    Server s(c);
+    REQUIRE(s.add_release(*m, "snap1"));
+    TileResponse running;
+    std::thread t([&] { running = get_tile(s, m->rid, "test.spin", home_tile(0, 0)); });
+    const auto begin = std::chrono::steady_clock::now();
+    while (spin.started.load() == 0 && std::chrono::steady_clock::now() - begin < std::chrono::seconds(20)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    REQUIRE(spin.started.load() == 1);
+    const auto cancel_at = std::chrono::steady_clock::now();
+    s.cancel_derives();
+    t.join();
+    CHECK(std::chrono::steady_clock::now() - cancel_at < std::chrono::seconds(2));   // stopped at its next check, not after 30 s
+    CHECK(running.meta.status == Status::Unavailable);
+    CHECK(running.meta.message == kCancelledMessage);
+    // Nothing written: no row for the spin layer, and the dependency it resolved first is an ordinary valid row.
+    const auto row = w.derived->get({to_hex(m->rid), "test.spin", home_tile(0, 0)});
+    REQUIRE(row);
+    CHECK_FALSE(*row);
+    // While the flag is set a request that would derive is cancelled at once (a request served from the store is not).
+    CHECK(get_tile(s, m->rid, "test.spin", home_tile(0, 0)).meta.message == kCancelledMessage);
+    CHECK(spin.started.load() == 1);
+    CHECK(get_tile(s, m->rid, kSum, home_tile(0, 0)).meta.status == Status::Ok);   // stored or derived dependency still serves
+    // Nothing was cached as a failure: after clearing the flag the same tile derives and is stored.
+    s.cancel_derives(false);
+    spin.spin_ms = 5;
+    const auto ok = get_tile(s, m->rid, "test.spin", home_tile(0, 0));
+    CHECK(ok.meta.status == Status::Ok);
+    const auto stored = w.derived->get({to_hex(m->rid), "test.spin", home_tile(0, 0)});
+    REQUIRE(stored);
+    CHECK(*stored);
+    CHECK(w.derived->check_consistency().ok());
 }

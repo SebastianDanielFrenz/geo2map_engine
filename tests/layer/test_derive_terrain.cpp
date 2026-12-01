@@ -9,6 +9,8 @@
 // dem.cpp) - so this is a correctness check against the raw DGM1 data, not
 // just a round-trip-through-the-same-pipeline self-consistency check.
 
+#include "g2m/core/cancel.h"
+#include <atomic>
 #include "g2m/core/raster.h"
 #include "g2m/core/tile_key.h"
 #include "g2m/decode/dgm1.h"
@@ -590,4 +592,13 @@ TEST_CASE("terrain: Server resolve of an L6 g2m.terrain.height tile (depth 7: 6 
 
     CHECK(rebuilt.has_nodata == l6_tile.has_nodata);
     CHECK(rebuilt.h == l6_tile.h);
+}
+
+TEST_CASE("terrain derivers return Cancelled at their first check when the flag is set", "[layer][derive_terrain][cancel]") {
+    std::atomic<bool> flag{true};
+    CancelScope scope(&flag);
+    const TileKey target{geo::UtmZone{32, geo::Hemisphere::North}, 1, 0, 0};
+    const auto height = TerrainHeightDeriver().derive({target, 0, {}});
+    REQUIRE_FALSE(height);
+    CHECK(height.error().code == ErrorCode::Cancelled);
 }

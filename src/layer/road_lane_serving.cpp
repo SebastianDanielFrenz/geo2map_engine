@@ -1,4 +1,7 @@
 #include "g2m/layer/road_lane_serving.h"
+#include "g2m/core/cancel.h"
+#include "g2m/layer/stage_timer.h"
+#include <optional>
 #include "g2m/layer/road_graph_tile.h"
 #include <algorithm>
 #include <cmath>
@@ -123,9 +126,15 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
     const auto& lg = rules.lane_graph_rules();
     const auto& sr = rules.surface_rules();
     const auto& pr = rules.profile_rules();
+    std::optional<StageTimer> st;   // stage timers (stage_timer.h): off unless a sink is installed
+    st.emplace("derive.build_tile.lane_solve.plan");
     auto plan = plan_road_surfaces(builder, road_rules, lg, sr, absent_graph_tiles);
+    if (cancel_requested()) return cancelled_error();   // item K: a cancelled plan/solve is partial; nothing below reads it
     LaneProfileSolver solver(builder, road_rules, lg, sr, pr, plan);
+    st.emplace("derive.build_tile.lane_solve.components");
     const MergedProfiles mp = solve_components(solver, plan, sr, pr);
+    if (cancel_requested()) return cancelled_error();
+    st.emplace("derive.build_tile.lane_solve.serve");
     ServedLaneSurfaces out;
     // ROADS rule c (2026-11-25): the solved landing's secondary point at d_last' projects onto the primary chain at primary_need_m; the
     // primary's facing side must be open up to there (g2 on both sides). The secondary side, d_last', the shape and c(0) stay as solved:
@@ -188,6 +197,7 @@ Result<ServedLaneSurfaces> solve_lane_surfaces(const RoadReferenceBuilder& build
         bool added = false;
         for (std::size_t i = 0; i < nc; ++i) {
             if (mp.profiles[i].fallback != ProfileFallback::None || over[i]) continue;
+            if (cancel_requested()) return cancelled_error();
             marks[i] = solver.markings(mp.components[i], mp.profiles[i], rules.marking_table(), rules.share_way_edges ? &shared_edges : nullptr);
             if (!lane_surface_over_limit(solver, mp.profiles[i], marks[i], closed_of[i], L).empty()) { over[i] = 1; added = true; }
         }

@@ -86,3 +86,48 @@ Per row of the source scope: its header rid must equal `--rid` and the body must
 ## Tests and goldens
 
 `tests/layer/test_derive_terrain.cpp`, `test_terrain_pyramid.cpp`; goldens `testdata/golden/g2_golden.txt`; carved layer: `tests/layer/test_terrain_carve.cpp`, golden `g3d_golden.txt`; mesh and physics seam tests in [client_side.md](client_side.md). Acceptance in `racing_game/PLAN.md` G2: heights equal DGM1 within 1/256 m, chunk borders bit-identical, `fill_tile` allocation-free and worker-count invariant.
+
+### Cancelling running derives (quit and world switch)
+
+`JobScheduler::shutdown` only cancels jobs that have not started; a running job used to finish, and a derive can take 10-30 s
+(`roads.geom`, `terrain.carved`), so quitting with derives in flight waited for all of them (Racing measured 271 s). Derives are
+now cancelled cooperatively:
+
+- **One flag per service.** `Server::cancel_derives(bool)` / `TerrainService::cancel_derives(bool)` set an atomic flag; the
+  `TerrainService` destructor sets it before the scheduler shuts down. A world switch calls `cancel_derives(true)`, lets the running
+  jobs drain and calls `cancel_derives(false)`.
+- **How it reaches deep code.** The server installs a `CancelScope` (`g2m/core/cancel.h`, a thread-local pointer to the flag)
+  around every deriver call; deriver code asks `cancel_requested()` (one relaxed load, nothing when no scope is installed) and
+  returns `cancelled_error()` (`ErrorCode::Cancelled`). `IDeriver` and `DeriveRequest` are unchanged. The checks sit BETWEEN steps,
+  never in an innermost loop: the server checks before every input resolve and discovery stage and before the derive; `roads.geom`
+  checks per closure round, discovery stage, decoded input, build stage, stretch, cross-section entry, plan way / shared node,
+  lane component (solve and markings), merge round and junction node; every other deriver checks first thing in `derive()`.
+  Partial results of a cancelled plan/solve never escape: the caller checks `cancel_requested()` right after the call and returns
+  the error before reading them.
+- **What a cancelled derive leaves.** Nothing: the server never reaches `cache_put` for it (no row, no blob), the roads.geom
+  closure memo drops the target's rounds, nothing is counted as a derive, and the result is not cached as a failure
+  (`TileState::Cancelled` is never stored in the product cache). Flights waiting on it get the same answer. On the wire it is a 503
+  with the message `kCancelledMessage` ("cancelled") and `TerrainService` maps it to `TileState::Cancelled`. A request served from the
+  derived store is unaffected while the flag is set; one that would derive answers cancelled at once. After `cancel_derives(false)` the
+  same tile derives normally.
+- **Measured** (empty derived dir, 12 tiles incl. the three heaviest, 4 workers, quit at 13 different moments between 0.7 and 13 s):
+  quit-to-exit 19-261 ms (was 15.5 s with 12 tiles and 4 workers in the same scenario). The longest step between two checks is one lane
+  component solve / one plan loop iteration; see the numbers in the item-K hand-over.
+
+Contract details:
+
+- **Scopes nest.** `CancelScope` restores the previous pointer, so a derive that resolves another on the same thread keeps the right flag.
+  The `terrain.carved` carve pass runs on its own threads; it captures the caller's flag and checks it once per row (256 rows per
+  tile, a few ms each), so it ends within one row.
+- **Retry rule.** With a plain flag, requests submitted while it is set are cancelled too (Cancelled at once, nothing written). A caller
+  that switches worlds calls `cancel_derives(true)`, waits until its running jobs have returned, and only then `cancel_derives(false)`
+  and resubmits; it never clears the flag while a job still runs. Shutdown never clears it.
+- **Counters.** `LayerCounters::cancelled` counts abandoned derives; they are neither `derive` nor `put_fail`. Nothing is negative-cached:
+  flights, `TerrainService` tickets (`TileState::Cancelled`, not stored in the product cache) and product jobs all answer a later request
+  by deriving normally (tests `[world][terrain_service][cancel]`).
+- **What a flag cannot interrupt**: a blocking upstream HTTP fetch, a sqlite call waiting on `busy_timeout` (5 s default) in a store read
+  or put, a source tile decode, and one lane component solve / one stretch profile. None of them exceeded 2 s in the measured scenario
+  (local sources, no upstream; worst quit-to-exit 261 ms); they are not interrupted inside, only before the next step.
+- **Caches that outlive a derive** stay valid: the roads.geom closure memo is dropped per target at derive end or cancel (never holds a
+  half-built round: an entry is inserted only after its round completed); `DecodedElevMemo` inserts a decoded tile only after the decode
+  returned; the derived store and the memory cache are written only by a derive that reached `cache_put`.

@@ -17,6 +17,7 @@ const char* to_string(ErrorCode code) {
     case ErrorCode::Io: return "i/o error";
     case ErrorCode::Busy: return "busy";
     case ErrorCode::ReadOnly: return "read only";
+    case ErrorCode::Cancelled: return "cancelled";
     }
     return "unknown";
 }

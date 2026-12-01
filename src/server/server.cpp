@@ -1,6 +1,7 @@
 // src/server/server.cpp - see g2m/server/server.h.
 
 #include "g2m/server/server.h"
+#include "g2m/core/cancel.h"
 
 #include <algorithm>
 #include <atomic>
@@ -44,7 +45,7 @@ constexpr int kMaxDeriveDepth = 16;
 
 // Per-layer resolve counters of one release (Server::layer_counters). Fixed at add_release (one block of atomics per
 // manifest layer), so the hot path is a relaxed fetch_add and never allocates or locks.
-enum CounterSlot : std::size_t { kHit, kMiss, kDerive, kDeriveNs, kPutOk, kPutFail, kNotBaked, kCounterSlots };
+enum CounterSlot : std::size_t { kHit, kMiss, kDerive, kDeriveNs, kPutOk, kPutFail, kNotBaked, kCancelled, kCounterSlots };
 
 struct LiveRelease {
     ReleaseManifest manifest;
@@ -58,7 +59,7 @@ struct LiveRelease {
 };
 
 struct Resolved {
-    enum class Kind : std::uint8_t { Found, NotFound, Unavailable, Degraded, Error, NotBaked };
+    enum class Kind : std::uint8_t { Found, NotFound, Unavailable, Degraded, Error, NotBaked, Cancelled };
     Kind kind = Kind::NotFound;
     TileHeader header; // Found: rid set to the release
     std::vector<std::uint8_t> body;
@@ -90,6 +91,7 @@ ResponseMeta meta_for(const Resolved& r) {
     }
     case Resolved::Kind::Error: return meta(Status::Internal, r.message);
     case Resolved::Kind::NotBaked: return meta(Status::NotBaked, r.message);
+    case Resolved::Kind::Cancelled: return meta(Status::Unavailable, kCancelledMessage);
     }
     return meta(Status::Internal);
 }
@@ -100,6 +102,8 @@ struct Server::Impl {
     ServerConfig cfg;
     IFetcher* fetcher = nullptr; // null whenever cfg.offline
     std::map<std::string, std::vector<ResolveStep>> policies;
+
+    std::atomic<bool> cancel_derives{false}; // item K: running derivations stop at their next check (g2m/core/cancel.h)
 
     mutable std::shared_mutex mu; // guards the release maps
     std::map<ReleaseId, std::shared_ptr<const LiveRelease>> live;
@@ -281,8 +285,11 @@ struct Server::Impl {
                     skipped_derive = true;
                     continue;
                 }
+                const auto cancelled = [&]() { rel.counter(layer, kCancelled).fetch_add(1, std::memory_order_relaxed); out.kind = Resolved::Kind::Cancelled; out.message = kCancelledMessage; return out; };
+                if (cancel_derives.load(std::memory_order_relaxed)) return cancelled();
                 std::vector<InputTile> inputs;
                 for (const InputTileRef& ref : d->inputs_for(key)) {
+                    if (cancel_derives.load(std::memory_order_relaxed)) return cancelled();
                     InputTile in;
                     in.ref = ref;
                     const ReleaseLayer* il = rel.manifest.find_layer(ref.layer);
@@ -305,7 +312,9 @@ struct Server::Impl {
                 // loop ends at the first stage that names nothing new.
                 const std::size_t stages = std::clamp<std::size_t>(d->discovery_stages(), 1, IDeriver::kMaxDiscoveryStages);
                 for (std::size_t stage = 0; stage < stages; ++stage) {
-                    auto extra = d->additional_inputs_for(req);
+                    if (cancel_derives.load(std::memory_order_relaxed)) return cancelled();
+                    Result<std::vector<InputTileRef>> extra = [&]() { CancelScope scope(&cancel_derives); return d->additional_inputs_for(req); }();
+                    if (!extra && extra.error().code == ErrorCode::Cancelled) return cancelled();
                     if (!extra) {
                         out.kind = Resolved::Kind::Error;
                         out.message = "deriver " + name + " dependency discovery: " + extra.error().message;
@@ -328,6 +337,7 @@ struct Server::Impl {
                         }
                         for (const auto& ref : *extra) {
                             if (std::find_if(inputs.begin(), inputs.end(), [&](const auto& in) { return in.ref == ref; }) != inputs.end()) continue;
+                            if (cancel_derives.load(std::memory_order_relaxed)) return cancelled();
                             if (inputs.size() == kMaxInputHashes) {
                                 out.kind = Resolved::Kind::Error; out.message = dependency_cap_error("deriver " + name, "input hashes", "dependency count limit").message;
                                 return out;
@@ -350,8 +360,10 @@ struct Server::Impl {
                     }
                     if (!added) break;
                 }
+                if (cancel_derives.load(std::memory_order_relaxed)) return cancelled();
                 const auto derive_start = std::chrono::steady_clock::now();
-                auto res = d->derive(req);
+                auto res = [&]() { CancelScope scope(&cancel_derives); return d->derive(req); }();
+                if (!res && res.error().code == ErrorCode::Cancelled) return cancelled();
                 rel.counter(layer, kDerive).fetch_add(1, std::memory_order_relaxed);
                 rel.counter(layer, kDeriveNs).fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - derive_start).count()), std::memory_order_relaxed);
@@ -524,6 +536,7 @@ struct Server::Impl {
                 any_missing_now = true;
                 degraded = true;
                 break;
+            case Resolved::Kind::Cancelled:
             case Resolved::Kind::NotBaked: // packs never carry never_derive; treated like any other unavailable tile
             case Resolved::Kind::Unavailable:
             case Resolved::Kind::Error:
@@ -559,6 +572,9 @@ Server::Server(ServerConfig config) : impl_(std::make_unique<Impl>()) {
 
 Server::~Server() = default;
 
+void Server::cancel_derives(bool on) { impl_->cancel_derives.store(on, std::memory_order_release); }
+bool Server::derives_cancelled() const { return impl_->cancel_derives.load(std::memory_order_acquire); }
+
 AcquisitionStatus Server::acquisition_status() const {
     return impl_->cfg.acquisition ? impl_->cfg.acquisition->acquisition_status() : AcquisitionStatus{};
 }
@@ -591,7 +607,7 @@ std::vector<LayerCounters> Server::layer_counters() const {
             if (it == out.end()) { out.push_back(LayerCounters{}); it = out.end() - 1; it->layer = name; }
             const auto get = [&](CounterSlot slot) { return rel->counters[i * kCounterSlots + slot].load(std::memory_order_relaxed); };
             it->hit += get(kHit); it->miss += get(kMiss); it->derive += get(kDerive); it->derive_ns += get(kDeriveNs);
-            it->put_ok += get(kPutOk); it->put_fail += get(kPutFail); it->not_baked += get(kNotBaked);
+            it->put_ok += get(kPutOk); it->put_fail += get(kPutFail); it->not_baked += get(kNotBaked); it->cancelled += get(kCancelled);
         }
     }
     std::sort(out.begin(), out.end(), [](const LayerCounters& a, const LayerCounters& b) { return a.layer < b.layer; });

@@ -1,6 +1,7 @@
 // Street fidelity P2 slice 10 (terrain migration phase 6): g2m.terrain.class. See g2m/layer/terrain_class.h and
 // docs/formats/terrain_class.md.
 #include "g2m/layer/terrain_class.h"
+#include "g2m/core/cancel.h"
 
 #include "g2m/core/bytes.h"
 #include "g2m/core/hash.h"
@@ -233,6 +234,7 @@ std::vector<InputTileRef> TerrainClassDeriver::inputs_for(const TileKey& target)
 bool TerrainClassDeriver::rejected_input_is_absent(const InputTileRef& ref) const { return ref.layer == kRoadGeomLayer; }
 
 Result<DeriveResult> TerrainClassDeriver::derive(const DeriveRequest& request) const {
+    if (cancel_requested()) return cancelled_error();   // item K: first check; deeper ones where a step runs long
     const TileKey& target = request.target;
     if (!target.valid() || target.level < 0 || target.level > kTerrainMaxLevel)
         return make_error(ErrorCode::InvalidArgument, "terrain.class: level out of range [0, kTerrainMaxLevel]");

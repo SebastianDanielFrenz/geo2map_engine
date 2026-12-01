@@ -148,7 +148,7 @@ struct TerrainService::Impl {
                                         bool cache_result) {
         return [this, jk, type, fn = std::move(fn), cache_result]() -> ErasedOutcome {
             ErasedOutcome o = fn();
-            if (cache_result) cache.put(jk, type, o);
+            if (cache_result && o.state != TileState::Cancelled) cache.put(jk, type, o);   // a cancelled derive is not a result
             return o;
         };
     }
@@ -188,6 +188,11 @@ struct TerrainService::Impl {
         if (f.status == Status::NotFound) {
             o.state = TileState::Absent;
             o.message = f.message.empty() ? "not found" : f.message;
+            return o;
+        }
+        if (f.status == Status::Unavailable && f.message == kCancelledMessage) {   // Server::cancel_derives (item K)
+            o.state = TileState::Cancelled;
+            o.message = std::string(layer) + " " + to_string(key) + ": cancelled";
             return o;
         }
         if (f.status == Status::NotBaked) {
@@ -573,6 +578,9 @@ phys::FetchResult PhysicsFetch::fetch(const TileKey& key) {
 TerrainService::TerrainService(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 TerrainService::~TerrainService() {
+    // Running derivations stop at their next check instead of being waited for (item K); queued jobs are cancelled by the
+    // scheduler, and the join below then only waits for the current step of each worker.
+    if (impl_ && impl_->server) impl_->server->cancel_derives(true);
     if (impl_ && impl_->sched) impl_->sched->shutdown();
 }
 
@@ -744,6 +752,10 @@ ServiceStats TerrainService::stats() const {
     o.cache_bytes = c.bytes;
     o.peak_running = s.peak_running;
     return o;
+}
+
+void TerrainService::cancel_derives(bool on) {
+    if (impl_ && impl_->server) impl_->server->cancel_derives(on);
 }
 
 std::vector<LayerCounters> TerrainService::layer_counters() const {

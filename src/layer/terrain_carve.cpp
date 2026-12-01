@@ -1,5 +1,6 @@
 // src/layer/terrain_carve.cpp - see g2m/layer/terrain_carve.h (street fidelity P2 slice 9, design 5.3 and 6.1-6.4).
 #include "g2m/layer/terrain_carve.h"
+#include "g2m/core/cancel.h"
 #include "g2m/core/det_math.h"
 #include "g2m/core/geom/exact.h"
 #include "g2m/core/hash.h"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <atomic>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -1060,9 +1062,13 @@ Result<void> carve_terrain_tile_into(HeightTile& out, const TileKey& key, std::s
     std::vector<CarveStats> part(workers);
     std::vector<int> failed(workers, 0);
     const std::int64_t e0 = key.min_easting(), n0 = key.min_northing();
+    const std::atomic<bool>* cancel_flag = detail::cancel_flag_slot(); // the pass runs on its own threads: carry the caller's flag
+    std::atomic<bool> carve_cancelled{false};
     const auto run = [&](unsigned w) {
         CarveStats& s = part[w];
-        for (std::int64_t j = w; j < 256; j += workers) for (std::int64_t i = 0; i < 256; ++i) {
+        for (std::int64_t j = w; j < 256; j += workers) {
+            if (carve_cancelled.load(std::memory_order_relaxed) || (cancel_flag && cancel_flag->load(std::memory_order_relaxed))) { carve_cancelled.store(true, std::memory_order_relaxed); return; }
+            for (std::int64_t i = 0; i < 256; ++i) {
             const CarveSample c = model->evaluate(static_cast<double>(e0 + i) + 0.5, static_cast<double>(n0 + j) + 0.5);
             std::int32_t& h = out.h[static_cast<std::size_t>(j * 256 + i)];
             switch (c.owner) {
@@ -1081,6 +1087,7 @@ Result<void> carve_terrain_tile_into(HeightTile& out, const TileKey& key, std::s
             const auto q = quantise_height_half_even(c.z);
             if (!q) { failed[w] = 1; h = kHeightNoData; continue; }
             h = *q;
+            }
         }
     };
     if (workers == 1) run(0);
@@ -1089,6 +1096,7 @@ Result<void> carve_terrain_tile_into(HeightTile& out, const TileKey& key, std::s
         for (unsigned w = 0; w < workers; ++w) threads.emplace_back(run, w);
         for (auto& t : threads) t.join();
     }
+    if (carve_cancelled.load()) return cancelled_error();
     for (unsigned w = 0; w < workers; ++w) {
         if (failed[w]) return make_error(ErrorCode::LimitExceeded, "carve: height out of range");
         local.add_cells(part[w]);
@@ -1245,6 +1253,7 @@ bool TerrainCarvedDeriver::rejected_input_is_absent(const InputTileRef& ref) con
 }
 
 Result<DeriveResult> TerrainCarvedDeriver::derive(const DeriveRequest& request) const {
+    if (cancel_requested()) return cancelled_error();   // item K: first check; deeper ones where a step runs long
     const TileKey& target = request.target;
     if (!target.valid() || target.level < 0 || target.level > kTerrainMaxLevel)
         return make_error(ErrorCode::InvalidArgument, "terrain.carved: level out of range [0, kTerrainMaxLevel]");
