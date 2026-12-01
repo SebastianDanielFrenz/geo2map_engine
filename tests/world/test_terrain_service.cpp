@@ -1362,8 +1362,8 @@ TEST_CASE("service: two services with different layer sets share one derived_dir
                 auto h = s.height(l0(x, y), Priority::Render);
                 if (!h.wait_for(kLong) || h.state() != TileState::Ready) bad++;
                 if (t % 2 == 0) {
-                    auto g = s.road_geom(l2(x, y));
-                    if (!g.ok()) bad++;
+                    auto g = s.road_geom(l2(x, y), Priority::Render);
+                    if (!g.wait_for(kLong) || g.state() != TileState::Ready) bad++;
                 } else if (x == 0 && y == 0) {
                     auto f = s.fields(l2(0, 0), Priority::Render);
                     if (!f.wait_for(kLong) || f.state() != TileState::Ready) bad++;
@@ -1407,7 +1407,7 @@ TEST_CASE("service: two services with different layer sets share one derived_dir
     }
     // No cross answers through the API either.
     CHECK(a->fields(l2(0, 0), Priority::Render).state() == TileState::Failed);
-    CHECK_FALSE(b->road_geom(l2(0, 0)).ok());
+    CHECK(b->road_geom(l2(0, 0), Priority::Render).state() == TileState::Failed);
 
     // Destroy A while B keeps reading: B's reads (new derives at other levels) all stay Ready.
     std::atomic<bool> stop{false};
