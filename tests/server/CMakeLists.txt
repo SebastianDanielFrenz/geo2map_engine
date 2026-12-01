@@ -7,6 +7,7 @@ add_executable(g2m_server_tests
   test_tile_store.cpp
   test_protocol.cpp
   test_server.cpp
+  test_two_releases.cpp
   test_client_cache.cpp
   test_acquisition_config.cpp
   test_acquisition_store.cpp
