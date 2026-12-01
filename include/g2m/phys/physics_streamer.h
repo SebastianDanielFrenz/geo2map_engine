@@ -21,7 +21,9 @@
 //      index_for_local(x, y), r = ceil(radius_m / tile_size_m) +
 //      gate_margin_tiles (TileManager's r is exactly ceil(radius_m /
 //      tile_size_m) - see physics_streamer.cpp for the cited line). A
-//      function of position and radius only - never of velocity or timing.
+//      function of position and radius only - never of velocity or timing -
+//      unless the point sets gate_ahead_s > 0 (the square is then swept along
+//      its velocity, see InterestPoint).
 //   3. keep set = gate set + the prefetch square (r = ceil(radius_m /
 //      tile_size_m) + prefetch_margin_tiles around the same centre) + a
 //      look-ahead square (the gate radius, around p + v * lookahead_s, that
@@ -36,6 +38,8 @@
 //      Failed: gate keys first, then the rest, each group by ascending
 //      squared distance from the L0 tile's centre to the nearest interest
 //      point, ties by TileKey::packed() (a total, timing-independent order).
+//      With StreamerConfig::rank_by_time_to_reach each group is ordered by the
+//      estimated time to reach first, then the same distance and key.
 //   6. ready = every gate key is Resident or Absent.
 //
 // Hold-before-evict invariant (why step 2's +gate_margin_tiles matters):
@@ -65,11 +69,20 @@ namespace g2m::phys {
 // world XY). vx/vy (m/s) only steer the look-ahead prefetch; the gate never
 // depends on them. radius_m is the SAME radius the owner passes to
 // World::set_terrain_interest_point.
+// gate_ahead_s (>= 0, default 0 = the plain gate square, exactly as before):
+// the ONE exception to "the gate never depends on velocity", for an owner that
+// knows the point is about to move at (vx, vy) - a relocation whose vehicle
+// leaves the gate at speed. The gate square is then swept along
+// p -> p + v * gate_ahead_s (that displacement capped at
+// StreamerConfig::gate_ahead_cap_m): every gate-radius square centred on the
+// segment, sampled one physics tile apart, joins the gate. An owner passes it
+// only while it holds the clock (a corridor gate while driving would freeze).
 struct InterestPoint {
     std::uint32_t id = 0;
     double x = 0.0, y = 0.0;
     double vx = 0.0, vy = 0.0;
     double radius_m = 0.0;
+    double gate_ahead_s = 0.0;
 };
 
 struct StreamerConfig {
@@ -78,6 +91,17 @@ struct StreamerConfig {
     double lookahead_s = 3.0;      // >= 0
     double lookahead_cap_m = 510.0; // >= 0: max look-ahead displacement (2 physics tiles)
     std::size_t max_resident_l0 = 160; // soft cap on the set's size (see step 4)
+    // >= 0: max swept-gate displacement of an InterestPoint with gate_ahead_s > 0 (6 physics tiles, [AS]).
+    double gate_ahead_cap_m = 1530.0;
+    // Step 5 request order. false (default): by distance to the nearest interest point, as always. true: by
+    // estimated time to reach (see time_to_reach_s in physics_streamer.cpp) - a key is needed once it enters the
+    // gate square of a point moving straight on; keys beside or behind it are charged their offset times the
+    // lateral/behind weight. A point with zero speed (and every point below ttr_speed_floor_mps) is ranked by
+    // distance / ttr_speed_floor_mps, so with every point at rest the ORDER equals the distance order exactly.
+    bool rank_by_time_to_reach = false;
+    double ttr_speed_floor_mps = 30.0; // > 0 [AS]
+    double ttr_lateral_weight = 2.0;   // >= 0 [AS]: metres of travel charged per metre outside the gate square sideways
+    double ttr_behind_weight = 4.0;    // >= 0 [AS]: the same behind the point
 };
 
 struct GateStatus {
@@ -127,6 +151,7 @@ private:
     std::vector<LoadedHeightTile> completions_;
     std::vector<TileKey> square_;
     struct Ranked {
+        double t; // time to reach (rank_by_time_to_reach) or 0 (distance order: d2 alone decides)
         double d2;
         std::uint64_t packed;
         TileKey key;

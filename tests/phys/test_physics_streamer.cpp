@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -759,4 +760,162 @@ TEST_CASE("PhysicsTerrainStreamer: queued-key invariant negative control (gate_m
     INFO("ticks " << r.ticks << ", fills " << r.fills << ", violations " << r.violations);
     CHECK_FALSE(r.timed_out);
     CHECK(r.violations > 0);
+}
+
+// ---- Relocation gate and time-to-reach order (racing_game RACE-3) ----
+//
+// A swept gate (InterestPoint::gate_ahead_s) and the time-to-reach request
+// order (StreamerConfig::rank_by_time_to_reach). Each test names the sabotage
+// it is run against (the build edited, the test run, the edit reverted):
+//  - "time-to-reach at rest keeps the distance order": time_to_reach_s returns
+//    (|ex| + |ey|) / floor for a slow point. RESULT 2026-12-01: fails (1 of 1
+//    test cases failed); unsabotaged it passes.
+//  - "a swept gate covers the corridor": the sweep loop runs i < n instead of
+//    i <= n (the last square dropped). RESULT 2026-12-01: fails (1 of 1).
+//  - "time-to-reach puts tiles ahead first": ttr_behind_weight forced to 0.
+//    RESULT 2026-12-01: fails (1 of 1).
+
+namespace {
+// Request order of one update() from `points` with `config`: one closed worker,
+// so the fetch order is the request order.
+std::vector<TileKey> request_order(const StreamerConfig& config, const std::vector<InterestPoint>& points,
+                                   std::size_t* gate_size = nullptr) {
+    const PhysicsTileGrid grid = make_grid();
+    ResidentHeightSet set;
+    auto fetch = std::make_shared<SyntheticFetch>(/*start_closed=*/true);
+    HeightTileLoader loader(fetch, fast_loader(1));
+    PhysicsTerrainStreamer streamer(grid, set, loader, config);
+    streamer.update(points);
+    if (gate_size != nullptr) *gate_size = streamer.gate_keys().size();
+    const std::size_t total = streamer.keep_keys().size();
+    fetch->open();
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    while (loader.stats().ready < total && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    return fetch->order();
+}
+
+bool contains_all(const std::vector<TileKey>& set, const std::vector<TileKey>& keys) {
+    for (const TileKey& k : keys) {
+        if (std::find(set.begin(), set.end(), k) == set.end()) return false;
+    }
+    return true;
+}
+} // namespace
+
+TEST_CASE("PhysicsTerrainStreamer: time-to-reach at rest keeps the distance order", "[phys][streamer]") {
+    StreamerConfig distance;
+    StreamerConfig ttr;
+    ttr.rank_by_time_to_reach = true;
+    // Two points at rest (a walker and its parked car), squares overlapping and not.
+    for (const double second_x : {1400.0, 4000.0}) {
+        std::vector<InterestPoint> points{ip_at(1000.0, 1000.0), ip_at(second_x, 700.0)};
+        points[1].id = 1;
+        const std::vector<TileKey> a = request_order(distance, points);
+        const std::vector<TileKey> b = request_order(ttr, points);
+        REQUIRE(!a.empty());
+        CHECK(same_keys(a, b));
+    }
+    // A point below the speed floor ranks by distance as well.
+    const std::vector<InterestPoint> slow{ip_at(1000.0, 1000.0, 400.0, 20.0, 10.0)};
+    CHECK(same_keys(request_order(distance, slow), request_order(ttr, slow)));
+    // gate_ahead_s = 0 (the default) on a moving point: the gate is the plain square.
+    const std::vector<InterestPoint> moving{ip_at(1000.0, 1000.0, 400.0, 150.0, 0.0)};
+    std::size_t gate_size = 0;
+    request_order(distance, moving, &gate_size);
+    CHECK(gate_size == expected_gate(make_grid(), 1000.0, 1000.0, 400.0, 1).size());
+}
+
+TEST_CASE("PhysicsTerrainStreamer: a swept gate covers the corridor", "[phys][streamer]") {
+    const PhysicsTileGrid grid = make_grid();
+    ResidentHeightSet set;
+    auto fetch = std::make_shared<SyntheticFetch>(/*start_closed=*/true);
+    HeightTileLoader loader(fetch, fast_loader(1));
+    StreamerConfig config;
+    PhysicsTerrainStreamer streamer(grid, set, loader, config);
+
+    // 150 m/s east for 6 s: 900 m, under the 1530 m cap.
+    InterestPoint p = ip_at(1000.0, 1000.0, 400.0, 150.0, 0.0);
+    p.gate_ahead_s = 6.0;
+    streamer.update(std::vector<InterestPoint>{p});
+    const std::vector<TileKey> gate = streamer.gate_keys();
+    for (const double ahead : {0.0, 255.0, 450.0, 700.0, 900.0}) {
+        INFO("ahead " << ahead);
+        CHECK(contains_all(gate, expected_gate(grid, 1000.0 + ahead, 1000.0, 400.0, 1)));
+    }
+    // Nothing past the end square: the far edge stays within one L0 tile of it.
+    const std::vector<TileKey> end_square = expected_gate(grid, 1900.0, 1000.0, 400.0, 1);
+    std::int32_t max_x_end = end_square.front().x, max_x = gate.front().x;
+    for (const TileKey& k : end_square) max_x_end = std::max(max_x_end, k.x);
+    for (const TileKey& k : gate) max_x = std::max(max_x, k.x);
+    CHECK(max_x == max_x_end);
+    CHECK(streamer.update(std::vector<InterestPoint>{p}).missing_required == gate.size());
+
+    // The displacement is capped at gate_ahead_cap_m: 1000 m/s * 6 s -> 1530 m.
+    InterestPoint fast = ip_at(1000.0, 1000.0, 400.0, 1000.0, 0.0);
+    fast.gate_ahead_s = 6.0;
+    streamer.update(std::vector<InterestPoint>{fast});
+    const std::vector<TileKey> capped = streamer.gate_keys();
+    CHECK(contains_all(capped, expected_gate(grid, 2530.0, 1000.0, 400.0, 1)));
+    CHECK_FALSE(contains_all(capped, expected_gate(grid, 3100.0, 1000.0, 400.0, 1)));
+    fetch->open();
+}
+
+TEST_CASE("PhysicsTerrainStreamer: time-to-reach puts tiles ahead first", "[phys][streamer]") {
+    StreamerConfig config;
+    config.rank_by_time_to_reach = true;
+    // East at 150 m/s, look-ahead 450 m. x = 1008 puts the point on an L0 tile
+    // centre column (centres at 256 i - 16 in this frame), so every key has a
+    // mirror key at the same distance on the other side.
+    const InterestPoint p = ip_at(1008.0, 1000.0, 400.0, 150.0, 0.0);
+    std::size_t gate_size = 0;
+    const std::vector<TileKey> order = request_order(config, std::vector<InterestPoint>{p}, &gate_size);
+    REQUIRE(order.size() > gate_size + 4);
+    const double e0 = 474000.0;
+    const auto along = [&](const TileKey& k) { return static_cast<double>(k.min_easting()) + 128.0 - e0 - p.x; };
+    const auto index_of = [&](std::int32_t x, std::int32_t y) -> std::ptrdiff_t {
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            if (order[i].x == x && order[i].y == y) return static_cast<std::ptrdiff_t>(i);
+        }
+        return -1;
+    };
+    // Outside the gate square (half-width (3 + 0.5) * 255 m), a key ahead is
+    // requested before its mirror key behind - same distance, so the distance
+    // order alone would not decide it. Gate keys are always requested before the
+    // rest, and the 255 m gate square covers whole 256 m L0 keys asymmetrically
+    // (here the -1024 m column is in the gate, its +1024 m mirror is not), so a
+    // pair is compared only when both keys are in the same group.
+    const double half_m = 3.5 * make_grid().tile_size_m();
+    const auto in_gate = [&](std::ptrdiff_t k) { return k < static_cast<std::ptrdiff_t>(gate_size); };
+    int pairs = 0;
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        const double a = along(order[i]);
+        if (!(a < -half_m - 128.0)) continue; // a whole L0 tile behind the square
+        const std::int32_t mirror_x = order[i].x + static_cast<std::int32_t>(std::lround(-2.0 * a / 256.0));
+        const std::ptrdiff_t j = index_of(mirror_x, order[i].y);
+        if (j < 0 || in_gate(j) != in_gate(static_cast<std::ptrdiff_t>(i))) continue;
+        ++pairs;
+        INFO("behind key " << order[i].x << "," << order[i].y << " at " << a << " m, index " << i << ", mirror " << j);
+        CHECK(j < static_cast<std::ptrdiff_t>(i));
+    }
+    CHECK(pairs > 0);
+    // The same layout in the distance order interleaves both sides.
+    const std::vector<TileKey> by_distance = request_order(StreamerConfig{}, std::vector<InterestPoint>{p});
+    CHECK_FALSE(same_keys(order, by_distance));
+}
+
+TEST_CASE("PhysicsTerrainStreamer: rejects an invalid time-to-reach config", "[phys][streamer]") {
+    const PhysicsTileGrid grid = make_grid();
+    ResidentHeightSet set;
+    HeightTileLoader loader(std::make_shared<SyntheticFetch>(), fast_loader());
+    StreamerConfig c;
+    c.ttr_speed_floor_mps = 0.0;
+    CHECK_THROWS_AS(PhysicsTerrainStreamer(grid, set, loader, c), std::invalid_argument);
+    c = StreamerConfig{};
+    c.ttr_lateral_weight = -1.0;
+    CHECK_THROWS_AS(PhysicsTerrainStreamer(grid, set, loader, c), std::invalid_argument);
+    c = StreamerConfig{};
+    c.gate_ahead_cap_m = -1.0;
+    CHECK_THROWS_AS(PhysicsTerrainStreamer(grid, set, loader, c), std::invalid_argument);
 }
