@@ -882,6 +882,47 @@ TEST_CASE("service: road_geom with DerivePolicy::Never reports NotBaked without 
     CHECK(other.state() == TileState::NotBaked);
 }
 
+TEST_CASE("service: ProductContext::road_geom with DerivePolicy::Never reaches the product as NotBaked, in both orders", "[world][terrain_service][never_derive][nested]") {
+    World w;
+    auto svc = w.open("derived", 2);
+    const std::vector<TileKey> keys = svc->covered_tiles(kRoadGeomLayer, 2);
+    REQUIRE(keys.size() >= 2);
+    const ProductKind kind = TerrainService::register_product_kind("test.never_derive");
+    struct Seen { TileState first = TileState::Pending, second = TileState::Pending; };
+    // The producer asks Never then Derive (order A) or Derive then Never (order B), by options hash.
+    auto producer = [](ProductContext& ctx, const TileKey& k) {
+        Seen seen;
+        const auto never = ctx.road_geom(k, DerivePolicy::Never);
+        seen.first = never.state;
+        const auto derive = ctx.road_geom(k, DerivePolicy::Allow);
+        seen.second = derive.state;
+        return Outcome<Seen>::ready(std::make_shared<const Seen>(seen), 16);
+    };
+    auto producer_b = [](ProductContext& ctx, const TileKey& k) {
+        Seen seen;
+        const auto derive = ctx.road_geom(k);   // the one-argument overload: Derive, unchanged
+        seen.first = derive.state;
+        const auto never = ctx.road_geom(k, DerivePolicy::Never);
+        seen.second = never.state;
+        return Outcome<Seen>::ready(std::make_shared<const Seen>(seen), 16);
+    };
+    // Order A on tile 0: Never first sees NotBaked (nothing derived yet), the Derive after it builds the tile: Ready.
+    auto a = svc->product<Seen>(kind, keys[0], Priority::Gate, 0, producer);
+    REQUIRE(a.wait_for(kLong));
+    REQUIRE(a.state() == TileState::Ready);
+    CHECK(a.value()->first == TileState::NotBaked);
+    CHECK(a.value()->second == TileState::Ready);
+    // Order B on tile 1: Derive first builds it, the Never after it is served from the store: Ready.
+    auto b = svc->product<Seen>(kind, keys[1], Priority::Gate, 1, producer_b);
+    REQUIRE(b.wait_for(kLong));
+    REQUIRE(b.state() == TileState::Ready);
+    CHECK(b.value()->first == TileState::Ready);
+    CHECK(b.value()->second == TileState::Ready);
+    // The deriver ran once per tile (the Never jobs never derived); a Never join of an unbaked tile is not Failed.
+    for (const LayerCounters& c : svc->layer_counters())
+        if (c.layer == kRoadGeomLayer) { CHECK(c.derive == 2); CHECK(c.not_baked == 1); }
+}
+
 TEST_CASE("service: warm can be cancelled", "[world][terrain_service][warm]") {
     World w;
     auto svc = w.open("derived", 2);
