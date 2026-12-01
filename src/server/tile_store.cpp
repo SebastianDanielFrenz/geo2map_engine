@@ -912,6 +912,83 @@ Result<CarryRowsResult> TileStore::carry_rows(const std::string& from_scope, con
     return result;
 }
 
+Result<ImportRowsResult> TileStore::import_rows(const std::function<Result<std::optional<ImportItem>>()>& next) {
+    Impl& I = *impl_;
+    if (I.cfg.read_only) return make_error(ErrorCode::ReadOnly, "tile store: store is read-only");
+    std::lock_guard lock(I.mu);
+    Impl::Txn txn(I);
+    if (auto r = txn.begin(); !r) return r.error();
+    ImportRowsResult result;
+    for (;;) {
+        auto item = next();
+        if (!item) return item.error();
+        if (!*item) break;
+        const ImportItem& it = **item;
+        if (auto r = check_address(it.addr); !r) return r.error();
+        auto view = parse_container(it.container);
+        if (!view) return view.error();
+        TileHeader header = view->header;
+        if (header.layer != it.addr.layer || header.key != it.addr.key) {
+            return make_error(ErrorCode::InvalidArgument, "tile store: import header does not match the address");
+        }
+        const ContentHash h = header.body_hash; // verified by parse_container
+        const auto body = view->body;
+        auto hb = encode_header(header);
+        if (!hb) return hb.error();
+        {
+            Impl::Query q(I, "SELECT hash FROM tiles WHERE scope = ?1 AND layer = ?2 AND key = ?3");
+            q.addr(it.addr);
+            const int rc = q.step();
+            if (rc == SQLITE_ROW) {
+                if (q.col_hash(0) == h) ++result.already_equal; else result.conflicts.push_back(it.addr);
+                continue;
+            }
+            if (rc != SQLITE_DONE) return I.db_error(rc, "import select tile");
+        }
+        bool exists = false, is_file = false;
+        std::uint64_t stored_size = 0;
+        {
+            Impl::Query q(I, "SELECT size, data IS NULL FROM bodies WHERE hash = ?1");
+            q.blob(1, h);
+            const int rc = q.step();
+            if (rc == SQLITE_ROW) {
+                exists = true;
+                stored_size = static_cast<std::uint64_t>(q.col_i64(0));
+                is_file = q.col_i64(1) != 0;
+            } else if (rc != SQLITE_DONE) {
+                return I.db_error(rc, "import select body");
+            }
+        }
+        if (!exists) {
+            const bool to_file = body.size() > I.cfg.inline_limit;
+            if (to_file) {
+                if (auto r = I.write_blob(h, body); !r) return r.error();
+            }
+            Impl::Query q(I, "INSERT INTO bodies(hash, size, refs, data) VALUES(?1, ?2, 0, ?3)");
+            q.blob(1, h).i64(2, static_cast<std::int64_t>(body.size()));
+            if (to_file) q.null(3); else q.blob(3, body);
+            if (auto r = I.run(q, "import insert body"); !r) return r.error();
+            if (auto r = I.add_body_bytes(static_cast<std::int64_t>(body.size())); !r) return r.error();
+        } else if (is_file && (stored_size != body.size() || !I.blob_ok_size(h, stored_size))) {
+            if (auto r = I.write_blob(h, body); !r) return r.error();
+        }
+        {
+            Impl::Query q(I, "UPDATE bodies SET refs = refs + 1 WHERE hash = ?1");
+            q.blob(1, h);
+            if (auto r = I.run(q, "import incref"); !r) return r.error();
+        }
+        {
+            Impl::Query q(I, "INSERT INTO tiles(scope, layer, key, hash, header, last_used, pinned) "
+                             "VALUES(?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(last_used), 0) + 1 FROM tiles), ?6)");
+            q.addr(it.addr).blob(4, h).blob(5, *hb).i64(6, it.pinned ? 1 : 0);
+            if (auto r = I.run(q, "import insert tile"); !r) return r.error();
+        }
+        ++result.imported;
+    }
+    if (auto r = txn.commit(); !r) return r.error();
+    return result;
+}
+
 Result<void> TileStore::check_consistency() {
     Impl& I = *impl_;
     std::lock_guard lock(I.mu);

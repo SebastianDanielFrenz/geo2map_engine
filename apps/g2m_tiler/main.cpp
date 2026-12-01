@@ -65,6 +65,11 @@
 //   manifest --store DIR --scope SCOPE --layers L[,L...] [--no-lane-surfaces] [--out PATH]
 //        (prints, and with --out writes, the release manifest bake with the same arguments would use; with
 //        --derived DIR also stores it as <DIR>/releases/<rid>.json for a later `carry`)
+//   import-store --from DIR --derived DIR --rid HEX [--layers L[,L...]] [--dry-run] [--expect-rid HEX]
+//        (merges the rows of the finished derived store DIR (opened read-only) into --derived DIR, both holding release
+//        id HEX: rows are copied, never re-derived; header rid and body hash are checked per row, an address holding
+//        another body is a conflict (listed, exit 5, never overwritten), equal rows are skipped; one transaction.
+//        See g2m/import/store_import.h)
 //   carry --store DIR --scope SCOPE --derived DIR --layers L[,L...] --old-rid HEX [--old-manifest PATH]
 //         [--carry-layers L[,L...]] [--no-lane-surfaces] [--dry-run] [--strict]
 //        (--strict: a warning, e.g. the target manifest file could not be written, makes the exit code 1)
@@ -86,6 +91,7 @@
 #include "g2m/decode/dgm1_bw.h"
 #include "g2m/import/bake.h"
 #include "g2m/import/carry.h"
+#include "g2m/import/store_import.h"
 #include "g2m/import/dem.h"
 #include "g2m/import/landcover.h"
 #include "g2m/import/soil.h"
@@ -277,7 +283,8 @@ int usage() {
                  "  carry --store DIR --scope SCOPE --derived DIR --layers L[,L...] --old-rid HEX [--old-manifest PATH]\n"
                  "        [--carry-layers L[,L...]] [--no-lane-surfaces] [--dry-run]\n"
                  "  check-store --store DIR --scope SCOPE --derived DIR --layers L[,L...] [--levels LO-HI]\n"
-                 "        [--no-lane-surfaces] [--require-complete]\n";
+                 "        [--no-lane-surfaces] [--require-complete]\n"
+                 "  import-store --from DIR --derived DIR --rid HEX [--layers L[,L...]] [--dry-run] [--expect-rid HEX]\n";
     return 1;
 }
 
@@ -1392,6 +1399,51 @@ int cmd_manifest(const Args& args) {
     return 0;
 }
 
+int cmd_import_store(const Args& args) {
+    const auto from_dir = args.get("from");
+    const auto derived_dir = args.get("derived");
+    const auto rid_arg = args.get("rid");
+    if (!from_dir || !derived_dir || !rid_arg) {
+        std::cerr << "g2m_tiler import-store: --from DIR, --derived DIR and --rid HEX are required\n";
+        return 1;
+    }
+    const auto rid = g2m::content_hash_from_hex(*rid_arg);
+    if (!rid) {
+        std::cerr << "g2m_tiler import-store: --rid must be 64 hex digits\n";
+        return 1;
+    }
+    if (const auto expect = args.get("expect-rid"); expect && *expect != *rid_arg) {
+        std::cerr << "g2m_tiler import-store: --expect-rid " << *expect << " differs from --rid " << *rid_arg << "; refusing\n";
+        return 3;
+    }
+    g2m::TileStoreConfig sc;
+    sc.dir = *from_dir;
+    sc.read_only = true;
+    auto source = g2m::TileStore::open(sc);
+    if (!source) {
+        std::cerr << "g2m_tiler import-store: --from: " << source.error().message << "\n";
+        return 1;
+    }
+    auto target = open_derived(*derived_dir, "import-store", args.flag("dry-run"));
+    if (!target) return 1;
+    g2m::import::StoreImportOptions options;
+    options.rid = *rid;
+    options.dry_run = args.flag("dry-run");
+    if (const auto l = args.get("layers")) options.layers = split_comma(*l);
+    std::cerr << "g2m_tiler import-store: release id " << *rid_arg << "\n";
+    auto report = g2m::import::import_store(**source, *target, options);
+    if (!report) {
+        std::cerr << "g2m_tiler import-store: " << report.error().message << "\n";
+        return 1;
+    }
+    std::cout << (report->dry_run ? "import-store (dry run) " : "import-store ") << report->rid_hex << "\n"
+              << "  rows seen " << report->rows_seen << ", " << (report->dry_run ? "would import " : "imported ") << report->imported
+              << ", already equal " << report->already_equal << ", conflicts " << report->conflicts.size() << "\n";
+    for (const auto& [layer, n] : report->imported_per_layer) std::cout << "  " << layer << ": " << n << "\n";
+    for (const auto& c : report->conflicts) std::cout << "  CONFLICT " << c << "\n";
+    return report->conflicts.empty() ? 0 : 5;
+}
+
 int cmd_carry(const Args& args) {
     const auto store_dir = args.get("store");
     const auto scope = args.get("scope");
@@ -1635,6 +1687,7 @@ int main(int argc, char** argv) {
     if (command == "manifest") return cmd_manifest(args);
     if (command == "carry") return cmd_carry(args);
     if (command == "check-store") return cmd_check_store(args);
+    if (command == "import-store") return cmd_import_store(args);
     if (command == "--help" || command == "-h" || command == "help") return usage(), 0;
     std::cerr << "g2m_tiler: unknown command '" << command << "'\n";
     return usage();
