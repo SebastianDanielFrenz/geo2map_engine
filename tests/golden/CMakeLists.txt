@@ -10,7 +10,7 @@ add_library(g2m_golden STATIC golden.cpp golden_g1.cpp golden_g1c.cpp golden_g2.
 target_include_directories(g2m_golden PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # golden_g3xs.cpp, golden_g3j.cpp and golden_g3d.cpp share the road fixture helpers of the layer tests (header-only).
 target_include_directories(g2m_golden PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
-target_link_libraries(g2m_golden PUBLIC g2m_core g2m_layers g2m_server g2m_import g2m_mesh g2m_headless_env PRIVATE g2m_warnings g2m_options)
+target_link_libraries(g2m_golden PUBLIC g2m_core g2m_layers g2m_server g2m_import g2m_mesh g2m_headless_env g2m_test_tmp PRIVATE g2m_warnings g2m_options)
 # golden_g1c.cpp/golden_g2.cpp read testdata/fixtures/** directly (unlike
 # golden.cpp/golden_g1.cpp, which only use synthetic SplitMix64 inputs).
 target_compile_definitions(g2m_golden PRIVATE G2M_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

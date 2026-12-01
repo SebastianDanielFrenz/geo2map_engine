@@ -31,6 +31,7 @@
 // own documented "one rounding, edge resolves to the east/south pixel" edge
 // rule, which a long-double recomputation can legitimately cross.
 
+#include "test_tmp.h"
 #include "g2m/core/geo/utm.h"
 #include "g2m/core/raster.h"
 #include "g2m/core/tile_key.h"
@@ -89,7 +90,7 @@ void write_bytes(const std::filesystem::path& path, const std::vector<std::byte>
 }
 
 std::filesystem::path temp_path(const std::string& name) {
-    return std::filesystem::temp_directory_path() / ("g2m_test_landcover_" + name + ".tif");
+    return g2m_test::temp_root() / ("g2m_test_landcover_" + name + ".tif");
 }
 
 // One arbitrary valid German-location tile, shared by every synthetic test

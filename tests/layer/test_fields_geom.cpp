@@ -1,5 +1,6 @@
 // g2m.fields.geom: rules, ids, geometry helpers, codec, subdivision kernel, deriver on synthetic OSM worlds
 // (docs/formats/fields_geom.md, docs/pipeline/fields.md).
+#include "test_tmp.h"
 #include "g2m/core/geom/project.h"
 #include "g2m/layer/field_tile.h"
 #include "g2m/layer/field_rules.h"
@@ -976,7 +977,7 @@ TEST_CASE("match_field finds a saved field again after the data changed", "[laye
 
 TEST_CASE("Field layer: server and parallel bake produce identical pinned containers", "[layer][fields][fields_bake]") {
     struct Temp {
-        std::filesystem::path path = std::filesystem::temp_directory_path() /
+        std::filesystem::path path = g2m_test::temp_root() /
             ("g2m_fields_bake_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         ~Temp() { std::error_code ec; std::filesystem::remove_all(path, ec); }
     } temp;

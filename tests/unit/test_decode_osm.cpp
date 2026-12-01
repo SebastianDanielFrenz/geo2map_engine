@@ -4,6 +4,7 @@
 // test (G2M_DATA_DIR / hessen-latest.osm.pbf) rather than a hand-built
 // synthetic protobuf fixture here.
 
+#include "test_tmp.h"
 #include "g2m/decode/osm/pbf_reader.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -26,7 +27,7 @@ TEST_CASE("osm: reading a nonexistent path throws DecodeError", "[decode][osm]")
 TEST_CASE("osm: reading a garbage .osm.pbf file throws DecodeError, not a crash", "[decode][osm]") {
     // A real extension (so libosmium's format detection picks the PBF
     // reader) with content that is not a valid PBF blob stream at all.
-    const std::string path = (std::filesystem::temp_directory_path() / "g2m_test_garbage.osm.pbf").string();
+    const std::string path = (g2m_test::temp_root() / "g2m_test_garbage.osm.pbf").string();
     {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         out << "this is not a protobuf-framed OSM PBF file, just plain garbage bytes";
@@ -58,7 +59,7 @@ TEST_CASE("osm: fuzz_pbf regression - crafted BlobHeader.datasize exceeding rema
     // pbf_input_format.hpp with a short/empty read and it built a Blob
     // buffer around it, landing on a memcpy with a null source pointer and
     // a non-zero length ("null pointer passed as argument 2").
-    const std::string path = (std::filesystem::temp_directory_path() / "g2m_test_fuzz_pbf_regression.osm.pbf").string();
+    const std::string path = (g2m_test::temp_root() / "g2m_test_fuzz_pbf_regression.osm.pbf").string();
     {
         const unsigned char bytes[] = {0x00, 0x00, 0x00, 0x08, 0xf8, 0x20, 0xf7, 0x04,
                                         0x18, 0xa7, 0xf5, 0x00, 0x00, 0x08, 0x00, 0x00};
@@ -87,7 +88,7 @@ TEST_CASE("osm: fuzz_pbf regression - BlobHeader.datasize field with a non-varin
     // assert()/abort() in a Debug (NDEBUG-less) build - not a
     // g2m::decode::DecodeError, escaping uncaught exactly like the framing
     // bugs this validator exists to reject.
-    const std::string path = (std::filesystem::temp_directory_path() / "g2m_test_fuzz_pbf_wiretype.osm.pbf").string();
+    const std::string path = (g2m_test::temp_root() / "g2m_test_fuzz_pbf_wiretype.osm.pbf").string();
     {
         const unsigned char bytes[] = {0x00, 0x00, 0x00, 0x08, 0xf8, 0x27, 0xff, 0x18,
                                         0x19, 0xa7, 0xda, 0x12, 0x49};
@@ -121,7 +122,7 @@ TEST_CASE("osm: fuzz_pbf regression - BlobHeader missing the required type field
     // length passed, so this reached a real UBSan "null pointer passed as
     // argument 2" report (pbf_input_format.hpp:171) under linux-asan-ubsan,
     // not a g2m::decode::DecodeError.
-    const std::string path = (std::filesystem::temp_directory_path() / "g2m_test_fuzz_pbf_missing_type.osm.pbf").string();
+    const std::string path = (g2m_test::temp_root() / "g2m_test_fuzz_pbf_missing_type.osm.pbf").string();
     {
         const unsigned char bytes[] = {0x00, 0x00, 0x00, 0x0b, 0xe0, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18,
                                         0x18, 0x18, 0x18, 0x18, 0x1a, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18,
@@ -158,7 +159,7 @@ TEST_CASE("osm: fuzz_pbf regression - full CI crash artifact (fuzz_pbf-crash-38f
     // distinct from the hand-minimised 39-byte one above, because it is the
     // literal artifact tools/ci.ps1 flagged and libFuzzer's own crash
     // minimisation does not always converge on the same byte pattern twice.
-    const std::string path = (std::filesystem::temp_directory_path() / "g2m_test_fuzz_pbf_ci_crash.osm.pbf").string();
+    const std::string path = (g2m_test::temp_root() / "g2m_test_fuzz_pbf_ci_crash.osm.pbf").string();
     {
         const unsigned char bytes[] = {0x00, 0x00, 0x00, 0x18, 0x18, 0x18, 0x18, 0x18, 0x29, 0x29, 0x29, 0x29,
                                         0x29, 0x29, 0x29, 0x29, 0x29, 0x29, 0x29, 0x29, 0x29, 0x29, 0x18, 0x18,
@@ -207,7 +208,7 @@ TEST_CASE("osm: repeated failing parses do not leak file descriptors/handles", "
     // the fd count on Linux, where /proc/self/fd gives a cheap, reliable
     // count; there is no equivalent zero-cost handle-count API exercised
     // here on Windows.
-    const std::string path = (std::filesystem::temp_directory_path() / "g2m_test_fd_leak.osm.pbf").string();
+    const std::string path = (g2m_test::temp_root() / "g2m_test_fd_leak.osm.pbf").string();
     {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         out << "this is not a protobuf-framed OSM PBF file, just plain garbage bytes";

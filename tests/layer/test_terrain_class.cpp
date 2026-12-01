@@ -3,6 +3,7 @@
 //
 // Fixture runs use the committed OSM fixtures with served roads.geom (carve_fixture.h) on the tilted rough DEM, and
 // synthetic WorldCover-like land cover (make_landcover_tile). Every assertion has a sabotage or negative control.
+#include "test_tmp.h"
 #include "carve_fixture.h"
 #include "synthetic.h"
 
@@ -304,7 +305,7 @@ TEST_CASE("terrain.class T17: the rank-max pyramid", "[layer][terrain_class][ter
 // agreeing, land cover read through the classifier, L0 and L1 served.
 TEST_CASE("terrain.class: server and bake serve L0 and L1, land cover base classes", "[layer][terrain_class][terrain]") {
     struct Temp {
-        std::filesystem::path path = std::filesystem::temp_directory_path() /
+        std::filesystem::path path = g2m_test::temp_root() /
             ("g2m_class_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         ~Temp() { std::error_code ec; std::filesystem::remove_all(path, ec); }
     } temp;

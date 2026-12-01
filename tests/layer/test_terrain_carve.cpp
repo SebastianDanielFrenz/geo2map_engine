@@ -4,6 +4,7 @@
 // Fixture runs use the two committed OSM fixtures with roads.geom built as served (carve_fixture.h) on the flat 100 m
 // DEM and on the libm-free tilted, bumpy, rough DEM (carve_tilted_dem). Every assertion has a sabotage or negative
 // control that makes it fail; the measured values are printed for the slice 9 record.
+#include "test_tmp.h"
 #include "carve_fixture.h"
 #include "alloc_counter.h"
 
@@ -1063,7 +1064,7 @@ TEST_CASE("carve: layer description, inputs and config text", "[layer][carve]") 
 // deriving L0 and L1 from the source store, a four-worker bake agreeing with it, and the release ids.
 TEST_CASE("carve: server and four-worker bake serve terrain.carved L0 and L1", "[layer][carve][terrain]") {
     struct Temp {
-        std::filesystem::path path = std::filesystem::temp_directory_path() /
+        std::filesystem::path path = g2m_test::temp_root() /
             ("g2m_carve_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         ~Temp() { std::error_code ec; std::filesystem::remove_all(path, ec); }
     } temp;
@@ -1157,7 +1158,7 @@ private:
 
 TEST_CASE("carve G-1: a carved tile over a rejected roads.geom tile is Found, without roads, flagged", "[layer][carve][terrain][G-1]") {
     struct Temp {
-        std::filesystem::path path = std::filesystem::temp_directory_path() /
+        std::filesystem::path path = g2m_test::temp_root() /
             ("g2m_carve_g1_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         ~Temp() { std::error_code ec; std::filesystem::remove_all(path, ec); }
     } temp;

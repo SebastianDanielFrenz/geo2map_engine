@@ -1,6 +1,7 @@
 // Acquisition store (docs/pipeline/acquisition.md, increment 2): origin store, pins, worlds, append-only ledger, crash
 // order. Pure local files, no network.
 
+#include "test_tmp.h"
 #include "g2m/server/acquisition_store.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -18,7 +19,7 @@ namespace {
 
 std::filesystem::path fresh_dir(const char* name) {
     static std::atomic<int> n{0};
-    auto p = std::filesystem::temp_directory_path() / ("g2m_acq_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
+    auto p = g2m_test::temp_root() / ("g2m_acq_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
     std::filesystem::remove_all(p);
     return p;
 }

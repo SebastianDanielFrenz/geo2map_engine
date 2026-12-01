@@ -2,6 +2,7 @@
 // aggregates, the importer on synthetic GeoTIFFs, server/bake identity (docs/formats/src_soil.md, soil_grid.md,
 // docs/pipeline/soil.md). The synthetic world is tests/support/soil_world.h: a pure function of the source lattice
 // cell, so every derived cell can be compared with a direct evaluation at its position.
+#include "test_tmp.h"
 #include "g2m/core/bytes.h"
 #include "g2m/core/geo/utm.h"
 #include "g2m/core/hash.h"
@@ -38,7 +39,7 @@ const TileKey kHome = g2m_test::home_tile();
 const geo::UtmZone kZone = g2m_test::kZone32N;
 
 struct Temp {
-    std::filesystem::path path = std::filesystem::temp_directory_path() / ("g2m_soil_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::path path = g2m_test::temp_root() / ("g2m_soil_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Temp() { std::filesystem::create_directories(path); }
     ~Temp() { std::error_code ec; std::filesystem::remove_all(path, ec); }
 };

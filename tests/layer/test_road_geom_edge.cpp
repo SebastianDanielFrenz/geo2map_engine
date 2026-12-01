@@ -4,6 +4,7 @@
 //        outside-coverage derive fail.
 //  12-2  road_reference.cpp: round the closure knot of a closed loop again -> "reference endpoints", the loop tile fails.
 //  12-3  road_geom_tile.cpp: drop the max_band_mm decline -> "band width", the wide-band tile fails.
+#include "test_tmp.h"
 #include "g2m/layer/road_geom_tile.h"
 #include "g2m/layer/terrain_layers.h"
 #include "g2m/core/hash.h"
@@ -76,7 +77,7 @@ TEST_CASE("roads.geom: a DEM tile outside coverage declines the stretch, one ins
 
 TEST_CASE("roads.geom: a bake over a DEM gap builds the tile and declines only the stretch off the DEM", "[layer][road_geom]") {
     struct Temp {
-        std::filesystem::path path = std::filesystem::temp_directory_path() /
+        std::filesystem::path path = g2m_test::temp_root() /
             ("g2m_geom_edge_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         ~Temp() { std::error_code ec; std::filesystem::remove_all(path, ec); }
     } temp;

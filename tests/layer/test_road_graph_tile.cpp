@@ -1,3 +1,4 @@
+#include "test_tmp.h"
 #include "g2m/layer/road_graph_tile.h"
 #include "g2m/layer/src_osm.h"
 #include "g2m/core/bytes.h"
@@ -136,7 +137,7 @@ TEST_CASE("Road graph derivation deduplicates sources and ignores input order", 
 
 TEST_CASE("Road graph server and parallel bake produce identical pinned containers", "[layer][road_graph_tile]") {
     struct Temp {
-        std::filesystem::path path = std::filesystem::temp_directory_path() /
+        std::filesystem::path path = g2m_test::temp_root() /
             ("g2m_road_bake_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         ~Temp() { std::error_code ec; std::filesystem::remove_all(path, ec); }
     } temp;

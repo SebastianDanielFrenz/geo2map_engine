@@ -4,6 +4,7 @@
 // service road per level-2 tile of the central 3 x 3 (the pattern of tests/layer/test_road_geom.cpp).
 //
 // Test state shared with pool threads is atomics or mutex-guarded, so the file is TSan-clean.
+#include "test_tmp.h"
 #include "g2m/world/terrain_service.h"
 #include "g2m/layer/terrain_class.h"
 #include "g2m/layer/field_tile.h"
@@ -51,25 +52,9 @@ const geo::UtmZone kZone{32, geo::Hemisphere::North};
 const std::string kScope = "svc_test";
 constexpr auto kLong = 60s;
 
-class TempDir {
+class TempDir : public g2m_test::ScopedTempDir {
 public:
-    TempDir() {
-        static std::atomic<std::uint64_t> counter{0};
-        path_ = std::filesystem::temp_directory_path() /
-                ("g2m_svc_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
-                 std::to_string(counter.fetch_add(1)));
-        std::filesystem::create_directories(path_);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
+    TempDir() : ScopedTempDir("svc") {}
 };
 
 TileKey l2(int x, int y) { return TileKey{kZone, 2, x, y}; }

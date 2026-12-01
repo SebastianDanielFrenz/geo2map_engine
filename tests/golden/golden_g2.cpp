@@ -14,6 +14,7 @@
 // output. compute_g2() returns "g2.g2m.elev.base", "g2.g2m.terrain.height"
 // and a combined "all" entry, mirroring golden_g1c.cpp's own shape.
 
+#include "test_tmp.h"
 #include "golden.h"
 
 #include "g2m/core/hash.h"
@@ -84,25 +85,9 @@ std::string fixtures_dir() { return std::string(G2M_SOURCE_DIR) + "/testdata/fix
 
 // Same collision-avoidance shape as tests/layer/test_derive_terrain.cpp's
 // own TempDir (duplicated, not shared - see this file's header comment).
-class TempDir {
+class TempDir : public g2m_test::ScopedTempDir {
 public:
-    explicit TempDir(const std::string& tag) {
-        static std::atomic<std::uint64_t> counter{0};
-        const auto now = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        path_ = std::filesystem::temp_directory_path() /
-                ("g2m_golden_" + tag + "_" + std::to_string(now) + "_" + std::to_string(counter.fetch_add(1)));
-        std::filesystem::create_directories(path_);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
+    explicit TempDir(const std::string& tag) : ScopedTempDir(tag) {}
 };
 
 // Same literal bbox as tests/layer/test_derive_terrain.cpp's own

@@ -3,6 +3,7 @@
 // racing_game data/surfaces/surfaces.json at 9fa3feb) the class and road tables must equal, entry by entry, what the
 // game's inline blocks (resolve_grip_surface, the SurfaceIdTable::build lambdas, RoadValueLut::by_land_class) build.
 // The reference below is that code transcribed unchanged (only the error handling is a throw, as in the game).
+#include "test_tmp.h"
 #include "g2m/ps_bridge/surface_binding.h"
 
 #include "ps/io/surface_table.h"
@@ -193,7 +194,7 @@ TEST_CASE("ps_bridge surfaces: a name missing from the table is an error with th
 
 TEST_CASE("ps_bridge surfaces: an id of 255 or more is refused (the 8-bit Jolt material index)", "[ps_bridge][surfaces]") {
     // 300 entries s000..s299: ids are alphabetical, so s254 is id 254 and s255 is id 255.
-    const auto path = std::filesystem::temp_directory_path() / "g2m_ps_bridge_surfaces_300.json";
+    const auto path = g2m_test::temp_root() / "g2m_ps_bridge_surfaces_300.json";
     {
         std::ofstream out(path, std::ios::binary);
         out << "{\"format\": \"physics_sim.surfaces/1\", \"surfaces\": {";

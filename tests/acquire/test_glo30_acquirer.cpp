@@ -8,6 +8,7 @@
 //   - header.datum left Unspecified                                                  -> "a tombstone of the primary: ..."
 //   - the `served_by` / `native_post_m` keys dropped from the ledger row             -> "a tombstone of the primary: ..."
 
+#include "test_tmp.h"
 #include "g2m/acquire/glo30_acquirer.h"
 #include "g2m/core/geo/utm.h"
 #include "g2m/layer/src_elev.h"
@@ -38,7 +39,7 @@ namespace {
 
 std::filesystem::path fresh_dir(const char* name) {
     static std::atomic<int> n{0};
-    auto p = std::filesystem::temp_directory_path() /
+    auto p = g2m_test::temp_root() /
              ("g2m_glo30_" + std::string(name) + "_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
     std::filesystem::remove_all(p);
     return p;

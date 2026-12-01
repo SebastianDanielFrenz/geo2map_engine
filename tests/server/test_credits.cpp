@@ -7,6 +7,7 @@
 //   - the per-tile query returning the full entry (catalogue list leaks)         -> "credits: a tile credit is the short form"
 //   - load_credits skipping the https licence_url check                          -> "credits: the loader rejects"
 
+#include "test_tmp.h"
 #include "g2m/server/credits.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -38,7 +39,7 @@ Result<CreditsCatalogue> load(const json& j) {
 
 std::filesystem::path fresh_dir() {
     static std::atomic<int> n{0};
-    auto p = std::filesystem::temp_directory_path() /
+    auto p = g2m_test::temp_root() /
              ("g2m_credits_" + std::to_string(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(n++));
     std::filesystem::remove_all(p);
     return p;

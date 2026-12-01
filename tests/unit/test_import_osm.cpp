@@ -6,6 +6,7 @@
 // osm.h's own doc comment) is checked directly against the whole fixture
 // PBF loaded unfiltered.
 
+#include "test_tmp.h"
 #include "g2m/decode/osm/pbf_reader.h"
 #include "g2m/import/osm.h"
 #include "g2m/import/region_resolve.h"
@@ -297,7 +298,7 @@ TEST_CASE("real-data: extract_region_set + import_osm against hessen-latest.osm.
 
     // A scratch store, never PLAN.md I7's real S:\claude_code\geo2map_cache\home.
     const std::filesystem::path scratch_dir =
-        std::filesystem::temp_directory_path() / "g2m_test_osm_real_data_scratch";
+        g2m_test::temp_root() / "g2m_test_osm_real_data_scratch";
     std::error_code rm_ec;
     std::filesystem::remove_all(scratch_dir, rm_ec);
     TileStoreConfig config;
