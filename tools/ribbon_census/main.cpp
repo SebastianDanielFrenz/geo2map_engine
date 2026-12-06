@@ -123,6 +123,8 @@ int run_trimsteps(TerrainService& svc, const geo::UtmZone& zone, const double bo
 int run_refusals(TerrainService& svc, const geo::UtmZone& zone, const double box[4]);
 int run_lod(TerrainService& svc, const geo::UtmZone& zone, const double box[4], const std::string& lod_path, bool pairs);
 int run_profile(TerrainService& svc, const geo::UtmZone& zone, const double box[4], const std::string& lod_path);
+int run_threads(TerrainService& svc, const geo::UtmZone& zone, const std::vector<std::array<double, 4>>& boxes, const std::string& lod_path,
+                const std::vector<int>& thread_counts, bool share_heights, int step, int reps);
 
 int main(int argc, char** argv) {
     if (argc < 7) {
@@ -140,7 +142,10 @@ int main(int argc, char** argv) {
     double dump_e = 0, dump_n = 0, dump_r = -1;
     bool spots = false, trimsteps = false, refusals = false, lod_pairs = true;
     std::string lod_path;
-    bool profile = false;
+    bool profile = false, share_heights = false;
+    std::vector<int> thread_counts;
+    std::vector<std::array<double, 4>> extra_boxes;
+    int thread_step = 0, thread_reps = 2;
     for (int i = 5; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--site" && i + 3 < argc) {
@@ -160,6 +165,14 @@ int main(int argc, char** argv) {
         else if (a == "--dump" && i + 3 < argc) { dump_e = std::atof(argv[++i]); dump_n = std::atof(argv[++i]); dump_r = std::atof(argv[++i]); }
         else if (a == "--lod" && i + 1 < argc) lod_path = argv[++i];
         else if (a == "--profile" && i + 1 < argc) { lod_path = argv[++i]; profile = true; }
+        else if (a == "--threads" && i + 1 < argc) {   // 1,2,3,6: in-process threaded build (item 4); needs --profile
+            std::string s = argv[++i];
+            for (std::size_t p = 0; p < s.size();) { const std::size_t q = s.find(',', p); thread_counts.push_back(std::atoi(s.substr(p, q == std::string::npos ? q : q - p).c_str())); if (q == std::string::npos) break; p = q + 1; }
+        }
+        else if (a == "--extra-box" && i + 4 < argc) { std::array<double, 4> eb{}; for (double& v : eb) v = std::atof(argv[++i]); extra_boxes.push_back(eb); }
+        else if (a == "--share-heights") share_heights = true;
+        else if (a == "--thread-step" && i + 1 < argc) thread_step = std::atoi(argv[++i]);
+        else if (a == "--thread-reps" && i + 1 < argc) thread_reps = std::atoi(argv[++i]);
         else if (a == "--lod-pairs" && i + 1 < argc) lod_pairs = std::atoi(argv[++i]) != 0;
         else if (a == "--spots") spots = true;
         else if (a == "--trimsteps") trimsteps = true;
@@ -182,6 +195,11 @@ int main(int argc, char** argv) {
     TerrainService& svc = **opened;
     if (!lod_path.empty()) {
         if (!have_box) { std::cerr << "--lod needs --box\n"; return 2; }
+        if (!thread_counts.empty()) {
+            std::vector<std::array<double, 4>> boxes{{box[0], box[1], box[2], box[3]}};
+            boxes.insert(boxes.end(), extra_boxes.begin(), extra_boxes.end());
+            return run_threads(svc, zone, boxes, lod_path, thread_counts, share_heights, thread_step, thread_reps);
+        }
         return profile ? run_profile(svc, zone, box, lod_path) : run_lod(svc, zone, box, lod_path, lod_pairs);
     }
     if (spots) {
