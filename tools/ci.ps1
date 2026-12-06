@@ -130,6 +130,15 @@ function Get-CtestSummary([string]$Path) {
     if ($line) { return $line.Line.Trim() } else { return '' }
 }
 
+# Test temp roots (tests/support/test_tmp.h): every leg points G2M_TEST_TMP at test_tmp in its own build tree; a test process
+# removes its g2m_run_<pid>_<time> root when it ends, so a root still there after ctest means a test was killed hard.
+# Printed only, as a WARN line in the summary; it never fails the run.
+$script:TestTmpLeftovers = [System.Collections.Generic.List[string]]::new()
+function Note-TestTmpLeftovers([string]$Leg, [int]$Count) {
+    if ($Count -gt 0) { $script:TestTmpLeftovers.Add("$Leg`: $Count leftover g2m_run_* root(s) in its test_tmp") }
+    Write-Host ("  {0,-17} test_tmp    {1} leftover g2m_run_* root(s)" -f $Leg, $Count)
+}
+
 # ---------------------------------------------------------------------------
 function Invoke-WindowsLeg([string]$Preset) {
     Write-Host ""
@@ -147,8 +156,12 @@ function Invoke-WindowsLeg([string]$Preset) {
         if ($LASTEXITCODE -ne 0) { Show-LogTail $log 60; return }
 
         $ctestLog = Join-Path $logDir "$Preset.ctest.log"
+        $testTmp = Join-Path $repoRoot "out\build\$Preset\test_tmp"
+        $env:G2M_TEST_TMP = $testTmp
         $t = Measure-Command { & ctest --preset $Preset --output-on-failure --parallel 12 @ctestFilter *> $ctestLog }
         $ok = ($LASTEXITCODE -eq 0)
+        Remove-Item Env:\G2M_TEST_TMP -ErrorAction SilentlyContinue
+        Note-TestTmpLeftovers $Preset @(Get-ChildItem -LiteralPath $testTmp -Directory -Filter 'g2m_run_*' -ErrorAction SilentlyContinue).Count
         Add-Result $Preset 'ctest' $ok (Get-CtestSummary $ctestLog) $t.TotalSeconds
         if (-not $ok) { Show-LogTail $ctestLog 60 }
 
@@ -317,7 +330,10 @@ function Invoke-WslLeg([string]$Preset) {
     # Each ctest argument single-quoted for bash: an unquoted 'long|niche' made
     # bash pipe ctest into a command named niche, so no WSL ctest ever ran.
     $wslCtestFilter = ($ctestFilter | ForEach-Object { "'$_'" }) -join ' '
-    $t = Measure-Command { $script:rc = Invoke-Wsl "ctest --preset $Preset --output-on-failure --parallel 12 $wslCtestFilter" $ctestLog }
+    $wslTmp = '$HOME/build/' + (Split-Path $repoRoot -Leaf) + "/$Preset/test_tmp"
+    $t = Measure-Command { $script:rc = Invoke-Wsl "G2M_TEST_TMP=$wslTmp ctest --preset $Preset --output-on-failure --parallel 12 $wslCtestFilter" $ctestLog }
+    $nLeft = (& wsl --cd ~ -- bash -lc "ls -d $wslTmp/g2m_run_* 2>/dev/null | wc -l") | Select-Object -First 1
+    Note-TestTmpLeftovers $Preset ([int]("$nLeft".Trim()))
     Add-Result $Preset 'ctest' ($script:rc -eq 0) (Get-CtestSummary $ctestLog) $t.TotalSeconds
     if ($script:rc -ne 0) { Show-LogTail $ctestLog 60 }
 
@@ -462,6 +478,7 @@ foreach ($r in $script:Results) {
     $color = if ($r.Pass) { 'Green' } else { 'Red' }
     Write-Host ("  {0,-17} {1,-10} {2}  {3,7:N1}s  {4}" -f $r.Leg, $r.Stage, $status, $r.Seconds, $r.Detail) -ForegroundColor $color
 }
+foreach ($w in $script:TestTmpLeftovers) { Write-Host "  WARN  $w" -ForegroundColor Yellow }
 $failed = @($script:Results | Where-Object { -not $_.Pass })
 $total = ((Get-Date) - $start).TotalSeconds
 if ($failed.Count -eq 0) {
