@@ -145,7 +145,7 @@ struct World {
                     // A 300 m x 100 m farmland block at (200..500, 200..300) cut in two by a track at E 350.
                     const std::pair<double, double> corners[] = {{200, 200}, {500, 200}, {500, 300}, {200, 300}};
                     std::vector<std::int64_t> ring;
-                    std::int64_t id = 9000;
+                    std::int64_t id = 90000;   // node ids 90001+: clear of every tile base range (1000..9000) and the rail nodes (50000..)
                     for (const auto& [ce, cn] : corners) {
                         const auto p = utm.reverse(kZone, ce, cn);
                         builder.add_node(++id, static_cast<std::int32_t>(std::llround(p.lat * 1e7)), static_cast<std::int32_t>(std::llround(p.lon * 1e7)));
@@ -1318,4 +1318,122 @@ TEST_CASE("service: explicitly imported global elevation serves heights and pres
     REQUIRE(old.value()->h[0]==100*256);
     REQUIRE(service->release_id()!=original->release_id());
     c.elevation_source="g2m.src.osm";REQUIRE_FALSE(TerrainService::open(c));
+}
+
+// Map release, step 1 (case 3): two TerrainService objects in one process, different layer sets, the same source scope, ONE derived_dir
+// (so one derived TileStore directory opened twice, and releases/<rid hex>.json side by side). Concurrent derives through tickets on
+// both; rows only under their own rid; manifests on disk intact; check_release_complete sees only its own rows; no ticket fails (a
+// sqlite busy/locked error would surface as a Failed ticket); destroying one service while the other reads leaves it working.
+TEST_CASE("service: two services with different layer sets share one derived_dir without cross-talk", "[world][terrain_service][two_releases]") {
+    World w(true);
+    TerrainServiceConfig ca = w.config("shared", 2);   // roads.graph + roads.geom
+    ca.stores.source_read_only = true;
+    TerrainServiceConfig cb = w.config("shared", 2);   // fields instead of roads
+    cb.stores.source_read_only = true;
+    cb.layers.roads = false;
+    cb.layers.geometry = false;
+    cb.layers.fields = true;
+    auto a = w.open(ca);
+    auto b = w.open(cb);
+    REQUIRE(a->release_id() != b->release_id());
+    REQUIRE(a->has_layer(kRoadGeomLayer));
+    REQUIRE_FALSE(a->has_layer(kFieldsGeomLayer));
+    REQUIRE(b->has_layer(kFieldsGeomLayer));
+    REQUIRE_FALSE(b->has_layer(kRoadGeomLayer));
+    const std::string hex_a = a->release_id_hex(), hex_b = b->release_id_hex();
+    const std::filesystem::path derived_dir = ca.stores.derived_dir;
+
+    // Both manifests are on disk side by side and equal what each service holds.
+    auto ma = read_release_manifest_file(derived_dir, hex_a);
+    auto mb = read_release_manifest_file(derived_dir, hex_b);
+    REQUIRE(ma);
+    REQUIRE(mb);
+    CHECK(*ma == a->manifest());
+    CHECK(*mb == b->manifest());
+
+    // Concurrent cold requests on both services from several threads.
+    std::atomic<int> bad{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&, t] {
+            TerrainService& s = (t % 2 == 0) ? *a : *b;
+            for (int i = 0; i < 9; ++i) {
+                const int x = (i + t) % 3 - 1, y = (i / 3 + t) % 3 - 1;
+                auto h = s.height(l0(x, y), Priority::Render);
+                if (!h.wait_for(kLong) || h.state() != TileState::Ready) bad++;
+                if (t % 2 == 0) {
+                    auto g = s.road_geom(l2(x, y), Priority::Render);
+                    if (!g.wait_for(kLong) || g.state() != TileState::Ready) bad++;
+                } else if (x == 0 && y == 0) {
+                    auto f = s.fields(l2(0, 0), Priority::Render);
+                    if (!f.wait_for(kLong) || f.state() != TileState::Ready) bad++;
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(bad == 0);
+
+    // Every road_geom tile of A and the fields tile of B are warmed, then each release sees only its own rows.
+    WarmJob wa = a->warm(WarmRequest::of(kRoadGeomLayer, a->covered_tiles(kRoadGeomLayer, 2)));
+    REQUIRE(wa.wait_for(kLong));
+    WarmJob wb = b->warm(WarmRequest::of(kFieldsGeomLayer, b->covered_tiles(kFieldsGeomLayer, 2)));
+    REQUIRE(wb.wait_for(kLong));
+    auto ra = a->check_release_complete({std::string(kRoadGeomLayer)}, 2, 2);
+    auto rb = b->check_release_complete({std::string(kFieldsGeomLayer)}, 2, 2);
+    REQUIRE(ra.ok());
+    REQUIRE(rb.ok());
+    CHECK(ra->complete());
+    CHECK(rb->complete());
+    CHECK(ra->levels[0].extra == 0);
+    CHECK(rb->levels[0].extra == 0);
+
+    // The shared store, opened a third time read-only, holds each row under its own rid only.
+    {
+        auto store = TileStore::open({derived_dir, "shared"});
+        REQUIRE(store);
+        auto a_geom = (*store)->get(TileAddress{hex_a, std::string(kRoadGeomLayer), l2(0, 0)});
+        auto b_geom = (*store)->get(TileAddress{hex_b, std::string(kRoadGeomLayer), l2(0, 0)});
+        auto a_fields = (*store)->get(TileAddress{hex_a, std::string(kFieldsGeomLayer), l2(0, 0)});
+        auto b_fields = (*store)->get(TileAddress{hex_b, std::string(kFieldsGeomLayer), l2(0, 0)});
+        REQUIRE(a_geom);
+        REQUIRE(b_geom);
+        REQUIRE(a_fields);
+        REQUIRE(b_fields);
+        CHECK(*a_geom);
+        CHECK_FALSE(*b_geom);
+        CHECK_FALSE(*a_fields);
+        CHECK(*b_fields);
+    }
+    // No cross answers through the API either.
+    CHECK(a->fields(l2(0, 0), Priority::Render).state() == TileState::Failed);
+    // API inconsistency, pinned as is: fields/class/rail/soil answer Failed at once on a release without the layer, but road_geom
+    // is a job - Pending first, then Absent ("unknown layer"; final), so it must be waited for.
+    auto b_road = b->road_geom(l2(0, 0), Priority::Render);
+    CHECK(b_road.wait_for(kLong));
+    CHECK(b_road.state() == TileState::Absent);
+
+    // Destroy A while B keeps reading: B's reads (new derives at other levels) all stay Ready.
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad_reader{0};
+    std::thread reader([&] {
+        int n = 0;
+        while (!stop.load() && n < 400) {
+            auto h = b->height(l0((n % 5) - 2, ((n / 5) % 5) - 2), Priority::Render);
+            if (!h.wait_for(kLong) || h.state() != TileState::Ready) bad_reader++;
+            auto f = b->fields(l2(0, 0), Priority::Render);
+            if (!f.wait_for(kLong) || f.state() != TileState::Ready) bad_reader++;
+            ++n;
+        }
+    });
+    std::this_thread::sleep_for(20ms);
+    a.reset();
+    stop = true;
+    reader.join();
+    CHECK(bad_reader == 0);
+    auto after = b->fields(l2(0, 0), Priority::Render);
+    REQUIRE(after.wait_for(kLong));
+    CHECK(after.state() == TileState::Ready);
+    // A's manifest file stays (it describes rows still in the store).
+    CHECK(read_release_manifest_file(derived_dir, hex_a));
 }
