@@ -201,6 +201,27 @@ TEST_CASE("Ribbon LOD: coarser junction cells keep the patch watertight and with
     const auto t = table();
     RibbonLodTable no_cells = t;
     no_cells.junction_cell_m.clear();
+    // T-junctions: vertices lying in the interior of another triangle's edge (XY, 0.1 mm). A coarse cell next to 1 m cells
+    // used to leave one at every lattice node of the shared line (a crack of up to the step's tolerance).
+    const auto t_junctions = [](const RoadRibbonTile& m) {
+        std::size_t n = 0;
+        for (std::size_t i = 0; i + 2 < m.indices.size(); i += 3)
+            for (int k = 0; k < 3; ++k) {
+                const auto ia = m.indices[i + static_cast<std::size_t>(k)], ib = m.indices[i + static_cast<std::size_t>((k + 1) % 3)];
+                const auto& a = m.vertices[static_cast<std::size_t>(ia)];
+                const auto& b = m.vertices[static_cast<std::size_t>(ib)];
+                const double dx = static_cast<double>(b.x) - a.x, dy = static_cast<double>(b.y) - a.y, l2 = dx * dx + dy * dy;
+                if (l2 < 1e-12) continue;
+                for (std::size_t w = 0; w < m.vertices.size(); ++w) {
+                    if (static_cast<std::int32_t>(w) == ia || static_cast<std::int32_t>(w) == ib) continue;
+                    const auto& p = m.vertices[w];
+                    const double s = ((static_cast<double>(p.x) - a.x) * dx + (static_cast<double>(p.y) - a.y) * dy) / l2;
+                    if (s <= 1e-4 || s >= 1 - 1e-4) continue;
+                    if (std::fabs((static_cast<double>(p.x) - a.x) * dy - (static_cast<double>(p.y) - a.y) * dx) / std::sqrt(l2) < 1e-4) ++n;
+                }
+            }
+        return n;
+    };
     const auto area = [](const RoadRibbonTile& m) {
         double a = 0;
         for (std::size_t i = 0; i + 2 < m.indices.size(); i += 3) {
@@ -212,7 +233,8 @@ TEST_CASE("Ribbon LOD: coarser junction cells keep the patch watertight and with
         return a;
     };
     const auto plane = [](double e, double n) -> std::optional<double> { return 100.0 + 0.03 * (e - 466000.0) - 0.02 * (n - 5421000.0); };
-    const auto bumpy = [](double e, double n) { return 100.0 + 0.12 * std::sin(e * 1.3) * std::cos(n * 0.9); }; // bends of ~0.1 m per cell: coarse cells are not flat
+    // bends of ~0.1 m per cell in alternating 5 m stripes: coarse cells in the calm stripes border rough 1 m cells
+    const auto bumpy = [](double e, double n) { return 100.0 + (std::fmod(std::floor(e / 5.0), 2.0) == 0.0 ? 0.12 * std::sin(e * 1.3) * std::cos(n * 0.9) : 0.0); };
     const auto rolling = [&](double e, double n) -> std::optional<double> { return bumpy(e, n); };
     for (const bool flat_ground : {true, false}) {
         const g2m::world::RoadRibbonGround ground = flat_ground ? g2m::world::RoadRibbonGround(plane) : g2m::world::RoadRibbonGround(rolling);
@@ -240,8 +262,10 @@ TEST_CASE("Ribbon LOD: coarser junction cells keep the patch watertight and with
             g2m::world::add_junction_surfaces(coarse, *tile, key, ground, 0.0, with);
             g2m::world::add_junction_surfaces(fine, *tile, key, ground, 0.0, without);
             REQUIRE_FALSE(coarse.indices.empty());
-            CHECK(coarse.indices.size() <= fine.indices.size());
-            fewer = fewer || coarse.indices.size() < fine.indices.size();
+            CHECK(coarse.indices.size() <= fine.indices.size() + fine.indices.size() / 10); // a 2 m cell (8 boundary nodes, centre fan) is not smaller than its four 1 m cells; a 4 m cell is
+            if (step == 2) fewer = fewer || coarse.indices.size() < fine.indices.size();
+            // closure edge to edge: no more T-junctions than the 1 m patch of the same step (its outline against the ribbons aside)
+            CHECK(t_junctions(coarse) <= t_junctions(fine));
             // watertight: the patch covers the same ground as the fine one (no gap along its outline or between pieces)
             CHECK(area(coarse) == Catch::Approx(area(fine)).epsilon(1e-6));
             // within the step's tolerance of the terrain at every vertex and at every triangle's centre

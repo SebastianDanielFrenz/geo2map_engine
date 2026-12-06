@@ -402,8 +402,18 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
    }
    return r;
   };
-  const auto emit=[&](const std::vector<P2>& poly,int arm) {
+  const auto emit=[&](const std::vector<P2>& poly,int arm,bool hub=false) {
    if(poly.size()<3||!valid)return;
+   if(hub) {
+    // A coarse cell with lattice nodes on its edges: fan from its centre, so every boundary edge is a side of a triangle
+    // (a fan from a boundary vertex would hide the collinear nodes inside a long edge again).
+    std::vector<std::int32_t> ring_ids;P2 c{0,0};
+    for(const auto& p:poly){auto id=vertex(p,arm);if(!id){valid=false;return;}if(ring_ids.empty()||ring_ids.back()!=*id)ring_ids.push_back(*id);c.x+=p.x/poly.size();c.y+=p.y/poly.size();}
+    if(ring_ids.size()>1&&ring_ids.front()==ring_ids.back())ring_ids.pop_back();
+    const auto centre_id=vertex(c,arm);if(!centre_id){valid=false;return;}
+    for(std::size_t i=0;i<ring_ids.size();++i)mesh.indices.insert(mesh.indices.end(),{*centre_id,ring_ids[i],ring_ids[(i+1)%ring_ids.size()]});
+    return;
+   }
    std::vector<std::int32_t> ids;
    for(const auto& p:poly){auto id=vertex(p,arm);if(!id){valid=false;return;}if(ids.empty()||ids.back()!=*id)ids.push_back(*id);}
    if(ids.size()>1&&ids.front()==ids.back())ids.pop_back();
@@ -414,12 +424,32 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
   sub.reset();
   // One piece of the patch: `whole` is a convex polygon inside the lattice cell at (gx, gy) - 1 m, or `flat` a coarser cell
   // that is one plane within the step's tolerance (no twist test then).
-  const auto cell_body=[&](std::vector<P2> whole,double gx,double gy,bool flat) {
+  const auto cell_body=[&](std::vector<P2> whole,double gx,double gy,double flat_size) {
      if(whole.size()<3)return;
+     if(flat_size>0) {
+      // A coarse cell borders 1 m cells (or coarse ones) that have a vertex at every lattice node of the shared line. Put
+      // those nodes on this cell's polygon edges that lie on its box lines, so both sides share the vertices exactly (no
+      // T-junction, no crack of up to the step's tolerance); the heights are the terrain's own at the node.
+      std::vector<P2> edged;edged.reserve(whole.size()+8);
+      for(std::size_t i=0;i<whole.size();++i) {
+       const P2 a=whole[i],b=whole[(i+1)%whole.size()];edged.push_back(a);
+       for(const int axis:{0,1}) {
+        const double lo=axis?gy:gx,hi=lo+flat_size,av=axis?a.y:a.x,bv=axis?b.y:b.x;
+        if(!((std::abs(av-lo)<1e-9&&std::abs(bv-lo)<1e-9)||(std::abs(av-hi)<1e-9&&std::abs(bv-hi)<1e-9)))continue;
+        const double s0=axis?a.x:a.y,s1=axis?b.x:b.y,base=axis?gx:gy;
+        const int dir=s1>s0?1:-1;
+        for(int k=dir>0?static_cast<int>(std::floor(s0-base+1e-9))+1:static_cast<int>(std::ceil(s0-base-1e-9))-1;
+            dir>0?base+k<s1-1e-9:base+k>s1+1e-9;k+=dir)
+         edged.push_back(axis?P2{base+k,av}:P2{av,base+k});
+        break;
+       }
+      }
+      whole=std::move(edged);
+     }
      // The terrain splits this lattice cell along its diagonal into two planes. A cell whose four corners are not coplanar
      // (twist over the tolerance) is cut there too, so the patch is the terrain surface and not a fan across both planes.
      std::vector<std::vector<P2>> parts;
-     if(lattice&&!flat) {
+     if(lattice&&flat_size==0) {
       sub.emplace("ribbons.junction_surfaces.height");
       const auto h00=ground(gx+ox,gy+oy),h10=ground(gx+1+ox,gy+oy),h01=ground(gx+ox,gy+1+oy),h11=ground(gx+1+ox,gy+1+oy);
       if(h00&&h10&&h01&&h11&&std::abs(*h00+*h11-*h10-*h01)>(drape.near_tile_grid(gx,gx+1,gy,gy+1)?options.drape_tolerance_m:lod_tolerance(options))) {
@@ -433,7 +463,7 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
      if(parts.empty())parts.push_back(std::move(whole));
      sub.emplace("ribbons.junction_surfaces.emit");
      for(auto& cell:parts) {
-     if(!mixed){emit(cell,-1);continue;}
+     if(!mixed){emit(cell,-1,flat_size>0);continue;}
      // Split the (convex, at most 1 m) cell along the road bed edge; the distance is close to linear across it.
      std::vector<double> d;for(const auto& p:cell)d.push_back(inside_major(p));
      const auto [in,out]=split(cell,d);
@@ -490,9 +520,9 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
      auto whole=clip(clip(strip,1,gy,1),1,gy+cell_size,-1);
      sub.reset();
      if(whole.size()<3)continue;
-     if(cell_size==1){cell_body(std::move(whole),gx,gy,false);continue;}
+     if(cell_size==1){cell_body(std::move(whole),gx,gy,0.0);continue;}
      sub.emplace("ribbons.junction_surfaces.flat_test");const bool flat=flat_cell(gx,gy,cell_size);sub.reset();
-     if(flat){cell_body(std::move(whole),gx,gy,true);continue;}
+     if(flat){cell_body(std::move(whole),gx,gy,cell_size);continue;}
      for(double fx=gx;fx<gx+cell_size&&valid;fx+=1) {
       sub.emplace("ribbons.junction_surfaces.clip");
       auto fstrip=clip(clip(whole,0,fx,1),0,fx+1,-1);
@@ -504,7 +534,7 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
        sub.emplace("ribbons.junction_surfaces.clip");
        auto piece=clip(clip(fstrip,1,fy,1),1,fy+1,-1);
        sub.reset();
-       cell_body(std::move(piece),fx,fy,false);
+       cell_body(std::move(piece),fx,fy,0.0);
       }
      }
     }
