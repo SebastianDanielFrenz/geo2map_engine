@@ -13,12 +13,14 @@
 #include "g2m/world/ribbon_lod.h"
 #include "g2m/world/road_ribbons.h"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,6 +47,7 @@ RibbonLodTable table() {
     RibbonLodTable t;
     t.drape_tolerance_m = {0.02, 0.05};
     t.seam_band_m = 2.0;
+    t.junction_cell_m = {2.0, 4.0};
     return t;
 }
 
@@ -185,6 +188,102 @@ TEST_CASE("Ribbon LOD: adjacent tiles at different steps share their vertices on
     CHECK(coarse_plain.size() < fine2.size());
 }
 
+// Junction patch cells follow the step (junction LOD). Recorded sabotages (2026-12-06):
+//   J1 road_ribbons.cpp cell_size: always 1                                  -> "coarser junction cells ..." (triangle count not lower on the plane)
+//   J2 road_ribbons.cpp flat_cell: always true                               -> same test, gentle ground (a vertex off the terrain by more than the tolerance)
+//   J3 road_ribbons.cpp coarse path: skip the 1 m fallback for a non-flat cell -> same test, gentle ground (patch area short of the step-0 area)
+//   J4 road_ribbons.cpp strip clip: drop the column strip's y-range skip's bound by one cell -> step-0 identity test
+TEST_CASE("Ribbon LOD: coarser junction cells keep the patch watertight and within the tolerance", "[world][road_ribbons][ribbon_lod]") {
+    auto tile = g2m_test::junction_scene_tile();
+    REQUIRE(static_cast<bool>(tile));
+    const auto& key = g2m_test::kJunctionSceneTile;
+    const double ox = static_cast<double>(key.min_easting()), oy = static_cast<double>(key.min_northing());
+    const auto t = table();
+    RibbonLodTable no_cells = t;
+    no_cells.junction_cell_m.clear();
+    // T-junctions: vertices lying in the interior of another triangle's edge (XY, 0.1 mm). A coarse cell next to 1 m cells
+    // used to leave one at every lattice node of the shared line (a crack of up to the step's tolerance).
+    const auto t_junctions = [](const RoadRibbonTile& m) {
+        std::size_t n = 0;
+        for (std::size_t i = 0; i + 2 < m.indices.size(); i += 3)
+            for (int k = 0; k < 3; ++k) {
+                const auto ia = m.indices[i + static_cast<std::size_t>(k)], ib = m.indices[i + static_cast<std::size_t>((k + 1) % 3)];
+                const auto& a = m.vertices[static_cast<std::size_t>(ia)];
+                const auto& b = m.vertices[static_cast<std::size_t>(ib)];
+                const double dx = static_cast<double>(b.x) - a.x, dy = static_cast<double>(b.y) - a.y, l2 = dx * dx + dy * dy;
+                if (l2 < 1e-12) continue;
+                for (std::size_t w = 0; w < m.vertices.size(); ++w) {
+                    if (static_cast<std::int32_t>(w) == ia || static_cast<std::int32_t>(w) == ib) continue;
+                    const auto& p = m.vertices[w];
+                    const double s = ((static_cast<double>(p.x) - a.x) * dx + (static_cast<double>(p.y) - a.y) * dy) / l2;
+                    if (s <= 1e-4 || s >= 1 - 1e-4) continue;
+                    if (std::fabs((static_cast<double>(p.x) - a.x) * dy - (static_cast<double>(p.y) - a.y) * dx) / std::sqrt(l2) < 1e-4) ++n;
+                }
+            }
+        return n;
+    };
+    const auto area = [](const RoadRibbonTile& m) {
+        double a = 0;
+        for (std::size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+            const auto& p = m.vertices[static_cast<std::size_t>(m.indices[i])];
+            const auto& q = m.vertices[static_cast<std::size_t>(m.indices[i + 1])];
+            const auto& r = m.vertices[static_cast<std::size_t>(m.indices[i + 2])];
+            a += 0.5 * std::fabs((static_cast<double>(q.x) - p.x) * (static_cast<double>(r.y) - p.y) - (static_cast<double>(r.x) - p.x) * (static_cast<double>(q.y) - p.y));
+        }
+        return a;
+    };
+    const auto plane = [](double e, double n) -> std::optional<double> { return 100.0 + 0.03 * (e - 466000.0) - 0.02 * (n - 5421000.0); };
+    // bends of ~0.1 m per cell in alternating 5 m stripes: coarse cells in the calm stripes border rough 1 m cells
+    const auto bumpy = [](double e, double n) { return 100.0 + (std::fmod(std::floor(e / 5.0), 2.0) == 0.0 ? 0.12 * std::sin(e * 1.3) * std::cos(n * 0.9) : 0.0); };
+    const auto rolling = [&](double e, double n) -> std::optional<double> { return bumpy(e, n); };
+    for (const bool flat_ground : {true, false}) {
+        const g2m::world::RoadRibbonGround ground = flat_ground ? g2m::world::RoadRibbonGround(plane) : g2m::world::RoadRibbonGround(rolling);
+        const auto height = [&](double e, double n) {
+            if (flat_ground) return *plane(e, n);
+            const double c = std::floor(e - 0.5), r = std::floor(n - 0.5), tx = e - (c + 0.5), ty = n - (r + 0.5);
+            const auto h = [&](double dc, double dr) { return bumpy(c + dc + 0.5, r + dr + 0.5); };
+            return tx + ty <= 1.0 ? h(0, 0) + tx * (h(1, 0) - h(0, 0)) + ty * (h(0, 1) - h(0, 0)) : h(1, 1) + (1.0 - tx) * (h(0, 1) - h(1, 1)) + (1.0 - ty) * (h(1, 0) - h(1, 1));
+        };
+        RoadRibbonOptions o0;
+        g2m::world::apply_ribbon_lod(o0, t, 0);
+        RoadRibbonTile step0, plain;
+        g2m::world::add_junction_surfaces(step0, *tile, key, ground, 0.0, o0);
+        g2m::world::add_junction_surfaces(plain, *tile, key, ground, 0.0, RoadRibbonOptions{});
+        REQUIRE_FALSE(plain.indices.empty());
+        CHECK(same_bytes(plain, step0)); // step 0: the table's cells change nothing
+        const double lift = static_cast<double>(plain.vertices[0].z) - height(ox + plain.vertices[0].x, oy + plain.vertices[0].y); // the patch's own lift above the ground
+        bool fewer = false;
+        for (int step = 1; step <= 2; ++step) {
+            INFO((flat_ground ? "plane" : "rolling") << " step " << step);
+            RoadRibbonOptions with, without;
+            g2m::world::apply_ribbon_lod(with, t, step);
+            g2m::world::apply_ribbon_lod(without, no_cells, step);
+            RoadRibbonTile coarse, fine;
+            g2m::world::add_junction_surfaces(coarse, *tile, key, ground, 0.0, with);
+            g2m::world::add_junction_surfaces(fine, *tile, key, ground, 0.0, without);
+            REQUIRE_FALSE(coarse.indices.empty());
+            CHECK(coarse.indices.size() <= fine.indices.size() + fine.indices.size() / 10); // a 2 m cell (8 boundary nodes, centre fan) is not smaller than its four 1 m cells; a 4 m cell is
+            if (step == 2) fewer = fewer || coarse.indices.size() < fine.indices.size();
+            // closure edge to edge: no more T-junctions than the 1 m patch of the same step (its outline against the ribbons aside)
+            CHECK(t_junctions(coarse) <= t_junctions(fine));
+            // watertight: the patch covers the same ground as the fine one (no gap along its outline or between pieces)
+            CHECK(area(coarse) == Catch::Approx(area(fine)).epsilon(1e-6));
+            // within the step's tolerance of the terrain at every vertex and at every triangle's centre
+            const double tol = t.drape_tolerance_m[static_cast<std::size_t>(step) - 1];
+            for (const auto& v : coarse.vertices) CHECK(std::fabs(static_cast<double>(v.z) - height(ox + v.x, oy + v.y) - lift) <= tol + 1e-3);
+            for (std::size_t i = 0; i + 2 < coarse.indices.size(); i += 3) {
+                double x = 0, y = 0, z = 0;
+                for (int k = 0; k < 3; ++k) {
+                    const auto& v = coarse.vertices[static_cast<std::size_t>(coarse.indices[i + static_cast<std::size_t>(k)])];
+                    x += v.x / 3.0; y += v.y / 3.0; z += v.z / 3.0;
+                }
+                CHECK(std::fabs(z - height(ox + x, oy + y) - lift) <= tol + 1e-3);
+            }
+        }
+        if (flat_ground) CHECK(fewer); // a plane is flat at any cell size: the cells must actually coarsen
+    }
+}
+
 TEST_CASE("Ribbon LOD: the table loader rejects what it should and applies a table", "[world][road_ribbons][ribbon_lod][io]") {
     const std::string ok = R"({"format":"g2m.ribbon_lod/1","lod_drape_tolerance_mm":[20,50],"seam_band_mm":2000})";
     const auto t = load(ok);
@@ -204,6 +303,18 @@ TEST_CASE("Ribbon LOD: the table loader rejects what it should and applies a tab
     CHECK(bad(R"({"format":"g2m.ribbon_lod/1","lod_drape_tolerance_mm":[20],"seam_band_mm":0})"));
     CHECK(bad(R"({"format":"g2m.ribbon_lod/1","lod_drape_tolerance_mm":[20]})"));
     CHECK(bad("not json"));
+    // junction cells: optional, one whole number of metres per step, non-decreasing, within [1, 64]
+    const auto cells = [](const std::string& c) { return R"({"format":"g2m.ribbon_lod/1","lod_drape_tolerance_mm":[20,50],"lod_junction_cell_m":)" + c + R"(,"seam_band_mm":2000})"; };
+    const auto with_cells = load(cells("[2,4]"));
+    REQUIRE(with_cells);
+    CHECK(with_cells->junction_cell_m == std::vector<double>{2.0, 4.0});
+    CHECK(t->junction_cell_m.empty());
+    CHECK(bad(cells("[2]")));       // one per step
+    CHECK(bad(cells("[4,2]")));     // non-decreasing
+    CHECK(bad(cells("[0,2]")));
+    CHECK(bad(cells("[2,65]")));
+    CHECK(bad(cells("[2.5,4]")));
+    CHECK(bad(cells(R"("2")")));
     // apply
     RoadRibbonOptions o;
     g2m::world::apply_ribbon_lod(o, *t, 2);
@@ -220,4 +331,5 @@ TEST_CASE("Ribbon LOD: the table loader rejects what it should and applies a tab
     const auto shipped = g2m::world::load_ribbon_lod_file(std::string(G2M_SOURCE_DIR) + "/data/ribbon_lod/ribbon_lod_default.json");
     REQUIRE(shipped);
     CHECK(shipped->steps() >= 1);
+    CHECK(shipped->junction_cell_m.size() == shipped->steps());
 }

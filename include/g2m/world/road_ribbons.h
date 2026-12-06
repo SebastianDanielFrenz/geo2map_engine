@@ -88,6 +88,11 @@ struct RoadRibbonOptions {
     int lod_step = 0;
     std::vector<double> lod_drape_tolerance_m;
     double lod_seam_band_m = 2.0;
+    // Junction patch cell size per step (metres, whole numbers >= 1, entry n - 1 for step n; empty or a step beyond the list = 1,
+    // the terrain lattice cell, i.e. the mesh as before). A patch is cut on the 1 m terrain lattice; at a coarser size a cell of
+    // that many metres, aligned to the lattice, is emitted as one piece when every lattice node in it stays within the step's
+    // tolerance of its bilinear plane, else it falls back to 1 m cells. Cells within lod_seam_band_m of a tile grid line stay 1 m.
+    std::vector<double> lod_junction_cell_m;
     // The caller's road tier rules (g2m/layer/road_tier.h); nullptr = no tier information, every road_tier stays 255. Not owned;
     // must outlive the call.
     const g2m::RoadTierMap* road_tiers = nullptr;

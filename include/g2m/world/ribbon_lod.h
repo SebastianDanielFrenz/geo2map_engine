@@ -16,6 +16,7 @@ namespace g2m::world {
 struct RibbonLodTable {
     std::vector<double> drape_tolerance_m; // steps 1..n, strictly ascending, > 0
     double seam_band_m = 2.0;              // > 0
+    std::vector<double> junction_cell_m;   // optional "lod_junction_cell_m": whole metres >= 1, one per step, non-decreasing; empty = all 1
     std::size_t steps() const { return drape_tolerance_m.size(); } // the finest step 0 is not counted
 };
 

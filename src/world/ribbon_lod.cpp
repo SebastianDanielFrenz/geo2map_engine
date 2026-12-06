@@ -17,7 +17,7 @@ Result<RibbonLodTable> load_ribbon_lod(std::span<const std::byte> bytes) {
     if (j.is_discarded()) return make_error(ErrorCode::Malformed, "ribbon lod: not valid JSON");
     if (!j.is_object()) return bad("root must be an object");
     for (auto it = j.begin(); it != j.end(); ++it)
-        if (it.key() != "format" && it.key() != "source" && it.key() != "lod_drape_tolerance_mm" && it.key() != "seam_band_mm")
+        if (it.key() != "format" && it.key() != "source" && it.key() != "lod_drape_tolerance_mm" && it.key() != "seam_band_mm" && it.key() != "lod_junction_cell_m")
             return bad("unknown key '" + it.key() + "' in root");
     const auto fmt = j.find("format");
     if (fmt == j.end() || !fmt->is_string()) return bad("missing key 'format' in root");
@@ -42,6 +42,19 @@ Result<RibbonLodTable> load_ribbon_lod(std::span<const std::byte> bytes) {
     const auto bmm = band->get<std::int64_t>();
     if (bmm <= 0 || bmm > 100000) return bad("seam_band_mm out of range (0, 100000]");
     out.seam_band_m = static_cast<double>(bmm) / 1000.0;
+    const auto cells = j.find("lod_junction_cell_m");
+    if (cells != j.end()) {
+        if (!cells->is_array() || cells->size() != out.drape_tolerance_m.size()) return bad("lod_junction_cell_m must be an array with one entry per step");
+        std::int64_t prev_cell = 1;
+        for (const auto& v : *cells) {
+            if (!v.is_number_integer()) return bad("lod_junction_cell_m entries must be integers (metres)");
+            const auto m = v.get<std::int64_t>();
+            if (m < 1 || m > 64) return bad("lod_junction_cell_m entries must be in [1, 64]");
+            if (m < prev_cell) return bad("lod_junction_cell_m must be non-decreasing");
+            prev_cell = m;
+            out.junction_cell_m.push_back(static_cast<double>(m));
+        }
+    }
     return out;
 }
 
@@ -59,6 +72,7 @@ void apply_ribbon_lod(RoadRibbonOptions& options, const RibbonLodTable& table, i
     options.lod_step = step;
     options.lod_drape_tolerance_m = table.drape_tolerance_m;
     options.lod_seam_band_m = table.seam_band_m;
+    options.lod_junction_cell_m = table.junction_cell_m;
 }
 
 } // namespace g2m::world
