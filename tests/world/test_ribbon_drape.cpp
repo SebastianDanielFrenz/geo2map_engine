@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <set>
 #include <tuple>
@@ -408,5 +409,38 @@ TEST_CASE("Lattice drape: separated decks stay untouched by the drape", "[world]
             CHECK(crown(after) > 1.0);
             CHECK(crown(after) == Catch::Approx(crown(before)).margin(1e-3));
         }
+    }
+}
+
+// The drape's scratch (cut polygons, vertex table) is reused from call to call. Recorded sabotages (2026-12-06):
+//   B1 lattice_drape.cpp cut_emit: do not clear cell_spans_ between calls          -> "a drape that did other work first ..." fails
+//   B2 lattice_drape.h SharedMap::grow: drop the re-insert of the old slots        -> "... shares every vertex ..." fails (duplicate vertices)
+TEST_CASE("Lattice drape: a drape that did other work first makes the same pieces, and shares every vertex", "[world][road_ribbons][ribbon_drape]") {
+    const auto work = [](LatticeDrape& d, RoadRibbonTile& m, double x0, double y0, double tol) {
+        // a 40 x 40 m grid of quads cut at an angle: thousands of pieces and shared vertices (the vertex table grows several times)
+        for (int i = 0; i < 40; ++i)
+            for (int j = 0; j < 40; ++j) {
+                const double x = x0 + i * 1.0 + 0.13 * j, y = y0 + j * 1.0 + 0.07 * i;
+                d.add(m, dv(x, y), dv(x + 1.0, y + 0.05), dv(x + 0.1, y + 1.0), 0.0, tol);
+                d.add(m, dv(x + 1.0, y + 0.05), dv(x + 1.1, y + 1.05), dv(x + 0.1, y + 1.0), 0.0, tol);
+            }
+    };
+    for (const double tol : {0.0, 0.05}) {
+        LatticeDrape fresh(kBumpy, kOx, kOy, tol);
+        RoadRibbonTile reference;
+        work(fresh, reference, 300.2, 100.3, tol);
+        REQUIRE(reference.vertices.size() > 1000);
+        LatticeDrape busy(kBumpy, kOx, kOy, tol);
+        RoadRibbonTile other, again;
+        work(busy, other, 520.4, 140.9, tol); // different place, different polygons in the scratch
+        busy.add(other, dv(600.2, 100.1), dv(660.7, 103.3), dv(612.9, 190.4), 0.0, tol); // one big triangle: many slabs and cells
+        work(busy, again, 300.2, 100.3, tol);
+        REQUIRE(again.vertices.size() == reference.vertices.size());
+        CHECK(again.indices == reference.indices);
+        CHECK(std::memcmp(again.vertices.data(), reference.vertices.data(), again.vertices.size() * sizeof(g2m::world::RoadRibbonVertex)) == 0);
+        // every vertex once: same place and attributes never appear twice
+        std::set<std::tuple<long long, long long, float, float, float, float>> seen;
+        for (const auto& v : reference.vertices)
+            CHECK(seen.emplace(std::llround(v.x * 1e4), std::llround(v.y * 1e4), v.lanes, v.forward, v.flags, v.verge).second);
     }
 }

@@ -103,7 +103,49 @@ private:
             return static_cast<std::size_t>(h);
         }
     };
-    std::unordered_map<SharedKey, std::int32_t, SharedHash> shared_;
+    // Vertex sharing table: an open-addressing map (linear probing, power-of-two capacity, never erased) - an unordered_map
+    // cost one heap node per vertex. Only find / insert-if-absent are used, so the order of nothing depends on it.
+    class SharedMap {
+    public:
+        const std::int32_t* find(const SharedKey& k) const {
+            if (slots_.empty()) return nullptr;
+            for (std::size_t i = SharedHash{}(k) & (slots_.size() - 1);; i = (i + 1) & (slots_.size() - 1)) {
+                if (slots_[i].value < 0) return nullptr;
+                if (slots_[i].key == k) return &slots_[i].value;
+            }
+        }
+        void insert(const SharedKey& k, std::int32_t value) { // `k` is absent
+            if ((count_ + 1) * 2 > slots_.size()) grow();
+            place(k, value);
+            ++count_;
+        }
+    private:
+        struct Slot {
+            SharedKey key{};
+            std::int32_t value = -1; // -1: empty
+        };
+        void place(const SharedKey& k, std::int32_t value) {
+            std::size_t i = SharedHash{}(k) & (slots_.size() - 1);
+            while (slots_[i].value >= 0) i = (i + 1) & (slots_.size() - 1);
+            slots_[i] = {k, value};
+        }
+        void grow() {
+            std::vector<Slot> old(slots_.empty() ? 1024 : slots_.size() * 2);
+            old.swap(slots_);
+            for (const Slot& s : old) if (s.value >= 0) place(s.key, s.value);
+        }
+        std::vector<Slot> slots_;
+        std::size_t count_ = 0;
+    };
+    SharedMap shared_;
+    // cut_emit scratch (see lattice_drape.cpp): polygons stored back to back, reused across calls.
+    struct Span {
+        std::size_t off, n;
+        std::int64_t c, r;
+    };
+    std::vector<DrapeVertex> slab_pts_, cell_pts_, rest_, low_, high_, sw_, ne_;
+    std::vector<Span> slab_spans_, cell_spans_;
+    std::vector<std::int32_t> ids_;
     std::vector<double> scratch_t_;
     DrapeStats stats_;
 };

@@ -121,13 +121,12 @@ std::int32_t LatticeDrape::vertex_for(RoadRibbonTile& mesh, const DrapeVertex& v
                         static_cast<std::int32_t>(std::lround(v.a[4])), static_cast<std::int32_t>(std::lround(v.a[5])),
                         static_cast<std::int32_t>(std::lround(v.a[6])), static_cast<std::int32_t>(std::lround(v.a[7])),
                         static_cast<std::int32_t>(std::lround(raise * kQuant))};
-    const auto it = shared_.find(key);
-    if (it != shared_.end()) return it->second;
+    if (const std::int32_t* hit = shared_.find(key)) return *hit;
     const auto index = static_cast<std::int32_t>(mesh.vertices.size());
     mesh.vertices.push_back({static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(z), static_cast<float>(v.a[0]),
                              static_cast<float>(v.a[1]), static_cast<float>(v.a[2]), static_cast<float>(v.a[3]), static_cast<float>(v.a[4]),
                              static_cast<float>(v.a[5]), static_cast<float>(v.a[6]), static_cast<float>(v.a[7])});
-    shared_.emplace(key, index);
+    shared_.insert(key, index);
     return index;
 }
 
@@ -163,50 +162,56 @@ bool LatticeDrape::straight_edge(double px, double py, double pz, double qx, dou
 // from the terrain plane of its piece (plain drape: the straight-edge override; ramp: the max rule).
 template <class ZFn>
 void LatticeDrape::cut_emit(RoadRibbonTile& mesh, const DrapeVertex& a, const DrapeVertex& b, const DrapeVertex& c, double raise, ZFn&& zfn) {
+    // All working polygons live in member scratch (reused across calls, no per-call allocation once warm): the slab and cell
+    // polygons are stored back to back in two point arenas, `rest_`/`low_`/`high_` are the polygons being split. The order of
+    // every cut, piece and vertex is the one of the plain version (copying each polygon into its own vector), so the output
+    // is byte-identical; test_lattice_drape_reference.cpp cross-checks against the per-point reference.
     const auto col0 = static_cast<std::int64_t>(std::floor(std::min({a.x, b.x, c.x}) - 0.5)), col1 = static_cast<std::int64_t>(std::floor(std::max({a.x, b.x, c.x}) - 0.5));
     // Cut. Pieces by the vertical lines x = k + 0.5, then by the horizontal ones, then by the diagonal of each cell.
-    Poly tri{a, b, c};
-    struct Cell {
-        Poly poly;
-        std::int64_t c, r;
+    slab_pts_.clear();
+    slab_spans_.clear();
+    cell_pts_.clear();
+    cell_spans_.clear();
+    const auto keep = [](std::vector<DrapeVertex>& pts, std::vector<Span>& spans, const Poly& poly, std::int64_t cc, std::int64_t rr) {
+        spans.push_back({pts.size(), poly.size(), cc, rr});
+        pts.insert(pts.end(), poly.begin(), poly.end());
     };
-    std::vector<Cell> slabs;
     {
-        Poly rest = std::move(tri), low, high;
+        const DrapeVertex tri[3] = {a, b, c};
+        rest_.assign(tri, tri + 3);
         for (std::int64_t k = col0; k < col1; ++k) {
             const double v = static_cast<double>(k) + 1.5;
-            split(rest, [&](const DrapeVertex& p) { return p.x - v; }, 0, v, low, high);
-            if (usable(low)) slabs.push_back({low, k, 0});
-            rest = high;
+            split(rest_, [&](const DrapeVertex& p) { return p.x - v; }, 0, v, low_, high_);
+            if (usable(low_)) keep(slab_pts_, slab_spans_, low_, k, 0);
+            std::swap(rest_, high_);
         }
-        if (usable(rest)) slabs.push_back({std::move(rest), col1, 0});
+        if (usable(rest_)) keep(slab_pts_, slab_spans_, rest_, col1, 0);
     }
-    std::vector<Cell> cells;
-    for (auto& slab : slabs) {
+    for (const Span& slab : slab_spans_) {
+        rest_.assign(slab_pts_.begin() + static_cast<std::ptrdiff_t>(slab.off), slab_pts_.begin() + static_cast<std::ptrdiff_t>(slab.off + slab.n));
         double lo = 1e300, hi = -1e300;
-        for (const auto& p : slab.poly) {
+        for (const auto& p : rest_) {
             lo = std::min(lo, p.y);
             hi = std::max(hi, p.y);
         }
         const auto r0 = static_cast<std::int64_t>(std::floor(lo - 0.5)), r1 = static_cast<std::int64_t>(std::floor(hi - 0.5));
-        Poly rest = std::move(slab.poly), low, high;
         for (std::int64_t k = r0; k < r1; ++k) {
             const double v = static_cast<double>(k) + 1.5;
-            split(rest, [&](const DrapeVertex& p) { return p.y - v; }, 1, v, low, high);
-            if (usable(low)) cells.push_back({low, slab.c, k});
-            rest = high;
+            split(rest_, [&](const DrapeVertex& p) { return p.y - v; }, 1, v, low_, high_);
+            if (usable(low_)) keep(cell_pts_, cell_spans_, low_, slab.c, k);
+            std::swap(rest_, high_);
         }
-        if (usable(rest)) cells.push_back({std::move(rest), slab.c, r1});
+        if (usable(rest_)) keep(cell_pts_, cell_spans_, rest_, slab.c, r1);
     }
     // Each piece lies in one terrain triangle: its vertices' heights are that triangle's plane. Terrain height at a vertex
     // on a straight edge is the edge's own line instead - what the neighbour across that edge draws (no crack, however it
     // cuts its side).
-    for (auto& cell : cells) {
+    for (const Span& cell : cell_spans_) {
+        rest_.assign(cell_pts_.begin() + static_cast<std::ptrdiff_t>(cell.off), cell_pts_.begin() + static_cast<std::ptrdiff_t>(cell.off + cell.n));
         const double diag = static_cast<double>(cell.c + cell.r) + 2.0;
-        Poly sw, ne;
-        split(cell.poly, [&](const DrapeVertex& p) { return p.x + p.y - diag; }, -1, 0, sw, ne);
+        split(rest_, [&](const DrapeVertex& p) { return p.x + p.y - diag; }, -1, 0, sw_, ne_);
         for (int side = 0; side < 2; ++side) {
-            const Poly& poly = side == 0 ? sw : ne;
+            const Poly& poly = side == 0 ? sw_ : ne_;
             if (!usable(poly)) continue;
             const std::int64_t cc = cell.c, rr = cell.r;
             const auto h10 = node(cc + 1, rr), h01 = node(cc, rr + 1);
@@ -217,20 +222,19 @@ void LatticeDrape::cut_emit(RoadRibbonTile& mesh, const DrapeVertex& a, const Dr
                 ++stats_.dropped;
                 continue;
             }
-            std::vector<std::int32_t> ids;
-            ids.reserve(poly.size());
+            ids_.clear();
             for (const auto& p : poly) {
                 const double tx = p.x - (static_cast<double>(cc) + 0.5), ty = p.y - (static_cast<double>(rr) + 0.5);
                 double z = side == 0 ? *h00 + tx * (*h10 - *h00) + ty * (*h01 - *h00)
                                      : *h11 + (1.0 - tx) * (*h01 - *h11) + (1.0 - ty) * (*h10 - *h11);
                 z = zfn(p, z);
                 const auto id = vertex_for(mesh, p, z + raise, raise);
-                if (ids.empty() || ids.back() != id) ids.push_back(id);
+                if (ids_.empty() || ids_.back() != id) ids_.push_back(id);
             }
-            while (ids.size() > 1 && ids.front() == ids.back()) ids.pop_back();
-            for (std::size_t i = 1; i + 1 < ids.size(); ++i) {
-                if (ids[0] == ids[i] || ids[i] == ids[i + 1] || ids[0] == ids[i + 1]) continue;
-                mesh.indices.insert(mesh.indices.end(), {ids[0], ids[i], ids[i + 1]});
+            while (ids_.size() > 1 && ids_.front() == ids_.back()) ids_.pop_back();
+            for (std::size_t i = 1; i + 1 < ids_.size(); ++i) {
+                if (ids_[0] == ids_[i] || ids_[i] == ids_[i + 1] || ids_[0] == ids_[i + 1]) continue;
+                mesh.indices.insert(mesh.indices.end(), {ids_[0], ids_[i], ids_[i + 1]});
                 ++stats_.pieces;
             }
         }
