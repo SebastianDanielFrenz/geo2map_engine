@@ -284,6 +284,41 @@ TEST_CASE("Ribbon LOD: coarser junction cells keep the patch watertight and with
     }
 }
 
+// Per-patch scratch reuse (item 7): the junction patches of one call share the cell vectors and the vertex table, so a patch built after
+// others must equal the same patch built alone. Recorded sabotages (2026-12-06):
+//   S1 road_ribbons.cpp PatchVertices::clear(): no-op                          -> "junction patches built together equal ..." (a later patch finds an earlier patch's vertex index)
+//   S2 road_ribbons.cpp cell_body: do not clear sc.edged before filling it     -> same test at step 2 (stale nodes in a coarse cell)
+TEST_CASE("Ribbon LOD: junction patches built together equal the same patches built alone", "[world][road_ribbons][ribbon_lod]") {
+    auto tile = g2m_test::junction_scene_tile();
+    REQUIRE(static_cast<bool>(tile));
+    REQUIRE(tile->junctions.size() >= 2);
+    const auto& key = g2m_test::kJunctionSceneTile;
+    const auto plane = [](double e, double n) -> std::optional<double> { return exact_height(e, n) + 0.03 * (e - 466000.0) - 0.02 * (n - 5421000.0); };
+    const g2m::world::RoadRibbonGround ground(plane);
+    const auto t = table();
+    for (int step = 0; step <= 2; ++step) {
+        INFO("step " << step);
+        RoadRibbonOptions o;
+        g2m::world::apply_ribbon_lod(o, t, step);
+        RoadRibbonTile together, alone;
+        auto doubled = *tile; doubled.junctions.clear(); // each junction twice in a row: the second patch has the same vertex keys as the first
+        for (const auto& j : tile->junctions) { doubled.junctions.push_back(j); doubled.junctions.push_back(j); }
+        g2m::world::add_junction_surfaces(together, doubled, key, ground, 0.0, o);
+        for (std::size_t i = 0; i < doubled.junctions.size(); ++i) {
+            auto one = *tile;
+            one.junctions = {doubled.junctions[i]};
+            RoadRibbonTile part;
+            g2m::world::add_junction_surfaces(part, one, key, ground, 0.0, o);
+            const auto base = static_cast<std::int32_t>(alone.vertices.size());
+            alone.vertices.insert(alone.vertices.end(), part.vertices.begin(), part.vertices.end());
+            for (const auto idx : part.indices) alone.indices.push_back(idx + base);
+        }
+        REQUIRE_FALSE(together.indices.empty());
+        CHECK(same_bytes(together, alone));
+    }
+}
+
+
 TEST_CASE("Ribbon LOD: the table loader rejects what it should and applies a table", "[world][road_ribbons][ribbon_lod][io]") {
     const std::string ok = R"({"format":"g2m.ribbon_lod/1","lod_drape_tolerance_mm":[20,50],"seam_band_mm":2000})";
     const auto t = load(ok);
