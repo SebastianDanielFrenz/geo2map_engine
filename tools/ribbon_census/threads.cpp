@@ -175,7 +175,7 @@ Run run_n(TerrainService& svc, const geo::UtmZone& zone, const RibbonLodTable& t
     std::vector<std::thread> workers;
     for (int w = 0; w < n; ++w)
         workers.emplace_back([&, w] {
-            if (sink_on) set_thread_stage_sink(&sinks[static_cast<std::size_t>(w)]);
+            if (sink_on) { set_thread_stage_sink(&sinks[static_cast<std::size_t>(w)]); g2m::detail::t_alloc_counter = &t_allocs; }
             LocalHeights local{svc, {}};
             const L0TileLookupFn lookup = [&](const TileKey& k) { return share_heights ? shared.get_shared(k) : local.get(k); };
             const RoadRibbonGround ground = [&](double e, double nn) { return sample_height_bilinear(lookup, zone, 0, 0, e, nn); };
@@ -213,7 +213,7 @@ Run run_n(TerrainService& svc, const geo::UtmZone& zone, const RibbonLodTable& t
             for (const auto& e : s.entries())
                 for (std::uint64_t c = 0; c < 1; ++c) {
                     // add once with the summed ns, then fix the call count by re-adding zero-ns calls
-                    merged.add(e.name.c_str(), e.ns);
+                    merged.add(e.name.c_str(), e.ns, e.allocs);
                     for (std::uint64_t k = 1; k < e.calls; ++k) merged.add(e.name.c_str(), 0);
                 }
         run.stages = merged.entries();
@@ -264,7 +264,7 @@ int run_threads(TerrainService& svc, const geo::UtmZone& zone, const std::vector
         LocalHeights local{svc, {}};
         const L0TileLookupFn lookup = [&](const TileKey& k) { return local.get(k); };
         const RoadRibbonGround ground = [&](double e, double nn) { return sample_height_bilinear(lookup, zone, 0, 0, e, nn); };
-        for (auto& j : jobs) j.ref_hash = hash_mesh(build_road_ribbons(*j.geom, j.key, ground, 0.0, {}, opt));
+        for (auto& j : jobs) { j.ref_hash = hash_mesh(build_road_ribbons(*j.geom, j.key, ground, 0.0, {}, opt)); std::printf("REFHASH step %d %d,%d %016llx\n", step, static_cast<int>(j.key.x), static_cast<int>(j.key.y), static_cast<unsigned long long>(j.ref_hash)); }
     }
     double base_total = 0, base_mean = 0;
     std::map<int, Run> sink_runs;
@@ -299,6 +299,17 @@ int run_threads(TerrainService& svc, const geo::UtmZone& zone, const std::vector
             double ms = 0;
             for (const auto& e : all) if (e.name == name) ms = static_cast<double>(StageSink::exclusive_ns(all, e)) / 1e6;
             std::printf(" %10.2f", ms / static_cast<double>(jobs.size()));
+        }
+        std::printf("\n");
+    }
+    std::printf("allocations per tile by stage (exclusive; drape.* inclusive of their callers):\n");
+    for (const auto& [name, _] : names) {
+        std::printf("   %-30s", name.c_str());
+        for (const int n : thread_counts) {
+            const auto& all = sink_runs[n].stages;
+            double a = 0;
+            for (const auto& e : all) if (e.name == name) a = static_cast<double>(StageSink::exclusive_allocs(all, e));
+            std::printf(" %10.0f", a / static_cast<double>(jobs.size()));
         }
         std::printf("\n");
     }

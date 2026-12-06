@@ -26,16 +26,18 @@ public:
         std::string name;
         std::uint64_t calls = 0;
         std::uint64_t ns = 0; // inclusive
+        std::uint64_t allocs = 0; // inclusive operator-new count (only when a thread installed t_alloc_counter)
     };
-    void add(const char* name, std::uint64_t ns) {
+    void add(const char* name, std::uint64_t ns, std::uint64_t allocs = 0) {
         std::lock_guard lock(mu_);
         for (Entry& e : entries_)
             if (e.name == name) {
                 ++e.calls;
                 e.ns += ns;
+                e.allocs += allocs;
                 return;
             }
-        entries_.push_back(Entry{name, 1, ns});
+        entries_.push_back(Entry{name, 1, ns, allocs});
     }
     std::vector<Entry> entries() const {
         std::lock_guard lock(mu_);
@@ -46,6 +48,14 @@ public:
         entries_.clear();
     }
     // Inclusive ns of `name` minus the inclusive ns of its direct children ("name.x" with no further dot).
+    static std::uint64_t exclusive_allocs(const std::vector<Entry>& all, const Entry& e) {
+        std::uint64_t children = 0;
+        const std::string prefix = e.name + ".";
+        for (const Entry& c : all)
+            if (c.name.size() > prefix.size() && c.name.compare(0, prefix.size(), prefix) == 0 && c.name.find('.', prefix.size()) == std::string::npos)
+                children += c.allocs;
+        return e.allocs > children ? e.allocs - children : 0;
+    }
     static std::uint64_t exclusive_ns(const std::vector<Entry>& all, const Entry& e) {
         std::uint64_t children = 0;
         const std::string prefix = e.name + ".";
@@ -64,6 +74,7 @@ private:
 namespace detail {
 inline std::atomic<StageSink*> g_stage_sink{nullptr};
 inline thread_local StageSink* t_stage_sink = nullptr;   // per-thread override (set_thread_stage_sink): wins over the process-wide sink
+inline thread_local const std::uint64_t* t_alloc_counter = nullptr; // census only: a running operator-new count of this thread; stages then record their allocations
 }
 
 // Installs (or, with nullptr, removes) the process-wide sink. Not reference counted; one measurement at a time.
@@ -77,12 +88,16 @@ class StageTimer {
 public:
     explicit StageTimer(const char* name) noexcept
         : sink_(detail::t_stage_sink ? detail::t_stage_sink : detail::g_stage_sink.load(std::memory_order_relaxed)), name_(name) {
-        if (sink_) start_ = std::chrono::steady_clock::now();
+        if (sink_) {
+            start_ = std::chrono::steady_clock::now();
+            if (detail::t_alloc_counter) start_allocs_ = *detail::t_alloc_counter;
+        }
     }
     ~StageTimer() {
         if (sink_)
             sink_->add(name_, static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count()));
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count()),
+                detail::t_alloc_counter ? *detail::t_alloc_counter - start_allocs_ : 0);
     }
     StageTimer(const StageTimer&) = delete;
     StageTimer& operator=(const StageTimer&) = delete;
@@ -91,6 +106,7 @@ private:
     StageSink* sink_;
     const char* name_;
     std::chrono::steady_clock::time_point start_{};
+    std::uint64_t start_allocs_ = 0;
 };
 
 } // namespace g2m
