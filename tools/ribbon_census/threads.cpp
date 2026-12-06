@@ -16,6 +16,7 @@
 #include "g2m/layer/stage_timer.h"
 #include "g2m/world/height_sampler.h"
 #include "g2m/world/ribbon_lod.h"
+#include "g2m/world/road_paint.h"
 #include "g2m/world/road_ribbons.h"
 #include "g2m/world/terrain_service.h"
 #include "g2m/world/ticket.h"
@@ -144,6 +145,10 @@ std::uint64_t hash_mesh(const RoadRibbonTile& m) {
     return h;
 }
 
+// G2M_CENSUS_PAINT=1: the timed/counted/hashed work is build_road_paint on the (untimed) ribbon tile instead of the ribbon build.
+bool paint_mode() { static const bool on = GetEnvironmentVariableA("G2M_CENSUS_PAINT", nullptr, 0) > 0; return on; }
+std::uint64_t paint_hash(const RoadRibbonTile& ribbon) { return hash_mesh(g2m::world::build_road_paint(ribbon).mesh); }
+
 struct Job {
     TileKey key;
     std::shared_ptr<const RoadGeomTile> geom;
@@ -184,12 +189,14 @@ Run run_n(TerrainService& svc, const geo::UtmZone& zone, const RibbonLodTable& t
             for (;;) {
                 const std::size_t i = next.fetch_add(1);
                 if (i >= jobs.size()) break;
+                RoadRibbonTile base_tile;
+                if (paint_mode()) base_tile = build_road_ribbons(*jobs[i].geom, jobs[i].key, ground, 0.0, {}, opt);
                 t_allocs = 0;
                 t_alloc_bytes = 0;
                 g_count_allocs.store(true, std::memory_order_relaxed);
                 const std::uint64_t c0 = thread_cycles();
                 const auto t0 = Clock::now();
-                const RoadRibbonTile tile = build_road_ribbons(*jobs[i].geom, jobs[i].key, ground, 0.0, {}, opt);
+                const RoadRibbonTile tile = paint_mode() ? g2m::world::build_road_paint(base_tile).mesh : build_road_ribbons(*jobs[i].geom, jobs[i].key, ground, 0.0, {}, opt);
                 const auto t1 = Clock::now();
                 const std::uint64_t c1 = thread_cycles();
                 g_count_allocs.store(false, std::memory_order_relaxed);
@@ -264,7 +271,7 @@ int run_threads(TerrainService& svc, const geo::UtmZone& zone, const std::vector
         LocalHeights local{svc, {}};
         const L0TileLookupFn lookup = [&](const TileKey& k) { return local.get(k); };
         const RoadRibbonGround ground = [&](double e, double nn) { return sample_height_bilinear(lookup, zone, 0, 0, e, nn); };
-        for (auto& j : jobs) { j.ref_hash = hash_mesh(build_road_ribbons(*j.geom, j.key, ground, 0.0, {}, opt)); std::printf("REFHASH step %d %d,%d %016llx\n", step, static_cast<int>(j.key.x), static_cast<int>(j.key.y), static_cast<unsigned long long>(j.ref_hash)); }
+        for (auto& j : jobs) { j.ref_hash = paint_mode() ? paint_hash(build_road_ribbons(*j.geom, j.key, ground, 0.0, {}, opt)) : hash_mesh(build_road_ribbons(*j.geom, j.key, ground, 0.0, {}, opt)); std::printf("REFHASH step %d %d,%d %016llx\n", step, static_cast<int>(j.key.x), static_cast<int>(j.key.y), static_cast<unsigned long long>(j.ref_hash)); }
     }
     double base_total = 0, base_mean = 0;
     std::map<int, Run> sink_runs;
