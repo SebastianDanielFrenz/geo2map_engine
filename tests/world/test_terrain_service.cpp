@@ -145,7 +145,7 @@ struct World {
                     // A 300 m x 100 m farmland block at (200..500, 200..300) cut in two by a track at E 350.
                     const std::pair<double, double> corners[] = {{200, 200}, {500, 200}, {500, 300}, {200, 300}};
                     std::vector<std::int64_t> ring;
-                    std::int64_t id = 9000;
+                    std::int64_t id = 90000;   // node ids 90001+: clear of every tile base range (1000..9000) and the rail nodes (50000..)
                     for (const auto& [ce, cn] : corners) {
                         const auto p = utm.reverse(kZone, ce, cn);
                         builder.add_node(++id, static_cast<std::int32_t>(std::llround(p.lat * 1e7)), static_cast<std::int32_t>(std::llround(p.lon * 1e7)));
