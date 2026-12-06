@@ -9,6 +9,7 @@
 #include "g2m/layer/road_cross_section.h"
 #include "g2m/layer/road_furniture.h"
 #include "g2m/layer/road_tier.h"
+#include "g2m/layer/stage_timer.h"
 #include <algorithm>
 #include <charconv>
 #include <stdexcept>
@@ -454,7 +455,11 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
  mesh.drape_node_reads+=static_cast<std::uint32_t>(drape.stats().node_reads);
 }
 RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::TileKey& key,const RoadRibbonGround& caller_ground,double lift,const RoadSeparation& separation,const RoadRibbonOptions& options) {
+ const StageTimer stage_total("ribbons");   // opt-in stage timers (stage_timer.h): flat children of "ribbons", one at a time
+ std::optional<StageTimer> stage;stage.emplace("ribbons.decks");
+ const auto at=[&stage](const char* name){stage.reset();stage.emplace(name);};
  RoadRibbonTile mesh;mesh.key=key;const auto decks=build_road_decks(geometry,separation);
+ at("ribbons.setup");
  // Lattice drape (vault G2M-025): point heights come from the terrain triangle surface, ground-drawn ribbon triangles are
  // cut on its lattice lines and diagonals (detail::LatticeDrape). PointSampled: the caller's function at every vertex.
  const bool lattice=options.drape==RibbonDrape::Lattice;
@@ -507,6 +512,7 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
   }
   for(int j=0;j<across;++j){const auto a=first+j,b=a+across+1;mesh.indices.insert(mesh.indices.end(),{a,b,a+1,a+1,b,b+1});}
  };
+ at("ribbons.junction_analysis");
  // ---- junction analysis: through roads, side roads, lines (owner tile only: geometry.junctions) ----
  struct LineKey { std::size_t entry;bool forward; auto operator<=>(const LineKey&) const = default; };
  std::set<LineKey> lined;                               // approaches that already carry a stop or give-way line
@@ -658,6 +664,7 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
    give_ways.push_back({a.entry,station,a.in_from,a.in_to});(void)entry;
   }
  }
+ at("ribbons.trims_merge_analysis");
  // Trims of the junctions this tile owns, per (way, stretch start_ref, at_end): lane markings end at the trim line.
  std::map<std::tuple<std::int64_t,std::uint32_t,bool>,double> trims;
  for(const auto& j:geometry.junctions)if(j.decline==g2m::JunctionDecline::None)
@@ -705,6 +712,7 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
    merge_nodes[{way->node_ids[ref],join.neighbour_way_id}]=zone;ramp_ends[{entry.way_id,entry.stretch.start_ref,at_end}]=zone;
   }
  }
+ at("ribbons.entries");
  for(const auto& entry:geometry.entries) {
   if(!entry.profile)continue;const auto& p=*entry.profile;
   const auto* way_ptr=find_way(geometry,entry.way_id);if(!way_ptr)continue;const auto& w=*way_ptr;
@@ -901,6 +909,7 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
   if(one)arrows(tag(w,"turn:lanes"),direction=="-1"?-1:1,0,lanes);
   else {arrows(tag(w,"turn:lanes:forward"),1,0,forward);arrows(tag(w,"turn:lanes:backward"),-1,forward,lanes-forward);}
  }
+ at("ribbons.junction_verge");
  // The gravel verge around each junction this tile owns: the ribbons' verge strips end at the trim lines, so it follows
  // the road bed ring instead (kerb returns included) and stays open across each approach's mouth.
  for(const auto& j:geometry.junctions) {
@@ -952,7 +961,9 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
    mesh.indices.insert(mesh.indices.end(),{first,first+2,first+1,first+1,first+2,first+3});
   }
  }
+ at("ribbons.junction_surfaces");
  add_junction_surfaces(mesh,geometry,key,caller_ground,lift,options);
+ at("ribbons.overlays");
  // ---- markings over the junction patches ----
  constexpr double kOverlayLiftM=kJunctionLiftM+.003,kLineLiftM=kJunctionLiftM+.004;
  // The through road's lane, centre and edge lines continue across the junction along a cubic between the two trim
@@ -1179,6 +1190,7 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
   const double lo=std::min(t0,t1),hi=std::max(t0,t1);
   for(double t=lo;t<hi-.05;t+=.75)paint_rect(entry,station-depth/2,station+depth/2,t,std::min(t+.5,hi),kLineLiftM);
  };
+ at("ribbons.stop_lines_crossings");
  for(const auto& g:give_ways){const auto& entry=geometry.entries[g.entry];if(in_tile(entry,g.station))give_way_line(entry,g.station,.5,g.t0,g.t1);}
  // A stop line whose centre falls on a placed crossing (a signal's line derived on a short link piece between two
  // junctions lands in the Furt of the crossing that already stops the traffic): the crossing's own line is the one
@@ -1219,6 +1231,7 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
   if(pattern==g2m::CrossingPattern::Dashes)
    for(double s:{s0,s1-.12})for(double t=lo;t<hi-.05;t+=.7)paint_rect(entry,s,s+.12,t,std::min(t+.5,hi),kLineLiftM);
  }
+ stage.reset();
  {const auto& st=drape.stats();mesh.drape_in+=static_cast<std::uint32_t>(st.triangles_in);mesh.drape_out+=static_cast<std::uint32_t>(st.pieces);mesh.drape_uncut+=static_cast<std::uint32_t>(st.uncut);
   mesh.drape_dropped+=static_cast<std::uint32_t>(st.dropped);mesh.drape_node_reads+=static_cast<std::uint32_t>(st.node_reads);}
  return mesh;

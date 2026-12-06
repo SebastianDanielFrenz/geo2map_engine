@@ -63,14 +63,20 @@ private:
 
 namespace detail {
 inline std::atomic<StageSink*> g_stage_sink{nullptr};
+inline thread_local StageSink* t_stage_sink = nullptr;   // per-thread override (set_thread_stage_sink): wins over the process-wide sink
 }
 
 // Installs (or, with nullptr, removes) the process-wide sink. Not reference counted; one measurement at a time.
 inline void set_stage_sink(StageSink* sink) noexcept { detail::g_stage_sink.store(sink, std::memory_order_release); }
 
+// Installs (or removes) a sink for THIS thread only; while set it is used instead of the process-wide one. For measurements
+// with several derivations in flight (one sink per worker thread, merged afterwards).
+inline void set_thread_stage_sink(StageSink* sink) noexcept { detail::t_stage_sink = sink; }
+
 class StageTimer {
 public:
-    explicit StageTimer(const char* name) noexcept : sink_(detail::g_stage_sink.load(std::memory_order_relaxed)), name_(name) {
+    explicit StageTimer(const char* name) noexcept
+        : sink_(detail::t_stage_sink ? detail::t_stage_sink : detail::g_stage_sink.load(std::memory_order_relaxed)), name_(name) {
         if (sink_) start_ = std::chrono::steady_clock::now();
     }
     ~StageTimer() {

@@ -1,3 +1,4 @@
+#include "g2m/layer/stage_timer.h"
 #include "g2m/layer/road_geom_tile.h"
 #include "g2m/core/cancel.h"
 #include "g2m/layer/stage_timer.h"
@@ -740,6 +741,7 @@ Result<TileBody> encode_road_geom(const RoadGeomTile& tile) {
     return body;
 }
 Result<RoadGeomTile> decode_road_geom(const TileBody& body) {
+    const StageTimer decode_timer("road_geom.decode");
     if ((body.encoding != kRoadGeomEncodingLaneSurfaces && body.encoding != kRoadGeomEncoding && body.encoding != kRoadGeomEncodingUnderpass && body.encoding != kRoadGeomEncodingTunnels &&
          body.encoding != kRoadGeomEncodingJunctions && body.encoding != kRoadGeomEncodingPrevious && body.encoding != kRoadGeomEncodingLegacy) ||
         body.encoding_version != 1)
