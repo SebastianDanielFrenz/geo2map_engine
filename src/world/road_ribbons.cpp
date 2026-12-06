@@ -98,16 +98,64 @@ std::vector<std::array<P2,3>> triangulate(std::vector<P2> ring) {
  if(ring.size()==3&&cross(ring[0],ring[1],ring[2])>0)out.push_back({ring[0],ring[1],ring[2]});
  return out;
 }
-// Convex polygon clipped to x >= v (keep = +1) or x <= v (keep = -1) on axis 0 (x) or 1 (y).
-std::vector<P2> clip(const std::vector<P2>& poly,int axis,double v,int keep) {
- std::vector<P2> out;const auto d=[&](P2 p){return keep*((axis?p.y:p.x)-v);};
+// Convex polygon clipped to x >= v (keep = +1) or x <= v (keep = -1) on axis 0 (x) or 1 (y), into `out` (cleared first; must not alias `poly`).
+void clip_into(const std::vector<P2>& poly,int axis,double v,int keep,std::vector<P2>& out) {
+ out.clear();const auto d=[&](P2 p){return keep*((axis?p.y:p.x)-v);};
  for(std::size_t i=0;i<poly.size();++i) {
   const P2 a=poly[i],b=poly[(i+1)%poly.size()];const double da=d(a),db=d(b);
   if(da>=0)out.push_back(a);
   if((da<0)!=(db<0)){const double t=da/(da-db);P2 q{a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t};if(axis)q.y=v;else q.x=v;out.push_back(q);}
  }
- return out;
 }
+// Open-addressing vertex table of one junction patch (key: 0.1 mm x, y and arm; lookup and insert only, so no emission order
+// depends on it). clear() is O(1) (generation stamp); the storage is reused across patches.
+class PatchVertices {
+public:
+ void clear() {
+  if(++gen_==0){for(auto& s:slots_)s.gen=0;gen_=1;}
+  count_=0;
+ }
+ const std::int32_t* find(std::int64_t x,std::int64_t y,int arm) const {
+  if(slots_.empty())return nullptr;
+  const std::size_t mask=slots_.size()-1;
+  for(std::size_t i=hash(x,y,arm)&mask;;i=(i+1)&mask) {
+   const Slot& s=slots_[i];
+   if(s.gen!=gen_)return nullptr;
+   if(s.x==x&&s.y==y&&s.arm==arm)return &s.index;
+  }
+ }
+ void insert(std::int64_t x,std::int64_t y,int arm,std::int32_t index) {
+  if((count_+1)*2>slots_.size())grow();
+  place(Slot{x,y,arm,index,gen_});++count_;
+ }
+private:
+ struct Slot{std::int64_t x=0,y=0;int arm=0;std::int32_t index=0;std::uint32_t gen=0;};
+ static std::size_t hash(std::int64_t x,std::int64_t y,int arm) {
+  std::uint64_t h=static_cast<std::uint64_t>(x)*0x9E3779B97F4A7C15ull;
+  h^=static_cast<std::uint64_t>(y)+0x7F4A7C159E3779B9ull+(h<<6)+(h>>2);
+  h^=static_cast<std::uint64_t>(static_cast<std::int64_t>(arm)+2)*0xC2B2AE3D27D4EB4Full;
+  h^=h>>29;h*=0xBF58476D1CE4E5B9ull;h^=h>>32;
+  return static_cast<std::size_t>(h);
+ }
+ void place(const Slot& v) {
+  const std::size_t mask=slots_.size()-1;std::size_t i=hash(v.x,v.y,v.arm)&mask;
+  while(slots_[i].gen==gen_)i=(i+1)&mask;
+  slots_[i]=v;
+ }
+ void grow() {
+  std::vector<Slot> old;old.swap(slots_);
+  slots_.assign(old.empty()?256:old.size()*2,Slot{});
+  for(const Slot& s:old)if(s.gen==gen_)place(s);
+ }
+ std::vector<Slot> slots_;std::uint32_t gen_=0;std::size_t count_=0;
+};
+// Per-patch scratch of add_junction_surfaces: every vector keeps its capacity from cell to cell and patch to patch.
+struct JScratch {
+ PatchVertices vertices;
+ std::vector<std::int32_t> ring_ids,ids;
+ std::vector<P2> edged,sw,ne,in,out,near_a,near_b,near_i,near_j,tri,tmp,tmp2,strip,whole,fstrip,piece;
+ std::vector<double> f,d,e,h;
+};
 }
 namespace {
 // Lane layout of one paved stretch as the ribbon draws it (the fragment shader reads lanes, forward and the flags).
@@ -270,6 +318,7 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
  const double ox=static_cast<double>(key.min_easting()),oy=static_cast<double>(key.min_northing());
  constexpr double kPi=3.14159265358979323846;
  struct Arm { P2 cut,in;double half=0;int surface=0,rank=0;std::uint8_t tier=g2m::kNoRoadTier; };
+ JScratch sc;
  for(const auto& j:geometry.junctions) {
   if(j.decline!=g2m::JunctionDecline::None||(j.flags&static_cast<std::uint16_t>(g2m::JunctionFlags::OnStructure)))continue;
   // The road bed ring: carriageway plus shoulders, the band the ribbons draw as asphalt (the paved ring adds sidewalks).
@@ -377,14 +426,14 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
   std::uint8_t patch_tier=g2m::kNoRoadTier;for(const auto& arm:arms)patch_tier=more_important(patch_tier,arm.tier);
   const TierScope tier_scope(mesh,patch_tier);
   const auto first=mesh.vertices.size();const auto first_index=mesh.indices.size();bool valid=true;
-  std::map<std::tuple<std::int64_t,std::int64_t,int>,std::int32_t> shared; // vertex dedup on a 0.1 mm key per arm
+  sc.vertices.clear(); // vertex dedup on a 0.1 mm key per arm (lookup and insert only: no order depends on it)
   // A piece belongs to an arm (-1: the whole patch of a single paving): its paving, and u, v along that arm's heading in
   // metres, so a paving pattern runs the way the arm's own ribbon lays it.
   const auto vertex=[&](P2 p,int arm)->std::optional<std::int32_t>{
-   const std::tuple<std::int64_t,std::int64_t,int> k{std::llround(p.x*1e4),std::llround(p.y*1e4),arm};
-   if(auto it=shared.find(k);it!=shared.end())return it->second;
+   const std::int64_t kx=std::llround(p.x*1e4),ky=std::llround(p.y*1e4);
+   if(const std::int32_t* hit=sc.vertices.find(kx,ky,arm))return *hit;
    const auto h=ground(p.x+ox,p.y+oy);if(!h)return {};
-   const auto index=static_cast<std::int32_t>(mesh.vertices.size());shared.emplace(k,index);
+   const auto index=static_cast<std::int32_t>(mesh.vertices.size());sc.vertices.insert(kx,ky,arm,index);
    const int surface=arm>=0?arms[static_cast<std::size_t>(arm)].surface:major_arm>=0?arms[static_cast<std::size_t>(major_arm)].surface:0;
    const P2 dir=arm>=0?arms[static_cast<std::size_t>(arm)].in:major_arm>=0?arms[static_cast<std::size_t>(major_arm)].in:P2{1,0};
    const double u=dir.x*p.y-dir.y*p.x,along=dir.x*p.x+dir.y*p.y;
@@ -392,29 +441,28 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
    return index;
   };
   // A convex polygon cut where a function, given at its vertices and close to linear across it, changes sign:
-  // the part where it is <= 0, then the rest.
-  const auto split=[](const std::vector<P2>& poly,const std::vector<double>& f){
-   std::pair<std::vector<P2>,std::vector<P2>> r;
+  // the part where it is <= 0 (`low`), then the rest (`high`); both outputs are cleared first and must not alias `poly`.
+  const auto split=[](const std::vector<P2>& poly,const std::vector<double>& f,std::vector<P2>& low,std::vector<P2>& high){
+   low.clear();high.clear();
    for(std::size_t i=0;i<poly.size();++i) {
     const std::size_t k=(i+1)%poly.size();
-    (f[i]<=0?r.first:r.second).push_back(poly[i]);
-    if((f[i]<=0)!=(f[k]<=0)){const double s=f[i]/(f[i]-f[k]);const P2 q{poly[i].x+(poly[k].x-poly[i].x)*s,poly[i].y+(poly[k].y-poly[i].y)*s};r.first.push_back(q);r.second.push_back(q);}
+    (f[i]<=0?low:high).push_back(poly[i]);
+    if((f[i]<=0)!=(f[k]<=0)){const double s=f[i]/(f[i]-f[k]);const P2 q{poly[i].x+(poly[k].x-poly[i].x)*s,poly[i].y+(poly[k].y-poly[i].y)*s};low.push_back(q);high.push_back(q);}
    }
-   return r;
   };
   const auto emit=[&](const std::vector<P2>& poly,int arm,bool hub=false) {
    if(poly.size()<3||!valid)return;
    if(hub) {
     // A coarse cell with lattice nodes on its edges: fan from its centre, so every boundary edge is a side of a triangle
     // (a fan from a boundary vertex would hide the collinear nodes inside a long edge again).
-    std::vector<std::int32_t> ring_ids;P2 c{0,0};
+    auto& ring_ids=sc.ring_ids;ring_ids.clear();P2 c{0,0};
     for(const auto& p:poly){auto id=vertex(p,arm);if(!id){valid=false;return;}if(ring_ids.empty()||ring_ids.back()!=*id)ring_ids.push_back(*id);c.x+=p.x/poly.size();c.y+=p.y/poly.size();}
     if(ring_ids.size()>1&&ring_ids.front()==ring_ids.back())ring_ids.pop_back();
     const auto centre_id=vertex(c,arm);if(!centre_id){valid=false;return;}
     for(std::size_t i=0;i<ring_ids.size();++i)mesh.indices.insert(mesh.indices.end(),{*centre_id,ring_ids[i],ring_ids[(i+1)%ring_ids.size()]});
     return;
    }
-   std::vector<std::int32_t> ids;
+   auto& ids=sc.ids;ids.clear();
    for(const auto& p:poly){auto id=vertex(p,arm);if(!id){valid=false;return;}if(ids.empty()||ids.back()!=*id)ids.push_back(*id);}
    if(ids.size()>1&&ids.front()==ids.back())ids.pop_back();
    for(std::size_t i=1;i+1<ids.size();++i)mesh.indices.insert(mesh.indices.end(),{ids[0],ids[i],ids[i+1]});
@@ -424,15 +472,16 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
   sub.reset();
   // One piece of the patch: `whole` is a convex polygon inside the lattice cell at (gx, gy) - 1 m, or `flat` a coarser cell
   // that is one plane within the step's tolerance (no twist test then).
-  const auto cell_body=[&](std::vector<P2> whole,double gx,double gy,double flat_size) {
-     if(whole.size()<3)return;
+  const auto cell_body=[&](const std::vector<P2>& whole_in,double gx,double gy,double flat_size) {
+     if(whole_in.size()<3)return;
+     const std::vector<P2>* whole=&whole_in;
      if(flat_size>0) {
       // A coarse cell borders 1 m cells (or coarse ones) that have a vertex at every lattice node of the shared line. Put
       // those nodes on this cell's polygon edges that lie on its box lines, so both sides share the vertices exactly (no
       // T-junction, no crack of up to the step's tolerance); the heights are the terrain's own at the node.
-      std::vector<P2> edged;edged.reserve(whole.size()+8);
-      for(std::size_t i=0;i<whole.size();++i) {
-       const P2 a=whole[i],b=whole[(i+1)%whole.size()];edged.push_back(a);
+      auto& edged=sc.edged;edged.clear();
+      for(std::size_t i=0;i<whole_in.size();++i) {
+       const P2 a=whole_in[i],b=whole_in[(i+1)%whole_in.size()];edged.push_back(a);
        for(const int axis:{0,1}) {
         const double lo=axis?gy:gx,hi=lo+flat_size,av=axis?a.y:a.x,bv=axis?b.y:b.x;
         if(!((std::abs(av-lo)<1e-9&&std::abs(bv-lo)<1e-9)||(std::abs(av-hi)<1e-9&&std::abs(bv-hi)<1e-9)))continue;
@@ -444,41 +493,42 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
         break;
        }
       }
-      whole=std::move(edged);
+      whole=&edged;
      }
      // The terrain splits this lattice cell along its diagonal into two planes. A cell whose four corners are not coplanar
      // (twist over the tolerance) is cut there too, so the patch is the terrain surface and not a fan across both planes.
-     std::vector<std::vector<P2>> parts;
+     const std::vector<P2>* parts[2];int part_count=0;
      if(lattice&&flat_size==0) {
       sub.emplace("ribbons.junction_surfaces.height");
       const auto h00=ground(gx+ox,gy+oy),h10=ground(gx+1+ox,gy+oy),h01=ground(gx+ox,gy+1+oy),h11=ground(gx+1+ox,gy+1+oy);
       if(h00&&h10&&h01&&h11&&std::abs(*h00+*h11-*h10-*h01)>(drape.near_tile_grid(gx,gx+1,gy,gy+1)?options.drape_tolerance_m:lod_tolerance(options))) {
-       const double diag=gx+gy+1;std::vector<double> f;for(const auto& p:whole)f.push_back(p.x+p.y-diag);
-       auto [sw,ne]=split(whole,f);
-       if(sw.size()>=3)parts.push_back(std::move(sw));
-       if(ne.size()>=3)parts.push_back(std::move(ne));
+       const double diag=gx+gy+1;sc.f.clear();for(const auto& p:*whole)sc.f.push_back(p.x+p.y-diag);
+       split(*whole,sc.f,sc.sw,sc.ne);
+       if(sc.sw.size()>=3)parts[part_count++]=&sc.sw;
+       if(sc.ne.size()>=3)parts[part_count++]=&sc.ne;
       }
      }
      sub.reset();
-     if(parts.empty())parts.push_back(std::move(whole));
+     if(part_count==0)parts[part_count++]=whole;
      sub.emplace("ribbons.junction_surfaces.emit");
-     for(auto& cell:parts) {
+     for(int pi=0;pi<part_count;++pi) {
+     const std::vector<P2>& cell=*parts[pi];
      if(!mixed){emit(cell,-1,flat_size>0);continue;}
      // Split the (convex, at most 1 m) cell along the road bed edge; the distance is close to linear across it.
-     std::vector<double> d;for(const auto& p:cell)d.push_back(inside_major(p));
-     const auto [in,out]=split(cell,d);
+     sc.d.clear();for(const auto& p:cell)sc.d.push_back(inside_major(p));
+     split(cell,sc.d,sc.in,sc.out);
      if(major.size()==2&&arms[major[0]].surface!=arms[major[1]].surface) {
       const P2 a=arms[major[0]].cut,b=arms[major[1]].cut,m{(a.x+b.x)/2,(a.y+b.y)/2};
-      std::vector<double> e;for(const auto& p:in)e.push_back((p.x-m.x)*(b.x-a.x)+(p.y-m.y)*(b.y-a.y));
-      const auto [near_a,near_b]=split(in,e);emit(near_a,static_cast<int>(major[0]));emit(near_b,static_cast<int>(major[1]));
-     } else emit(in,major_arm);
-     if(out.size()<3)continue;
+      sc.e.clear();for(const auto& p:sc.in)sc.e.push_back((p.x-m.x)*(b.x-a.x)+(p.y-m.y)*(b.y-a.y));
+      split(sc.in,sc.e,sc.near_a,sc.near_b);emit(sc.near_a,static_cast<int>(major[0]));emit(sc.near_b,static_cast<int>(major[1]));
+     } else emit(sc.in,major_arm);
+     if(sc.out.size()<3)continue;
      // Outside it, the cell is shared between the two nearest other arms along the line of equal distance to both.
-     P2 c{0,0};for(const auto& p:out){c.x+=p.x/out.size();c.y+=p.y/out.size();}
+     P2 c{0,0};for(const auto& p:sc.out){c.x+=p.x/sc.out.size();c.y+=p.y/sc.out.size();}
      const auto [ai,aj]=minor_arms(c);
-     if(aj<0||arms[static_cast<std::size_t>(ai)].surface==arms[static_cast<std::size_t>(aj)].surface){emit(out,ai);continue;}
-     std::vector<double> h;for(const auto& p:out)h.push_back(arm_distance(static_cast<std::size_t>(ai),p)-arm_distance(static_cast<std::size_t>(aj),p));
-     const auto [near_i,near_j]=split(out,h);emit(near_i,ai);emit(near_j,aj);
+     if(aj<0||arms[static_cast<std::size_t>(ai)].surface==arms[static_cast<std::size_t>(aj)].surface){emit(sc.out,ai);continue;}
+     sc.h.clear();for(const auto& p:sc.out)sc.h.push_back(arm_distance(static_cast<std::size_t>(ai),p)-arm_distance(static_cast<std::size_t>(aj),p));
+     split(sc.out,sc.h,sc.near_i,sc.near_j);emit(sc.near_i,ai);emit(sc.near_j,aj);
      }
   };
   // The cell size of this build's step (1 = the terrain lattice cell: the loops below then run exactly as before the LOD).
@@ -510,31 +560,31 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
     // The column strip once (the x clips of every cell in it are the same), then the y clips; a cell the strip does not
     // reach would clip to nothing, so it is skipped without clipping (same polygons as clipping every cell from the triangle).
     sub.emplace("ribbons.junction_surfaces.clip");
-    std::vector<P2> strip(t.begin(),t.end());strip=clip(strip,0,gx,1);strip=clip(strip,0,gx+cell_size,-1);
+    sc.tri.assign(t.begin(),t.end());clip_into(sc.tri,0,gx,1,sc.tmp);clip_into(sc.tmp,0,gx+cell_size,-1,sc.strip);
     sub.reset();
-    if(strip.size()<3)continue;
-    double sy0=strip[0].y,sy1=strip[0].y;for(const auto& p:strip){sy0=std::min(sy0,p.y);sy1=std::max(sy1,p.y);}
+    if(sc.strip.size()<3)continue;
+    double sy0=sc.strip[0].y,sy1=sc.strip[0].y;for(const auto& p:sc.strip){sy0=std::min(sy0,p.y);sy1=std::max(sy1,p.y);}
     for(double gy=std::floor((y0-.5)/cell_size)*cell_size+.5;gy<y1&&valid;gy+=cell_size) {
      if(sy1<gy||sy0>gy+cell_size)continue;
      sub.emplace("ribbons.junction_surfaces.clip");
-     auto whole=clip(clip(strip,1,gy,1),1,gy+cell_size,-1);
+     clip_into(sc.strip,1,gy,1,sc.tmp);clip_into(sc.tmp,1,gy+cell_size,-1,sc.whole);
      sub.reset();
-     if(whole.size()<3)continue;
-     if(cell_size==1){cell_body(std::move(whole),gx,gy,0.0);continue;}
+     if(sc.whole.size()<3)continue;
+     if(cell_size==1){cell_body(sc.whole,gx,gy,0.0);continue;}
      sub.emplace("ribbons.junction_surfaces.flat_test");const bool flat=flat_cell(gx,gy,cell_size);sub.reset();
-     if(flat){cell_body(std::move(whole),gx,gy,cell_size);continue;}
+     if(flat){cell_body(sc.whole,gx,gy,cell_size);continue;}
      for(double fx=gx;fx<gx+cell_size&&valid;fx+=1) {
       sub.emplace("ribbons.junction_surfaces.clip");
-      auto fstrip=clip(clip(whole,0,fx,1),0,fx+1,-1);
+      clip_into(sc.whole,0,fx,1,sc.tmp);clip_into(sc.tmp,0,fx+1,-1,sc.fstrip);
       sub.reset();
-      if(fstrip.size()<3)continue;
-      double fy0=fstrip[0].y,fy1=fstrip[0].y;for(const auto& p:fstrip){fy0=std::min(fy0,p.y);fy1=std::max(fy1,p.y);}
+      if(sc.fstrip.size()<3)continue;
+      double fy0=sc.fstrip[0].y,fy1=sc.fstrip[0].y;for(const auto& p:sc.fstrip){fy0=std::min(fy0,p.y);fy1=std::max(fy1,p.y);}
       for(double fy=gy;fy<gy+cell_size&&valid;fy+=1) {
        if(fy1<fy||fy0>fy+1)continue;
        sub.emplace("ribbons.junction_surfaces.clip");
-       auto piece=clip(clip(fstrip,1,fy,1),1,fy+1,-1);
+       clip_into(sc.fstrip,1,fy,1,sc.tmp2);clip_into(sc.tmp2,1,fy+1,-1,sc.piece);
        sub.reset();
-       cell_body(std::move(piece),fx,fy,0.0);
+       cell_body(sc.piece,fx,fy,0.0);
       }
      }
     }
