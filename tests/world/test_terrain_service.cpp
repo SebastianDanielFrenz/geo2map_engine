@@ -1407,7 +1407,11 @@ TEST_CASE("service: two services with different layer sets share one derived_dir
     }
     // No cross answers through the API either.
     CHECK(a->fields(l2(0, 0), Priority::Render).state() == TileState::Failed);
-    CHECK(b->road_geom(l2(0, 0), Priority::Render).state() == TileState::Failed);
+    // API inconsistency, pinned as is: fields/class/rail/soil answer Failed at once on a release without the layer, but road_geom
+    // is a job - Pending first, then Absent ("unknown layer"; final), so it must be waited for.
+    auto b_road = b->road_geom(l2(0, 0), Priority::Render);
+    CHECK(b_road.wait_for(kLong));
+    CHECK(b_road.state() == TileState::Absent);
 
     // Destroy A while B keeps reading: B's reads (new derives at other levels) all stay Ready.
     std::atomic<bool> stop{false};
