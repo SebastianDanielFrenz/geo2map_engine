@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include "g2m/layer/stage_timer.h"
 namespace g2m::world {
 namespace {
 using Vertex = RoadRibbonVertex;
@@ -24,10 +25,11 @@ Vertex lerp(const Vertex &a, const Vertex &b, double t) {
   c.fade = f(a.fade, b.fade);
   return c;
 }
-template <class F> Poly clip(const Poly &input, F distance) {
-  Poly out;
+// Convex polygon clipped to distance >= 0 into `out` (cleared first, keeps its capacity; must not alias `input`).
+template <class F> void clip_into(const Poly &input, Poly &out, F distance) {
+  out.clear();
   if (input.empty())
-    return out;
+    return;
   auto a = input.back();
   double da = distance(a);
   for (auto b : input) {
@@ -39,7 +41,6 @@ template <class F> Poly clip(const Poly &input, F distance) {
     a = b;
     da = db;
   }
-  return out;
 }
 bool finite(const Vertex &v) {
   return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
@@ -50,8 +51,9 @@ bool finite(const Vertex &v) {
 } // namespace
 RoadPaintResult build_road_paint(const RoadRibbonTile &input,
                                  const RoadPaintOptions &options) {
+  const StageTimer total_timer("paint");
   RoadPaintResult result;
-  result.mesh = input;
+  { const StageTimer t("paint.copy"); result.mesh = input; }
   auto &output = result.mesh;
   const auto fail = [&]() {
     result.mesh = input;
@@ -64,12 +66,15 @@ RoadPaintResult build_road_paint(const RoadRibbonTile &input,
       options.lift_m < 0 || options.lift_m > .05 ||
       input.indices.size() % 3 != 0)
     return fail();
+  { const StageTimer t("paint.validate");
   for (const auto &v : input.vertices)
     if (!finite(v) || v.flags < 0 || v.flags > 65535 || v.lanes < 0 ||
         v.lanes > 32)
       return fail();
+  }
   output.indices.clear();
   const auto emit = [&](const Poly &polygon) -> bool {
+    const StageTimer t("paint.emit");
     if (polygon.size() < 3)
       return true;
     if (result.paint_triangles + polygon.size() - 2 >
@@ -99,8 +104,10 @@ RoadPaintResult build_road_paint(const RoadRibbonTile &input,
     }
     return true;
   };
+  // Per-call scratch: every polygon keeps its capacity from triangle to triangle (clip_into clears before it fills).
+  Poly triangle, faded, strip_a, strip_b, piece_a, piece_b;
   for (std::size_t index = 0; index < input.indices.size(); index += 3) {
-    Poly triangle;
+    triangle.clear();
     for (std::size_t j = 0; j < 3; ++j) {
       const auto n = input.indices[index + j];
       if (n < 0 || static_cast<std::size_t>(n) >= input.vertices.size())
@@ -123,21 +130,23 @@ RoadPaintResult build_road_paint(const RoadRibbonTile &input,
       if (static_cast<int>(v.flags) != flags || v.lanes != first.lanes ||
           v.forward != first.forward)
         return fail();
-    triangle = clip(triangle, [](const Vertex &v) {
+    clip_into(triangle, faded, [](const Vertex &v) {
       return static_cast<double>(v.fade) - .5;
     });
-    if (triangle.empty())
+    if (faded.empty())
       continue;
     const auto band = [&](double fraction, double offset, double width,
                           double dash, double gap) -> bool {
-      auto strip = clip(triangle, [&](const Vertex &v) {
+      const StageTimer band_timer("paint.band");
+      clip_into(faded, strip_a, [&](const Vertex &v) {
         return static_cast<double>(v.u) - fraction * v.width - offset +
                width * .5;
       });
-      strip = clip(strip, [&](const Vertex &v) {
+      clip_into(strip_a, strip_b, [&](const Vertex &v) {
         return fraction * v.width + offset + width * .5 -
                static_cast<double>(v.u);
       });
+      const Poly &strip = strip_b;
       if (strip.empty())
         return true;
       if (dash == 0)
@@ -152,9 +161,9 @@ RoadPaintResult build_road_paint(const RoadRibbonTile &input,
       if (!std::isfinite(begin) || high - low > 4096 || std::abs(begin) > 1e9)
         return false;
       for (double s = begin; s <= high; s += period) {
-        auto p = clip(strip, [&](const Vertex &v) { return v.v - s; });
-        p = clip(p, [&](const Vertex &v) { return s + dash - v.v; });
-        if (!emit(p))
+        clip_into(strip, piece_a, [&](const Vertex &v) { return v.v - s; });
+        clip_into(piece_a, piece_b, [&](const Vertex &v) { return s + dash - v.v; });
+        if (!emit(piece_b))
           return false;
       }
       return true;
@@ -185,6 +194,7 @@ RoadPaintResult build_road_paint(const RoadRibbonTile &input,
   }
   // The original vertex attributes are retained for texture/material mapping;
   // only procedural shader paint is disabled on the original triangles.
+  const StageTimer finish_timer("paint.finish");
   for (std::size_t i = 0; i < input.vertices.size(); ++i) {
     const int flags = static_cast<int>(output.vertices[i].flags);
     if ((flags & 16) == 0)

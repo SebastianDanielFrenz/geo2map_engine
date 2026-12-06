@@ -1,7 +1,9 @@
 #include "g2m/world/road_paint.h"
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <vector>
 namespace {
 using namespace g2m::world;
 RoadRibbonTile ribbon(float start, float end, int flags = 1, int lanes = 2) {
@@ -94,4 +96,31 @@ TEST_CASE("unmarked road paths and missing edge lines do not acquire paint",
   CHECK(no.mesh.indices.size() == 6);
   auto empty = build_road_paint(ribbon(3.1f, 8.9f));
   CHECK(empty.paint_triangles == 0);
+}
+// Scratch reuse in build_road_paint (one set of polygon buffers per call, reused from triangle to triangle and band to band).
+// Recorded sabotage (2026-12-07):
+//   P1 road_paint.cpp: do not clear `triangle` at the top of the triangle loop        -> this test and two older road_paint cases fail (a later triangle sees the earlier one's vertices)
+TEST_CASE("paint scratch reuse: a tile of mixed ribbons paints like each ribbon alone",
+          "[world][road_paint]") {
+  const RoadRibbonTile parts[] = {ribbon(0, 18, 1 | 2 | 64), ribbon(5, 30, 1 | 4 | 8, 4), ribbon(-9, 7, 1 | 32),
+                                  ribbon(0, 18, 1 | 2 | 4 | 128, 3), ribbon(3.1f, 8.9f), ribbon(0, 18, 16)};
+  RoadRibbonTile all;
+  std::vector<RoadRibbonVertex> alone;
+  std::size_t alone_triangles = 0;
+  for (const auto &part : parts) {
+    const auto base = static_cast<std::int32_t>(all.vertices.size());
+    all.vertices.insert(all.vertices.end(), part.vertices.begin(), part.vertices.end());
+    for (const auto i : part.indices) all.indices.push_back(i + base);
+    const auto r = build_road_paint(part);
+    REQUIRE(r.complete);
+    alone_triangles += r.paint_triangles;
+    for (std::size_t i = part.vertices.size(); i < r.mesh.vertices.size(); ++i) alone.push_back(r.mesh.vertices[i]);
+  }
+  const auto together = build_road_paint(all);
+  REQUIRE(together.complete);
+  CHECK(together.paint_triangles == alone_triangles);
+  REQUIRE(alone_triangles > 20);
+  REQUIRE(together.mesh.vertices.size() == all.vertices.size() + alone.size());
+  CHECK(std::memcmp(together.mesh.vertices.data() + all.vertices.size(), alone.data(),
+                    alone.size() * sizeof(RoadRibbonVertex)) == 0);
 }
