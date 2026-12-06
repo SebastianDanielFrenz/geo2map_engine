@@ -2,5 +2,6 @@
   "format": "g2m.ribbon_lod/1",
   "source": "[AS] steps from the ribbon census of the drape tolerance (docs/pipeline/terrain.md 'Ribbon LOD'); step 0 is RoadRibbonOptions::drape_tolerance_m",
   "lod_drape_tolerance_mm": [20, 50],
+  "lod_junction_cell_m": [2, 4],
   "seam_band_mm": 2000
 }
