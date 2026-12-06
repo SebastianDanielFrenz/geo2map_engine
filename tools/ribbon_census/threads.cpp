@@ -146,7 +146,20 @@ std::uint64_t hash_mesh(const RoadRibbonTile& m) {
 }
 
 // G2M_CENSUS_PAINT=1: the timed/counted/hashed work is build_road_paint on the (untimed) ribbon tile instead of the ribbon build.
-bool paint_mode() { static const bool on = GetEnvironmentVariableA("G2M_CENSUS_PAINT", nullptr, 0) > 0; return on; }
+// getenv is deprecated under the MSVC CRT (C4996, warnings are errors); same pattern as trimsteps.cpp g2m_getenv().
+bool paint_mode() {
+    static const bool on = [] {
+#ifdef _MSC_VER
+        char* p = nullptr; std::size_t n = 0;
+        const bool set = _dupenv_s(&p, &n, "G2M_CENSUS_PAINT") == 0 && p != nullptr;
+        std::free(p);
+        return set;
+#else
+        return std::getenv("G2M_CENSUS_PAINT") != nullptr;
+#endif
+    }();
+    return on;
+}
 std::uint64_t paint_hash(const RoadRibbonTile& ribbon) { return hash_mesh(g2m::world::build_road_paint(ribbon).mesh); }
 
 struct Job {
