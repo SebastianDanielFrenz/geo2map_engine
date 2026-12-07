@@ -29,6 +29,7 @@
 #include "g2m/world/chunk_terrain_classes.h"
 #include "g2m/world/view_streamer.h"
 
+#include <functional>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -1512,4 +1513,33 @@ TEST_CASE("service: a map-only release serves places and roads.overview", "[worl
     CHECK(only_places->release_id() != map->release_id());
     CHECK(only_places->roads_overview(l4, Priority::Render).state() == TileState::Failed);
     auto op = only_places->places(l4, Priority::Render); REQUIRE(op.wait_for(kLong)); CHECK(op.state() == TileState::Ready);
+}
+
+// A map layer next to any terrain opt-in is refused at TerrainService::open (InvalidArgument naming the extra layers); it used to go map-only
+// and silently ignore the rest. Recorded sabotage: with the check in open() removed, every REQUIRE_FALSE below fails (the service opens).
+TEST_CASE("service: a map layer mixed with a terrain opt-in is refused at open", "[world][terrain_service][map_release]") {
+    World w(false, false, false, true);
+    const auto refused = [&](const std::function<void(LayerOptIn&)>& edit, const char* expect) {
+        TerrainServiceConfig c = w.config("mixed", 2);
+        c.layers.roads = false; c.layers.geometry = false;
+        c.layers.places = true;
+        edit(c.layers);
+        const auto r = TerrainService::open(c);
+        REQUIRE_FALSE(static_cast<bool>(r));
+        CHECK(r.error().code == ErrorCode::InvalidArgument);
+        CHECK(r.error().message.find(expect) != std::string::npos);
+    };
+    refused([](LayerOptIn& l) { l.carved = true; }, "carved");
+    refused([](LayerOptIn& l) { l.rail = true; }, "rail");
+    refused([](LayerOptIn& l) { l.fields = true; }, "fields");
+    refused([](LayerOptIn& l) { l.soil = true; }, "soil");
+    refused([](LayerOptIn& l) { l.classes = true; }, "classes");
+    refused([](LayerOptIn& l) { l.roads = true; l.geometry = true; }, "roads, geometry");   // the defaults: a map config must clear them
+    // the same with roads_overview as the map layer
+    TerrainServiceConfig c = w.config("mixed", 2);
+    c.layers.roads_overview = true;   // roads / geometry still at their default (on)
+    REQUIRE_FALSE(static_cast<bool>(TerrainService::open(c)));
+    // and the clean map config opens
+    c.layers.roads = false; c.layers.geometry = false;
+    REQUIRE(static_cast<bool>(TerrainService::open(c)));
 }

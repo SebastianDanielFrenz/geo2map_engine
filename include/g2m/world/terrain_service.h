@@ -84,7 +84,9 @@ struct LayerOptIn {
     bool fields = false;    // g2m.fields.geom (farm field polygons); reads g2m.src.osm only, independent of the road layers
     bool soil = false;      // g2m.soil.grid (soil facts per 32 m cell); reads g2m.src.soil (+ g2m.src.landcover), independent of every other derived layer
     // The MAP release (decision G2M-040 A): with either flag set the release holds ONLY the map layers (g2m.places, g2m.roads.overview) over the
-    // same source scope, whatever the other opt-ins say (they are ignored); such a service answers height() / road_geom() / ... as a release
+    // same source scope. Mixing them with any terrain opt-in (roads, geometry, carved, classes, rail, fields, soil) is REFUSED by
+    // TerrainService::open (InvalidArgument naming the extra layers) - never silently dropped; roads and geometry default to true, so a
+    // map config clears them explicitly. Such a service answers height() / road_geom() / ... as a release
     // without those layers does, and serves places() / roads_overview(). The drive release never holds them.
     bool places = false;            // g2m.places (level 4..6, OSM place nodes); reads g2m.src.osm
     bool roads_overview = false;    // g2m.roads.overview (level 4..6, simplified road centre lines); reads g2m.src.osm

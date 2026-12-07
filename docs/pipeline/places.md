@@ -10,3 +10,10 @@
 | Absent layer | a release without the layer answers like every other layer not in its manifest (the server's usual unknown-layer answer); the Failed-vs-Absent inconsistency of the other layers is not widened |
 | Not done | no typed `TerrainService` ticket yet (server path only), no place polygons (`place=*` ways/relations), no population-driven rank |
 | Tests | `tests/layer/test_places.cpp` (recorded sabotage lines printed), hidden real-data case with `G2M_PLACES_STORE` |
+
+## Map release opt-in and errors
+
+`LayerOptIn::places` / `roads_overview` select a map-only release. Combining either with a terrain opt-in (`roads`, `geometry`,
+`carved`, `classes`, `rail`, `fields`, `soil`) is refused at construction: `TerrainService::open` returns `InvalidArgument` naming the extra
+layers (nothing is silently ignored). `roads` and `geometry` default to on, so a map config clears them explicitly. Ticket-time errors are
+separate: a missing map layer or a level outside 4..6 is Failed at once on the first `places()` / `roads_overview()` ticket.

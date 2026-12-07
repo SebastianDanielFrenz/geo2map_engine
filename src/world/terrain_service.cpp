@@ -624,6 +624,19 @@ Result<std::unique_ptr<TerrainService>> TerrainService::open(const TerrainServic
     if (config.e0_m % 1000 != 0 || config.n0_m % 1000 != 0)
         return bad(ErrorCode::InvalidArgument, "e0_m/n0_m must be multiples of 1000 m");
     if (config.layers.geometry && !config.layers.roads) return bad(ErrorCode::InvalidArgument, "layers.geometry needs layers.roads");
+    // A map release (places / roads_overview) holds ONLY the map layers: asking for any terrain layer next to it is refused here, at
+    // construction, instead of going map-only and silently dropping the rest. `roads` and `geometry` default to true, so a map
+    // config must clear them explicitly. lane_surfaces has no effect without a layer that reads roads.geom and is not checked.
+    if (config.layers.places || config.layers.roads_overview) {
+        std::string mixed;
+        const auto add = [&](bool on, const char* name) { if (on) mixed += (mixed.empty() ? "" : ", ") + std::string(name); };
+        add(config.layers.roads, "roads"); add(config.layers.geometry, "geometry"); add(config.layers.carved, "carved");
+        add(config.layers.classes, "classes"); add(config.layers.rail, "rail"); add(config.layers.fields, "fields");
+        add(config.layers.soil, "soil");
+        if (!mixed.empty())
+            return bad(ErrorCode::InvalidArgument, "a map release (layers.places / layers.roads_overview) holds only the map layers; also set: " + mixed +
+                                                   " (clear roads and geometry explicitly, their default is on)");
+    }
     // layers.lane_surfaces (default on since ROADS R6) only configures the roads.geom deriver: without a layer that reads
     // roads.geom it has no effect (it was an error while it was an opt-in).
     if (bool(config.remote_transport) != bool(config.remote_manifest))
