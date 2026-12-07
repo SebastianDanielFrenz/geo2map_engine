@@ -1262,6 +1262,13 @@ S17 easting / northing swapped in `soil_at_grid`, S18 half-cell shift of every c
 order, S20 import depends on the job count. Not done: no consumer, no root depth (SoilGrids has none), no regional source
 (BFD50 / BUEK licence unconfirmed; a second raw scheme is the seam).
 
+`g2m.places` v1 L4-6, body encoding 13 (map release, decision G2M-040 A; `docs/formats/places.md`, `docs/pipeline/places.md`): OSM `place=*` nodes
+(city, town, village, suburb, hamlet) per tile, records sorted by node id {x_mm, y_mm offset from the tile SW corner, kind, rank, population,
+name / name:de / name:en}. Code `include/g2m/layer/{places_tile,places_rules}.h`, `src/layer/{places_tile,places_rules,derive_places}.cpp`; rules
+`data/places_rules/default.json` (`g2m.places_rules/1`, kind -> id, rank, highest level listing it; embedded, SHA-256 in the config hash).
+Owner = the tile whose square holds the projected position; direct from the level-2 `src.osm` tiles. A release with `include_places` holds only
+this derived layer (`ordered()` returns `{&places}`); `bake --layers g2m.places` alone. Tests `tests/layer/test_places.cpp` [places].
+
 Junction gradient (design D42, after slice 9): the junction surface blends v_i = b_i + phi_i (p_i - b_i) + psi_i (z_i - p_i)
 instead of z_i (b base, p paved band only, z full approach surface; `junction_approach_heights` returns all three), with
 phi over l_i = clamp(2 relief_i / slope, min, max) and psi over the verge fade (<= min, so z_J stays convex). Parameters:

@@ -68,6 +68,9 @@ set(G2M_LAYERS_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src_soil.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/soil_tile.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/derive_soil.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/places_rules.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/places_tile.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/derive_places.cpp
   CACHE INTERNAL "g2m_layers sources (also compiled into the fuzz-instrumented copy, tests/fuzz_formats)"
 )
 
@@ -99,6 +102,8 @@ g2m_embed_json(${PROJECT_SOURCE_DIR}/data/classifiers/esa_worldcover_v200.json e
 g2m_embed_json(${PROJECT_SOURCE_DIR}/data/field_rules/de.json field_rules_de.inc kFieldRulesDe)
 # Soil layer (farming game): data/soil_rules/default.json, hashed into the g2m.soil.grid layer config.
 g2m_embed_json(${PROJECT_SOURCE_DIR}/data/soil_rules/default.json soil_rules_default.inc kSoilRulesDefault)
+# Places layer (map release): data/places_rules/default.json, hashed into the g2m.places layer config.
+g2m_embed_json(${PROJECT_SOURCE_DIR}/data/places_rules/default.json places_rules_default.inc kPlacesRulesDefault)
 
 add_library(g2m_layers STATIC ${G2M_LAYERS_SOURCES})
 target_include_directories(g2m_layers PUBLIC ${PROJECT_SOURCE_DIR}/include)

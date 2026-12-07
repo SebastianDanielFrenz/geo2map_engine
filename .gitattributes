@@ -23,3 +23,6 @@ data/classifiers/** -text
 
 # data/rail_rules/*.json is embedded the same way; its SHA-256 enters the g2m.rail.geom release id (railways R1/R2).
 data/rail_rules/** -text
+
+# data/places_rules/*.json is embedded the same way; its SHA-256 enters the g2m.places release id.
+data/places_rules/** -text

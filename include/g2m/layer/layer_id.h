@@ -54,6 +54,7 @@ enum class LayerEncoding : std::uint16_t {
     FieldsGeom = 10,       // g2m.fields.geom; docs/formats/fields_geom.md
     SrcSoil = 11,          // g2m.src.soil; docs/formats/src_soil.md
     SoilGrid = 12,         // g2m.soil.grid; docs/formats/soil_grid.md
+    Places = 13,           // g2m.places; docs/formats/places.md
     TerrainClass = 7,      // g2m.terrain.class (encoding 7 in that layer's id space, design 9.4); docs/formats/terrain_class.md
     RailGeom = 1,          // g2m.rail.geom (encoding 1 in that layer's id space, railways R1/R2); docs/formats/rail_geom.md
 };
