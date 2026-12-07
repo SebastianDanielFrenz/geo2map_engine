@@ -246,13 +246,14 @@ std::optional<Pose> reference_pose(const g2m::RoadProfile& p,double station) {
 // plus shoulders, the same band the junction road-bed ring and the grip raster use) and the counted lanes the markings
 // divide. From the served cross-section; without one, the attribute width centred on the reference.
 struct Span { double bed_left,bed_right,mark_left,mark_right; double centre() const {return (mark_left+mark_right)/2;} double width() const {return mark_left-mark_right;} };
-Span span_at(const g2m::RoadGeomEntry& entry,const LaneLayout& layout,double station) {
+Span span_at(const g2m::RoadGeomTile& geometry,const g2m::RoadGeomEntry& entry,const LaneLayout& layout,double station) {
  const double half=entry.profile->attributes.width_mm/2000.0;Span fallback{half,-half,half,-half};
  if(!entry.cross_section)return fallback;
  const auto& xs=*entry.cross_section;if(xs.bands.empty()||xs.bands.size()>32)return fallback;
  const double s=std::clamp(station,0.0,entry.profile->reference.length_m);
- const auto fp=g2m::carve_footprint(xs,s);
- std::array<double,33> edges{};if(!xs.boundaries_at(s,std::span<double>(edges.data(),xs.bands.size()+1)))return fallback;
+ const g2m::LaneSurfaceRecord* lane=g2m::lane_record_of(geometry,static_cast<std::size_t>(&entry-geometry.entries.data())); // a solved (kind-1) entry is read through its section-9 record, like the carve and the junctions
+ const auto fp=g2m::carve_footprint(xs,s,lane);
+ std::array<double,33> edges{};const std::span<double> edge_span(edges.data(),xs.bands.size()+1);if(!(lane?g2m::lane_surface_boundaries(xs,*lane,s,edge_span):xs.boundaries_at(s,edge_span)))return fallback;
  double left=-1e9,right=1e9;
  for(std::size_t i=0;i<xs.bands.size();++i)if(xs.bands[i].counted){left=std::max(left,edges[i]);right=std::min(right,edges[i+1]);}
  if(left<=right){left=fp.carriageway_left;right=fp.carriageway_right;}
@@ -342,7 +343,7 @@ void add_junction_surfaces(RoadRibbonTile& mesh,const g2m::RoadGeomTile& geometr
    }
    const double length=entry.profile->reference.length_m,cut=std::clamp(ap.at_end?length-ap.trim_m:ap.trim_m,0.0,length);
    const auto pose=reference_pose(*entry.profile,cut);if(!pose)continue;
-   const auto span=span_at(entry,*layout,cut);const double centre=(span.bed_left+span.bed_right)/2;
+   const auto span=span_at(geometry,entry,*layout,cut);const double centre=(span.bed_left+span.bed_right)/2;
    const double heading=ap.at_end?pose->heading:pose->heading+kPi;
    arms.push_back({{pose->x-det::sin(pose->heading)*centre-ox,pose->y+det::cos(pose->heading)*centre-oy},{det::cos(heading),det::sin(heading)},
                    (span.bed_left-span.bed_right)/2,surface,road_priority_rank(*w),layout->tier});
@@ -680,11 +681,11 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
    auto pose=reference_pose(*entry.profile,a.cut);if(!pose)continue;
    // The cut point on the centre of the counted lanes (the marking frame), and the lanes toward the junction: the
    // way-direction lanes (right of the reference) at the stretch end, else the others.
-   const auto span=span_at(entry,*layout,a.cut);const double lane=span.width()/layout->lanes;a.centre=span.centre();a.lane=lane;
+   const auto span=span_at(geometry,entry,*layout,a.cut);const double lane=span.width()/layout->lanes;a.centre=span.centre();a.lane=lane;
    a.pose=*pose;a.pose.x-=det::sin(pose->heading)*span.centre();a.pose.y+=det::cos(pose->heading)*span.centre();
    a.width=span.width();a.inward=ap.at_end?pose->heading:pose->heading+3.14159265358979323846;
    {const double st=std::clamp(ap.at_end?a.cut-1:a.cut+1,0.0,length);auto lp=reference_pose(*entry.profile,st);if(!lp)continue;
-    const auto ls=span_at(entry,*layout,st);a.lead={lp->x-det::sin(lp->heading)*ls.centre(),lp->y+det::cos(lp->heading)*ls.centre(),lp->heading};}
+    const auto ls=span_at(geometry,entry,*layout,st);a.lead={lp->x-det::sin(lp->heading)*ls.centre(),lp->y+det::cos(lp->heading)*ls.centre(),lp->heading};}
    a.in_lanes=ap.at_end?layout->forward:layout->lanes-layout->forward;
    if(ap.at_end){a.in_from=span.mark_right;a.in_to=span.mark_right+a.in_lanes*lane;}else{a.in_from=span.mark_left-a.in_lanes*lane;a.in_to=span.mark_left;}
    list.push_back(a);
@@ -921,7 +922,7 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
     if(end_on&&end_trim)fade=std::min(fade,std::clamp(length-station-*end_trim,0.0,1.0));
     else if(end_trim)fade=std::min(fade,std::clamp((length-station-*end_trim)/2.0,0.0,1.0));
     else if(end_junction)fade=std::min(fade,std::clamp((length-station-3)/8.0,0.0,1.0));
-    rows[static_cast<std::size_t>(r)]={station,xy->x,xy->y,-det::sin(xy->heading),det::cos(xy->heading),fade,span_at(entry,*layout,station),separated_at(entry,station)};
+    rows[static_cast<std::size_t>(r)]={station,xy->x,xy->y,-det::sin(xy->heading),det::cos(xy->heading),fade,span_at(geometry,entry,*layout,station),separated_at(entry,station)};
    }
    if(!valid)continue;
    int quad_flags=flags;{const double mid_station=(stations[0]+stations[1])*.5;for(const auto& z:zone_ranges)if(z.bits!=0&&mid_station>=z.lo&&mid_station<=z.hi)quad_flags|=z.bits;}
@@ -1003,7 +1004,7 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
    const double station=direction>0?std::min(length-15,barrier-kArrowGapM-kArrowTipM):std::max(15.0,barrier+kArrowGapM+kArrowTipM);
    if(direction>0?station-kArrowTailM<0:station+kArrowTailM>length)return;
    auto center=p.reference.at(station);if(!center||!owned(center->x,center->y))return;
-   const auto span=span_at(entry,*layout,station);const double width=span.width(),half=width/2,centre=span.centre();
+   const auto span=span_at(geometry,entry,*layout,station);const double width=span.width(),half=width/2,centre=span.centre();
    const double lane_width=width/lanes;if(lane_width<2.4)return;
    for(int lane=0;lane<lane_count;++lane){
     const double offset=direction>0?-half+(lane_start+lane_count-lane-.5)*lane_width:-half+(lane_start+lane+.5)*lane_width;
@@ -1063,7 +1064,7 @@ RoadRibbonTile build_road_ribbons(const g2m::RoadGeomTile& geometry,const g2m::T
    const auto& entry=geometry.entries[ap.entry_index];const auto* w=find_way(geometry,entry.way_id);if(!w||!entry.profile)continue;
    const auto layout=lane_layout(entry,*w,options.road_tiers);if(!layout)continue;
    const double length=entry.profile->reference.length_m,cut=std::clamp(ap.at_end?length-ap.trim_m:ap.trim_m,0.0,length);
-   const auto pose=reference_pose(*entry.profile,cut);if(!pose)continue;const auto span=span_at(entry,*layout,cut);
+   const auto pose=reference_pose(*entry.profile,cut);if(!pose)continue;const auto span=span_at(geometry,entry,*layout,cut);
    mouths.push_back({pose->x,pose->y,det::cos(pose->heading),det::sin(pose->heading),span.bed_right,span.bed_left});
    verge_tier=more_important(verge_tier,layout->tier);
   }
