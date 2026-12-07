@@ -1269,6 +1269,14 @@ name / name:de / name:en}. Code `include/g2m/layer/{places_tile,places_rules}.h`
 Owner = the tile whose square holds the projected position; direct from the level-2 `src.osm` tiles. A release with `include_places` holds only
 this derived layer (`ordered()` returns `{&places}`); `bake --layers g2m.places` alone. Tests `tests/layer/test_places.cpp` [places].
 
+`g2m.roads.overview` v1 L4-6, body encoding 14 (map release; `docs/formats/roads_overview.md`, `docs/pipeline/roads_overview.md`): simplified road centre lines, one
+piece per (way id, piece index) clipped to the tile square with canonical integer cut points (neighbours meet exactly), Douglas-Peucker per piece with piece
+ends and junction nodes fixed, class / ref / name. Code `include/g2m/layer/{roads_overview_tile,roads_overview_rules}.h`, `src/layer/{roads_overview_tile,
+roads_overview_rules,derive_roads_overview}.cpp`; rules `data/roads_overview_rules/default.json` (classes by level, highway -> class, tolerance per level; embedded,
+SHA-256 in the config hash). The map set is {places, roads.overview}: `ordered(..., include_places, include_roads_overview)`, `bake --layers` either or both.
+Part B: `LayerOptIn::places / roads_overview`, `TerrainService::places(key, p)` / `roads_overview(key, p)` (level 4-6 keys; Failed at once without the layer).
+Tests `tests/layer/test_roads_overview.cpp` [roads_overview].
+
 Junction gradient (design D42, after slice 9): the junction surface blends v_i = b_i + phi_i (p_i - b_i) + psi_i (z_i - p_i)
 instead of z_i (b base, p paved band only, z full approach surface; `junction_approach_heights` returns all three), with
 phi over l_i = clamp(2 relief_i / slope, min, max) and psi over the verge fade (<= min, so z_J stays convex). Parameters:

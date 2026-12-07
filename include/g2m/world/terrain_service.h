@@ -57,6 +57,8 @@ struct FieldRecord;      // g2m/layer/field_tile.h
 struct SoilGridTile;     // g2m/layer/soil_tile.h (include it to use soil())
 struct SoilSample;
 struct SoilFieldSummary;
+struct PlacesTile;         // g2m/layer/places_tile.h (include it to use places())
+struct RoadsOverviewTile;  // g2m/layer/roads_overview_tile.h (include it to use roads_overview())
 }
 
 namespace g2m::world {
@@ -81,6 +83,13 @@ struct LayerOptIn {
     bool rail = false;      // g2m.rail.geom (railways R1/R2); independent of the road layers, needs only src.osm and elev.base
     bool fields = false;    // g2m.fields.geom (farm field polygons); reads g2m.src.osm only, independent of the road layers
     bool soil = false;      // g2m.soil.grid (soil facts per 32 m cell); reads g2m.src.soil (+ g2m.src.landcover), independent of every other derived layer
+    // The MAP release (decision G2M-040 A): with either flag set the release holds ONLY the map layers (g2m.places, g2m.roads.overview) over the
+    // same source scope. Mixing them with any terrain opt-in (roads, geometry, carved, classes, rail, fields, soil) is REFUSED by
+    // TerrainService::open (InvalidArgument naming the extra layers) - never silently dropped; roads and geometry default to true, so a
+    // map config clears them explicitly. Such a service answers height() / road_geom() / ... as a release
+    // without those layers does, and serves places() / roads_overview(). The drive release never holds them.
+    bool places = false;            // g2m.places (level 4..6, OSM place nodes); reads g2m.src.osm
+    bool roads_overview = false;    // g2m.roads.overview (level 4..6, simplified road centre lines); reads g2m.src.osm
     bool lane_surfaces = true;  // R5 (default on since ROADS R6, equal to RoadGeomDeriverOptions{}.lane_surfaces): g2m.roads.geom encoding 11 (section 9 lane surfaces; RoadGeomDeriverOptions::lane_surfaces, part of its config hash); no effect without a layer reading roads.geom
 };
 
@@ -281,6 +290,11 @@ public:
     // The decoded g2m.soil.grid tile (level 2, a finer key maps to its ancestor). Failed at once when the release has no soil
     // layer (LayerOptIn::soil off); Absent where the soil source does not cover the tile.
     Ticket<SoilGridTile> soil(const TileKey& l2, Priority priority);
+    // The decoded g2m.places / g2m.roads.overview tile of a map release at `key` (level 4, 5 or 6; any other level is Failed at once - no
+    // ancestor mapping, these layers have no level 2). Failed at once when the release has no such layer (LayerOptIn::places /
+    // roads_overview off), exactly like fields() and soil(); Absent where src.osm does not cover the tile.
+    Ticket<PlacesTile> places(const TileKey& key, Priority priority);
+    Ticket<RoadsOverviewTile> roads_overview(const TileKey& key, Priority priority);
     // Any layer's container, uncached typed decode skipped (for layers without a typed ticket, and tools).
     Ticket<RawTile> raw_tile(const std::string& layer, const TileKey& key, Priority priority);
     // Phase-3 products. Failed until the matching producer is installed.

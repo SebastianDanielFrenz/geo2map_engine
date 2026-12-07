@@ -1,0 +1,29 @@
+{
+  "format": "g2m.roads_overview_rules/1",
+  "source": "[AS] map-overview class and tolerance choices: the rank ladder follows RoadStyle's highway ranks (osm_roads.cpp); the levels and Douglas-Peucker tolerances are assumed values for a fullscreen map, tuned by eye, not measured.",
+  "tolerance_mm": { "level4": 3000, "level5": 8000, "level6": 20000 },
+  "classes": [
+    { "name": "motorway", "id": 0, "max_level": 6 },
+    { "name": "trunk", "id": 1, "max_level": 6 },
+    { "name": "primary", "id": 2, "max_level": 6 },
+    { "name": "secondary", "id": 3, "max_level": 5 },
+    { "name": "tertiary", "id": 4, "max_level": 5 },
+    { "name": "minor", "id": 5, "max_level": 4 },
+    { "name": "residential", "id": 6, "max_level": 4 }
+  ],
+  "highways": [
+    { "highway": "motorway", "class": "motorway" },
+    { "highway": "motorway_link", "class": "motorway" },
+    { "highway": "trunk", "class": "trunk" },
+    { "highway": "trunk_link", "class": "trunk" },
+    { "highway": "primary", "class": "primary" },
+    { "highway": "primary_link", "class": "primary" },
+    { "highway": "secondary", "class": "secondary" },
+    { "highway": "secondary_link", "class": "secondary" },
+    { "highway": "tertiary", "class": "tertiary" },
+    { "highway": "tertiary_link", "class": "tertiary" },
+    { "highway": "unclassified", "class": "minor" },
+    { "highway": "residential", "class": "residential" },
+    { "highway": "living_street", "class": "residential" }
+  ]
+}

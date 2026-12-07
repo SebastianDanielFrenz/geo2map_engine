@@ -19,6 +19,7 @@ reject anything that breaks a rule stated here.
 | [src_soil.md](src_soil.md) | body encoding 11: `g2m.src.soil` raw soil lattice window (42 planes: sand, silt, clay, soc, pH, coarse fragments, bulk density at 6 depths) | `g2m/layer/src_soil.h` |
 | [soil_grid.md](soil_grid.md) | `g2m.soil.grid`: soil facts per 32 m cell, two horizons, texture class, encoding 12 | `g2m/layer/soil_tile.h` |
 | [places.md](places.md) | `g2m.places` encoding 13: OSM place nodes of the map release, level 4-6 tiles, sorted records with kind, rank, population, three names | `g2m/layer/places_tile.h`, `places_rules.h` |
+| [roads_overview.md](roads_overview.md) | `g2m.roads.overview` encoding 14: simplified road centre lines of the map release, level 4-6 tiles, clipped pieces with class, ref, name | `g2m/layer/roads_overview_tile.h`, `roads_overview_rules.h` |
 | [pack.md](pack.md) | a 16×16 pack of containers with a directory of body hashes | `g2m/layer/pack.h` |
 | [release_manifest.md](release_manifest.md) | release id (rid) and the `g2m.release/1` manifest JSON | `g2m/layer/release.h` |
 | [regions.md](regions.md) | `g2m.regions/1` region definitions, ring assembly rules, `g2m.resolved_region/1` | `g2m/layer/region.h`, `g2m/core/geom/*` |

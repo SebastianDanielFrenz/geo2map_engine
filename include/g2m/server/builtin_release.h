@@ -11,6 +11,7 @@
 #include "g2m/layer/road_graph_tile.h"
 #include "g2m/layer/soil_tile.h"
 #include "g2m/layer/places_tile.h"
+#include "g2m/layer/roads_overview_tile.h"
 #include "g2m/layer/road_geom_tile.h"
 #include "g2m/layer/terrain_carve.h"
 #include "g2m/layer/terrain_class.h"
@@ -52,12 +53,19 @@ struct BuiltinTerrainDerivers {
     // Map release (decision G2M-040 A): g2m.places, place points per level 4..6 tile; reads g2m.src.osm only. A release that includes it
     // contains ONLY this derived layer (the map layer set), whatever else is asked for.
     PlacesDeriver places;
+    // g2m.roads.overview, the other layer of the map set (same rules: the map set is {places, roads.overview}, alone or together).
+    RoadsOverviewDeriver roads_overview;
     // Explicit opt-in preserves existing terrain-only release identities. The carved layer implies both road layers
     // (one release, one geometry: design 6.1); the class layer implies the carved layer too (its ownership is the
     // carve's), while a carved-only release keeps its slice-9 identity (D49).
     std::vector<const IDeriver*> ordered(bool include_roads = false, bool include_geometry = false, bool include_carved = false,
-                                         bool include_classes = false, bool include_rail = false, bool include_fields = false, bool include_soil = false, bool include_places = false) const {
-        if (include_places) return {&places};
+                                         bool include_classes = false, bool include_rail = false, bool include_fields = false, bool include_soil = false, bool include_places = false, bool include_roads_overview = false) const {
+        if (include_places || include_roads_overview) {
+            std::vector<const IDeriver*> map_set;
+            if (include_places) map_set.push_back(&places);
+            if (include_roads_overview) map_set.push_back(&roads_overview);
+            return map_set;
+        }
         include_carved = include_carved || include_classes;
         std::vector<const IDeriver*> result{&elev, &height};
         if (include_roads || include_geometry || include_carved) result.push_back(&roads);
@@ -79,6 +87,6 @@ struct BuiltinTerrainDerivers {
 LocalReleaseParams builtin_local_release_params(std::string scope, const BuiltinTerrainDerivers& derivers,
                                                 std::vector<ReleaseSource> sources, bool include_roads = false, bool include_geometry = false,
                                                 bool include_carved = false, bool include_classes = false, bool include_rail = false,
-                                                bool include_fields = false, bool include_soil = false, bool include_places = false);
+                                                bool include_fields = false, bool include_soil = false, bool include_places = false, bool include_roads_overview = false);
 
 } // namespace g2m

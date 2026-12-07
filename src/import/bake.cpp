@@ -46,6 +46,7 @@ ReleaseFlags release_flags_for(const std::vector<std::string>& layers) {
     f.fields = has(kFieldsGeomLayer);
     f.soil = has(kSoilGridLayer);
     f.places = has(kPlacesLayer);
+    f.roads_overview = has(kRoadsOverviewLayer);
     return f;
 }
 
@@ -55,7 +56,7 @@ Result<ReleaseManifest> target_manifest(TileStore& sources, const std::string& s
     BuiltinTerrainDerivers derivers;
     derivers.geometry = RoadGeomDeriver(RoadGeomDeriverOptions{lane_surfaces});
     LocalReleaseParams params = builtin_local_release_params(scope, derivers, /*sources=*/{}, f.roads, f.geometry, f.carved,
-                                                             f.classes, f.rail, f.fields, f.soil, f.places);
+                                                             f.classes, f.rail, f.fields, f.soil, f.places, f.roads_overview);
     return make_local_release(sources, params);
 }
 
@@ -77,14 +78,17 @@ Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::strin
     }
 
     const detail::ReleaseFlags flags = detail::release_flags_for(options.layers);
-    if (flags.places && options.layers.size() != 1)
-        return make_error(ErrorCode::InvalidArgument, "bake: g2m.places belongs to the map release and is baked alone (no other layer in the same bake)");
+    if (flags.places || flags.roads_overview) {   // the map set is exactly {g2m.places, g2m.roads.overview}, alone or together
+        for (const std::string& l : options.layers)
+            if (l != kPlacesLayer && l != kRoadsOverviewLayer)
+                return make_error(ErrorCode::InvalidArgument, "bake: g2m.places / g2m.roads.overview belong to the map release; layer '" + l + "' cannot be baked with them");
+    }
     const bool include_classes = flags.classes, include_rail = flags.rail, include_carved = flags.carved,
                include_geometry = flags.geometry, include_roads = flags.roads, include_fields = flags.fields,
-               include_soil = flags.soil, include_places = flags.places;
+               include_soil = flags.soil, include_places = flags.places, include_roads_overview = flags.roads_overview;
     BuiltinTerrainDerivers derivers;
     derivers.geometry = RoadGeomDeriver(RoadGeomDeriverOptions{options.lane_surfaces});
-    LocalReleaseParams params = builtin_local_release_params(scope, derivers, /*sources=*/{}, include_roads, include_geometry, include_carved, include_classes, include_rail, include_fields, include_soil, include_places);
+    LocalReleaseParams params = builtin_local_release_params(scope, derivers, /*sources=*/{}, include_roads, include_geometry, include_carved, include_classes, include_rail, include_fields, include_soil, include_places, include_roads_overview);
     Result<ReleaseManifest> manifest_r = make_local_release(sources, params);
     if (!manifest_r) return manifest_r.error();
     const ReleaseManifest manifest = std::move(manifest_r).value();
@@ -98,7 +102,7 @@ Result<BakeReport> bake(TileStore& sources, TileStore& derived, const std::strin
     config.server_id = "g2m_tiler.bake";
     config.offline = true;
     config.derived_store = &derived;
-    config.derivers = derivers.ordered(include_roads, include_geometry, include_carved, include_classes, include_rail, include_fields, include_soil, include_places);
+    config.derivers = derivers.ordered(include_roads, include_geometry, include_carved, include_classes, include_rail, include_fields, include_soil, include_places, include_roads_overview);
     config.upstreams = {&local_upstream};
     Server server(config);
     Result<void> added = server.add_release(manifest, scope);

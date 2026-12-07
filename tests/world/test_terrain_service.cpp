@@ -9,6 +9,8 @@
 #include "g2m/layer/terrain_class.h"
 #include "g2m/layer/field_tile.h"
 #include "g2m/layer/soil_tile.h"
+#include "g2m/layer/places_tile.h"
+#include "g2m/layer/roads_overview_tile.h"
 #include "g2m/layer/src_soil.h"
 #include "soil_world.h"
 
@@ -27,6 +29,7 @@
 #include "g2m/world/chunk_terrain_classes.h"
 #include "g2m/world/view_streamer.h"
 
+#include <functional>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -125,7 +128,7 @@ struct World {
     TempDir dir;
     std::filesystem::path sources_dir() const { return dir.path() / "sources"; }
 
-    explicit World(bool with_field = false, bool with_soil = false, bool rail = false) {
+    explicit World(bool with_field = false, bool with_soil = false, bool rail = false, bool with_map = false) {
         auto sources = TileStore::open({sources_dir(), "tiles"});
         REQUIRE(sources);
         const geo::Utm utm(geo::kGRS80);
@@ -158,6 +161,20 @@ struct World {
                         builder.add_node(++id, static_cast<std::int32_t>(std::llround(p.lat * 1e7)), static_cast<std::int32_t>(std::llround(p.lon * 1e7)));
                     }
                     builder.add_way(9101, {id - 1, id}, {{"highway", "track"}});
+                }
+                if (with_map && x == 0 && y == 0) {
+                    // The map set: a city node and a primary road (named, with a ref), both inside level-4 tile (0, 0).
+                    const auto city = utm.reverse(kZone, 300, 300);
+                    builder.add_node(70001, static_cast<std::int32_t>(std::llround(city.lat * 1e7)), static_cast<std::int32_t>(std::llround(city.lon * 1e7)),
+                                     {{"name", "Testburg"}, {"place", "city"}, {"population", "250000"}});
+                    std::int64_t nid = 70010;
+                    std::vector<std::int64_t> refs;
+                    for (const double dx : {50.0, 300.0, 600.0, 950.0}) {
+                        const auto p = utm.reverse(kZone, dx, 600);
+                        builder.add_node(nid, static_cast<std::int32_t>(std::llround(p.lat * 1e7)), static_cast<std::int32_t>(std::llround(p.lon * 1e7)));
+                        refs.push_back(nid++);
+                    }
+                    builder.add_way(70100, refs, {{"highway", "primary"}, {"name", "Hauptstrasse"}, {"ref", "B 8"}});
                 }
                 if (rail && x == 0 && y == 0) {
                     // Railways R1/R2: a ground way, a bridge and a ground way in a row, 300 m north of the road.
@@ -1436,4 +1453,93 @@ TEST_CASE("service: two services with different layer sets share one derived_dir
     CHECK(after.state() == TileState::Ready);
     // A's manifest file stays (it describes rows still in the store).
     CHECK(read_release_manifest_file(derived_dir, hex_a));
+}
+
+// Map release, step 2 (G2M-040 A): a TerrainService on a map-only release serves g2m.places and g2m.roads.overview through typed tickets; a
+// drive release answers both Failed at once (like fields() / soil() without their layer); a map release answers the drive layers as a
+// release without them does (height(): a job, Pending first, then Absent "unknown layer").
+TEST_CASE("service: a map-only release serves places and roads.overview", "[world][terrain_service][map_release]") {
+    World w(false, false, false, true);
+    TerrainServiceConfig cm = w.config("map", 2);
+    cm.layers.roads = false;
+    cm.layers.geometry = false;
+    cm.layers.places = true;
+    cm.layers.roads_overview = true;
+    auto map = w.open(cm);
+    REQUIRE(map->has_layer(kPlacesLayer));
+    REQUIRE(map->has_layer(kRoadsOverviewLayer));
+    REQUIRE_FALSE(map->has_layer(kTerrainHeightLayer));
+    REQUIRE_FALSE(map->has_layer(kRoadGeomLayer));
+    const TileKey l4{kZone, 4, 0, 0};
+    auto places = map->places(l4, Priority::Render);
+    REQUIRE(places.wait_for(kLong)); INFO(places.message());
+    REQUIRE(places.state() == TileState::Ready);
+    REQUIRE(places.value()->places.size() == 1);
+    CHECK(places.value()->places[0].name == "Testburg"); CHECK(places.value()->places[0].rank == 0); CHECK(places.value()->places[0].population == 250000);
+    auto roads = map->roads_overview(l4, Priority::Render);
+    REQUIRE(roads.wait_for(kLong)); INFO(roads.message());
+    REQUIRE(roads.state() == TileState::Ready);
+    REQUIRE(roads.value()->pieces.size() == 1);
+    CHECK(roads.value()->pieces[0].ref == "B 8"); CHECK(roads.value()->pieces[0].name == "Hauptstrasse");
+    // levels 5 and 6 too; the same key again is the cached ticket
+    for (const int level : {5, 6}) {
+        TileKey k = l4; while (k.level < level) k = k.parent();
+        auto p = map->places(k, Priority::Render); REQUIRE(p.wait_for(kLong)); CHECK(p.state() == TileState::Ready);
+        auto r = map->roads_overview(k, Priority::Render); REQUIRE(r.wait_for(kLong)); CHECK(r.state() == TileState::Ready);
+    }
+    // a tile with no src.osm under it: Absent-or-empty is the layer's own business, but never a failure of the service
+    auto far = map->places(TileKey{kZone, 4, 40, 40}, Priority::Render);
+    REQUIRE(far.wait_for(kLong));
+    CHECK((far.state() == TileState::Absent || far.state() == TileState::Ready));
+    // wrong levels: Failed at once
+    CHECK(map->places(l2(0, 0), Priority::Render).state() == TileState::Failed);
+    CHECK(map->roads_overview(TileKey{kZone, 7, 0, 0}, Priority::Render).state() == TileState::Failed);
+    // the drive layers on the map release: a job, then Absent
+    auto height = map->height(l0(0, 0), Priority::Render);
+    REQUIRE(height.wait_for(kLong));
+    CHECK(height.state() == TileState::Absent);
+    CHECK(map->fields(l2(0, 0), Priority::Render).state() == TileState::Failed);
+
+    // the drive release next to it (same source scope, same derived_dir): both map tickets Failed at once
+    TerrainServiceConfig cd = w.config("map", 2);
+    auto drive = w.open(cd);
+    REQUIRE(drive->release_id() != map->release_id());
+    CHECK(drive->places(l4, Priority::Render).state() == TileState::Failed);
+    CHECK(drive->roads_overview(l4, Priority::Render).state() == TileState::Failed);
+    auto h = drive->height(l0(0, 0), Priority::Render); REQUIRE(h.wait_for(kLong)); CHECK(h.state() == TileState::Ready);
+    // places alone is a different release from places + roads.overview
+    TerrainServiceConfig cp = cm; cp.layers.roads_overview = false;
+    auto only_places = w.open(cp);
+    CHECK(only_places->release_id() != map->release_id());
+    CHECK(only_places->roads_overview(l4, Priority::Render).state() == TileState::Failed);
+    auto op = only_places->places(l4, Priority::Render); REQUIRE(op.wait_for(kLong)); CHECK(op.state() == TileState::Ready);
+}
+
+// A map layer next to any terrain opt-in is refused at TerrainService::open (InvalidArgument naming the extra layers); it used to go map-only
+// and silently ignore the rest. Recorded sabotage: with the check in open() removed, every REQUIRE_FALSE below fails (the service opens).
+TEST_CASE("service: a map layer mixed with a terrain opt-in is refused at open", "[world][terrain_service][map_release]") {
+    World w(false, false, false, true);
+    const auto refused = [&](const std::function<void(LayerOptIn&)>& edit, const char* expect) {
+        TerrainServiceConfig c = w.config("mixed", 2);
+        c.layers.roads = false; c.layers.geometry = false;
+        c.layers.places = true;
+        edit(c.layers);
+        const auto r = TerrainService::open(c);
+        REQUIRE_FALSE(static_cast<bool>(r));
+        CHECK(r.error().code == ErrorCode::InvalidArgument);
+        CHECK(r.error().message.find(expect) != std::string::npos);
+    };
+    refused([](LayerOptIn& l) { l.carved = true; }, "carved");
+    refused([](LayerOptIn& l) { l.rail = true; }, "rail");
+    refused([](LayerOptIn& l) { l.fields = true; }, "fields");
+    refused([](LayerOptIn& l) { l.soil = true; }, "soil");
+    refused([](LayerOptIn& l) { l.classes = true; }, "classes");
+    refused([](LayerOptIn& l) { l.roads = true; l.geometry = true; }, "roads, geometry");   // the defaults: a map config must clear them
+    // the same with roads_overview as the map layer
+    TerrainServiceConfig c = w.config("mixed", 2);
+    c.layers.roads_overview = true;   // roads / geometry still at their default (on)
+    REQUIRE_FALSE(static_cast<bool>(TerrainService::open(c)));
+    // and the clean map config opens
+    c.layers.roads = false; c.layers.geometry = false;
+    REQUIRE(static_cast<bool>(TerrainService::open(c)));
 }

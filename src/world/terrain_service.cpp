@@ -10,6 +10,8 @@
 #include "g2m/client/in_process_transport.h"
 #include "g2m/layer/layer_id.h"
 #include "g2m/layer/soil_tile.h"
+#include "g2m/layer/places_tile.h"
+#include "g2m/layer/roads_overview_tile.h"
 #include "g2m/layer/src_osm.h"
 #include "g2m/layer/terrain_carve.h"
 #include "g2m/layer/terrain_class.h"
@@ -59,6 +61,8 @@ constexpr ProductKind kKindTerrainClass = 10;
 constexpr ProductKind kKindRailGeom = 11;
 constexpr ProductKind kKindFields = 12;
 constexpr ProductKind kKindSoil = 13;
+constexpr ProductKind kKindPlaces = 14;
+constexpr ProductKind kKindRoadsOverview = 15;
 constexpr ProductKind kFirstUserKind = 100;
 
 // Type identity used by the scheduler and the cache. hash_code() is equal for equal types in one
@@ -296,6 +300,34 @@ struct TerrainService::Impl {
                        if (!tile.ok()) return failed(std::string(layer) + " " + to_string(l2) + ": " + tile.error().message);
                        auto p = std::make_shared<const SoilGridTile>(std::move(tile.value()));
                        return detail::erase<SoilGridTile>(Outcome<SoilGridTile>::ready(std::move(p), f.container.size() * 4 + 4096));
+                   }};
+    }
+
+    Job job_places(const TileKey& key) {
+        return Job{{kKindPlaces, key.packed(), 0}, &typeid(PlacesTile), [this, key]() -> ErasedOutcome {
+                       const std::string_view layer = kPlacesLayer;
+                       const Fetched f = fetch_container(layer, key);
+                       if (f.status != Status::Ok) return status_outcome(f, layer, key);
+                       const Result<TileBody> body = open_body(f, layer, key);
+                       if (!body.ok()) return failed(std::string(layer) + " " + to_string(key) + ": " + body.error().message);
+                       Result<PlacesTile> tile = decode_places(body.value(), key);
+                       if (!tile.ok()) return failed(std::string(layer) + " " + to_string(key) + ": " + tile.error().message);
+                       auto p = std::make_shared<const PlacesTile>(std::move(tile.value()));
+                       return detail::erase<PlacesTile>(Outcome<PlacesTile>::ready(std::move(p), f.container.size() * 4 + 4096));
+                   }};
+    }
+
+    Job job_roads_overview(const TileKey& key) {
+        return Job{{kKindRoadsOverview, key.packed(), 0}, &typeid(RoadsOverviewTile), [this, key]() -> ErasedOutcome {
+                       const std::string_view layer = kRoadsOverviewLayer;
+                       const Fetched f = fetch_container(layer, key);
+                       if (f.status != Status::Ok) return status_outcome(f, layer, key);
+                       const Result<TileBody> body = open_body(f, layer, key);
+                       if (!body.ok()) return failed(std::string(layer) + " " + to_string(key) + ": " + body.error().message);
+                       Result<RoadsOverviewTile> tile = decode_roads_overview(body.value(), key);
+                       if (!tile.ok()) return failed(std::string(layer) + " " + to_string(key) + ": " + tile.error().message);
+                       auto p = std::make_shared<const RoadsOverviewTile>(std::move(tile.value()));
+                       return detail::erase<RoadsOverviewTile>(Outcome<RoadsOverviewTile>::ready(std::move(p), f.container.size() * 4 + 4096));
                    }};
     }
 
@@ -592,6 +624,19 @@ Result<std::unique_ptr<TerrainService>> TerrainService::open(const TerrainServic
     if (config.e0_m % 1000 != 0 || config.n0_m % 1000 != 0)
         return bad(ErrorCode::InvalidArgument, "e0_m/n0_m must be multiples of 1000 m");
     if (config.layers.geometry && !config.layers.roads) return bad(ErrorCode::InvalidArgument, "layers.geometry needs layers.roads");
+    // A map release (places / roads_overview) holds ONLY the map layers: asking for any terrain layer next to it is refused here, at
+    // construction, instead of going map-only and silently dropping the rest. `roads` and `geometry` default to true, so a map
+    // config must clear them explicitly. lane_surfaces has no effect without a layer that reads roads.geom and is not checked.
+    if (config.layers.places || config.layers.roads_overview) {
+        std::string mixed;
+        const auto add = [&](bool on, const char* name) { if (on) mixed += (mixed.empty() ? "" : ", ") + std::string(name); };
+        add(config.layers.roads, "roads"); add(config.layers.geometry, "geometry"); add(config.layers.carved, "carved");
+        add(config.layers.classes, "classes"); add(config.layers.rail, "rail"); add(config.layers.fields, "fields");
+        add(config.layers.soil, "soil");
+        if (!mixed.empty())
+            return bad(ErrorCode::InvalidArgument, "a map release (layers.places / layers.roads_overview) holds only the map layers; also set: " + mixed +
+                                                   " (clear roads and geometry explicitly, their default is on)");
+    }
     // layers.lane_surfaces (default on since ROADS R6) only configures the roads.geom deriver: without a layer that reads
     // roads.geom it has no effect (it was an error while it was an opt-in).
     if (bool(config.remote_transport) != bool(config.remote_manifest))
@@ -617,7 +662,11 @@ Result<std::unique_ptr<TerrainService>> TerrainService::open(const TerrainServic
         const auto needs = [&](bool enabled, const char* layer) {
             return !enabled || m.manifest.find_layer(layer) != nullptr;
         };
-        if (!needs(true, carved ? "g2m.terrain.carved" : "g2m.terrain.height") ||
+        const bool map_release = config.layers.places || config.layers.roads_overview;   // holds the map layers only
+        if (map_release) {
+            if (!needs(config.layers.places, "g2m.places") || !needs(config.layers.roads_overview, "g2m.roads.overview"))
+                return bad(ErrorCode::InvalidArgument, "remote release lacks required map layers");
+        } else if (!needs(true, carved ? "g2m.terrain.carved" : "g2m.terrain.height") ||
             !needs(config.layers.roads, "g2m.roads.graph") || !needs(config.layers.geometry, "g2m.roads.geom") ||
             !needs(classes, "g2m.terrain.class") || !needs(config.layers.rail, "g2m.rail.geom") ||
             !needs(fields, "g2m.fields.geom") || !needs(soil, "g2m.soil.grid"))
@@ -644,7 +693,8 @@ Result<std::unique_ptr<TerrainService>> TerrainService::open(const TerrainServic
         const bool roads = config.layers.roads || carved || classes;
         const bool geometry = config.layers.geometry || carved || classes;
         LocalReleaseParams params =
-            builtin_local_release_params(config.stores.source_scope, m.derivers, config.attribution, roads, geometry, carved, classes, config.layers.rail, fields, soil);
+            builtin_local_release_params(config.stores.source_scope, m.derivers, config.attribution, roads, geometry, carved, classes, config.layers.rail, fields, soil,
+                                         config.layers.places, config.layers.roads_overview);
         LayerRegistry source_registry = LayerRegistry::builtin();
         if (config.elevation_source != kSrcElevDgm1Layer) {
             auto registered = source_registry.add(make_raw_elev_layer(config.elevation_source.substr(kSrcElevPrefix.size())));
@@ -807,6 +857,21 @@ Ticket<SoilGridTile> TerrainService::soil(const TileKey& l2, Priority priority) 
         return impl_->finished_ticket<SoilGridTile>({kKindSoil, to_level2(l2).packed(), 0},
                                                     failed("g2m.soil.grid is not in the release (LayerOptIn::soil)"));
     return impl_->ticket<SoilGridTile>(impl_->job_soil(to_level2(l2)), priority);
+}
+Ticket<PlacesTile> TerrainService::places(const TileKey& key, Priority priority) {
+    if (!has_layer(kPlacesLayer))
+        return impl_->finished_ticket<PlacesTile>({kKindPlaces, key.packed(), 0}, failed("g2m.places is not in the release (LayerOptIn::places)"));
+    if (key.level < kPlacesMinLevel || key.level > kPlacesMaxLevel)
+        return impl_->finished_ticket<PlacesTile>({kKindPlaces, key.packed(), 0}, failed("g2m.places has tiles at levels 4..6 only"));
+    return impl_->ticket<PlacesTile>(impl_->job_places(key), priority);
+}
+Ticket<RoadsOverviewTile> TerrainService::roads_overview(const TileKey& key, Priority priority) {
+    if (!has_layer(kRoadsOverviewLayer))
+        return impl_->finished_ticket<RoadsOverviewTile>({kKindRoadsOverview, key.packed(), 0},
+                                                         failed("g2m.roads.overview is not in the release (LayerOptIn::roads_overview)"));
+    if (key.level < kRoadsOverviewMinLevel || key.level > kRoadsOverviewMaxLevel)
+        return impl_->finished_ticket<RoadsOverviewTile>({kKindRoadsOverview, key.packed(), 0}, failed("g2m.roads.overview has tiles at levels 4..6 only"));
+    return impl_->ticket<RoadsOverviewTile>(impl_->job_roads_overview(key), priority);
 }
 Ticket<OsmTile> TerrainService::source_osm(const TileKey& l2, Priority priority) {
     return impl_->ticket<OsmTile>(impl_->job_source_osm(to_level2(l2)), priority);

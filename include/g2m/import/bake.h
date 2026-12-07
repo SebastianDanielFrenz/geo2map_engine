@@ -131,7 +131,7 @@ namespace detail {
 // Shared by bake(), carry.h and the store check: which opt-in layers the release of a layer list contains (the
 // implications are the server's: classes imply carved, carved implies geometry, geometry implies roads).
 struct ReleaseFlags {
-    bool roads = false, geometry = false, carved = false, classes = false, rail = false, fields = false, soil = false, places = false;
+    bool roads = false, geometry = false, carved = false, classes = false, rail = false, fields = false, soil = false, places = false, roads_overview = false;
 };
 ReleaseFlags release_flags_for(const std::vector<std::string>& layers);
 // The local release manifest bake(sources, ..., scope, {layers, lane_surfaces}) would use, without baking anything.
