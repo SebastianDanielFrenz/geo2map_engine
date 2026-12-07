@@ -58,6 +58,9 @@ geom::PointMm cut_point(geom::PointMm a, geom::PointMm b, int axis, std::int64_t
 struct ClipRect { std::int64_t w, s, e, n; bool has(geom::PointMm p) const { return p.x >= w && p.x <= e && p.y >= s && p.y <= n; } };
 // The part of segment p-q inside the closed rectangle in p->q order (cut points via cut_point); false when it has no length inside.
 bool clip_segment(geom::PointMm p, geom::PointMm q, const ClipRect& r, geom::PointMm& c0, geom::PointMm& c1);
+// True when every point of the piece lies on the rectangle's top border, or every point on its right border: the neighbour tile (whose
+// bottom / left border it is) owns such a piece and the builder drops it. A piece touching a border at only some points is kept.
+bool owned_by_neighbour(std::span<const geom::PointMm> piece, const ClipRect& r);
 // Douglas-Peucker on `points` with the entries flagged in `fixed` (same size, first and last must be flagged) kept; the
 // distance test is exact integer arithmetic up to one double comparison (deterministic). Returns the kept points.
 std::vector<geom::PointMm> simplify(std::span<const geom::PointMm> points, std::span<const std::uint8_t> fixed, std::int64_t tolerance_mm);

@@ -37,6 +37,12 @@ geom::PointMm cut_point(geom::PointMm a, geom::PointMm b, int axis, std::int64_t
 namespace {
 }
 // The part of segment p-q inside the closed rectangle, in p->q order; false when it has no length inside.
+bool owned_by_neighbour(std::span<const geom::PointMm> piece, const ClipRect& r) {
+    if (piece.empty()) return false;
+    bool on_top = true, on_right = true;
+    for (const auto& p : piece) { on_top = on_top && p.y == r.n; on_right = on_right && p.x == r.e; }
+    return on_top || on_right;
+}
 bool clip_segment(geom::PointMm p, geom::PointMm q, const ClipRect& r, geom::PointMm& c0, geom::PointMm& c1) {
     if (std::abs(q.x - p.x) > kMaxSegmentExtentMm || std::abs(q.y - p.y) > kMaxSegmentExtentMm) return false;
     geom::PointMm cand[6]; int n = 0;
@@ -149,9 +155,9 @@ Result<RoadsOverviewTile> build_roads_overview_tile(std::span<const osm::OsmData
         std::uint32_t piece_index = 0;
         const auto flush = [&]() {
             if (piece.size() >= 2) {
-                bool on_top = true, on_right = true;
-                for (const auto& q : piece) { on_top = on_top && q.p.y == rect.n; on_right = on_right && q.p.x == rect.e; }
-                if (!on_top && !on_right) {   // wholly on the top or right border: the neighbour owns it
+                pts.clear(); fixed.clear();
+                for (const auto& q : piece) pts.push_back(q.p);
+                if (!roads_overview::owned_by_neighbour(pts, rect)) {   // wholly on the top or right border: the neighbour owns it
                     pts.clear(); fixed.clear();
                     for (const auto& q : piece) { pts.push_back(q.p); fixed.push_back(q.cut || (q.node != 0 && is_junction(q.node)) ? 1 : 0); }
                     fixed.front() = fixed.back() = 1;

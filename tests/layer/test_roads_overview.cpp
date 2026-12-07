@@ -426,3 +426,43 @@ TEST_CASE("roads.overview: real data vertex reduction and sizes (hidden)", "[.][
     }
     CHECK(!pieces.empty());
 }
+
+// The exact-border rule: a piece lying wholly on a tile's top or right border is dropped (the neighbour owns it as its bottom / left
+// border), one on the bottom / left border is kept. Through the OSM path this is unreachable - a node projected EXACTLY onto a border in
+// integer mm needs an e7 coordinate that rounds to it - so the rule is tested at the level of the clip function and the ownership
+// predicate build_roads_overview_tile uses, with projected integer coordinates. Recorded sabotage: with no drop rule (always keep) both
+// tiles keep the shared piece and the "exactly one owner" counts below fail.
+TEST_CASE("roads.overview: exact-border pieces have exactly one owner", "[roads_overview][layer]") {
+    using P = geom::PointMm;
+    const std::int64_t S = 4096000;
+    const ro::ClipRect south_tile{0, 0, S, S}, north_tile{0, S, S, 2 * S};   // north tile sits above: its bottom border is y = S
+    const ro::ClipRect west_tile{0, 0, S, S}, east_tile{S, 0, 2 * S, S};     // east tile to the right: its left border is x = S
+    // a way along the shared horizontal border y = S, from x = 1000 to x = 3000000
+    const P a{1000, S}, b{3000000, S};
+    P c0, c1;
+    REQUIRE(ro::clip_segment(a, b, south_tile, c0, c1)); CHECK(c0 == a); CHECK(c1 == b);   // the closed clip keeps it in both tiles
+    REQUIRE(ro::clip_segment(a, b, north_tile, c0, c1)); CHECK(c0 == a); CHECK(c1 == b);
+    const std::vector<P> along_y{a, b};
+    CHECK(ro::owned_by_neighbour(along_y, south_tile));      // top border of the south tile: dropped there
+    CHECK_FALSE(ro::owned_by_neighbour(along_y, north_tile)); // bottom border of the north tile: kept, owned here
+    // the same on the vertical border x = S
+    const std::vector<P> along_x{{S, 1000}, {S, 3000000}};
+    REQUIRE(ro::clip_segment(along_x[0], along_x[1], west_tile, c0, c1));
+    REQUIRE(ro::clip_segment(along_x[0], along_x[1], east_tile, c0, c1));
+    CHECK(ro::owned_by_neighbour(along_x, west_tile));       // right border of the west tile: dropped
+    CHECK_FALSE(ro::owned_by_neighbour(along_x, east_tile)); // left border of the east tile: kept
+    // a multi-point piece wholly on the border is the same; a piece that only touches the border is kept by both
+    CHECK(ro::owned_by_neighbour(std::vector<P>{{0, S}, {500, S}, {S, S}}, south_tile));
+    CHECK_FALSE(ro::owned_by_neighbour(std::vector<P>{{0, S}, {500, S - 10}, {S, S}}, south_tile));
+    CHECK_FALSE(ro::owned_by_neighbour(std::vector<P>{{S, 0}, {S - 10, 500}}, west_tile));
+    // exactly one owner across the pair (the sabotage "always keep" gives two)
+    int owners = 0;
+    for (const auto* r : {&south_tile, &north_tile}) if (!ro::owned_by_neighbour(along_y, *r)) ++owners;
+    CHECK(owners == 1);
+    owners = 0;
+    for (const auto* r : {&west_tile, &east_tile}) if (!ro::owned_by_neighbour(along_x, *r)) ++owners;
+    CHECK(owners == 1);
+    // the corner point shared by four tiles: a degenerate single-point piece is never built (clip needs length), a segment ending on the
+    // corner from inside belongs to the inside tile only
+    CHECK_FALSE(ro::clip_segment(P{S, S}, P{S, S}, north_tile, c0, c1));
+}
