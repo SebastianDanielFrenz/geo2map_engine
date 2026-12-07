@@ -17,6 +17,7 @@
 // (record format in spots.cpp).
 // --trimsteps (with --box): instead, the junction trim steps at the far ends of landed ramp stretches (ROADS 3c-3, trimsteps.cpp).
 // --refusals (with --box): instead, the merge classification of every degree-3 node of one-way major/link arms (ROADS 5a, refusals.cpp).
+// --lane-steps (with --box): instead, the lane-width step at every degree-two lane-count change, without and with the entry's lane record (lane_steps.cpp).
 #include "g2m/core/geo/utm.h"
 #include "g2m/core/tile_key.h"
 #include "g2m/layer/road_geom_tile.h"
@@ -121,6 +122,7 @@ const char* kind_of(const RoadRibbonVertex& v) {
 int run_spots(TerrainService& svc, const geo::UtmZone& zone, const double box[4]);
 int run_trimsteps(TerrainService& svc, const geo::UtmZone& zone, const double box[4]);
 int run_refusals(TerrainService& svc, const geo::UtmZone& zone, const double box[4]);
+int run_lane_steps(TerrainService& svc, const geo::UtmZone& zone, const double box[4]);
 int run_lod(TerrainService& svc, const geo::UtmZone& zone, const double box[4], const std::string& lod_path, bool pairs);
 int run_profile(TerrainService& svc, const geo::UtmZone& zone, const double box[4], const std::string& lod_path);
 int run_threads(TerrainService& svc, const geo::UtmZone& zone, const std::vector<std::array<double, 4>>& boxes, const std::string& lod_path,
@@ -140,7 +142,7 @@ int main(int argc, char** argv) {
     std::size_t worst_n = 0;
     double tol = 0.005;
     double dump_e = 0, dump_n = 0, dump_r = -1;
-    bool spots = false, trimsteps = false, refusals = false, lod_pairs = true;
+    bool spots = false, trimsteps = false, refusals = false, lane_steps = false, lod_pairs = true;
     std::string lod_path;
     bool profile = false, share_heights = false;
     std::vector<int> thread_counts;
@@ -177,6 +179,7 @@ int main(int argc, char** argv) {
         else if (a == "--spots") spots = true;
         else if (a == "--trimsteps") trimsteps = true;
         else if (a == "--refusals") refusals = true;
+        else if (a == "--lane-steps") lane_steps = true;
         else if (a == "--tol" && i + 1 < argc) tol = std::atof(argv[++i]);
         else if (a == "--carved" && i + 1 < argc) carved = std::atoi(argv[++i]) != 0;
         else if (a == "--tiles-csv" && i + 1 < argc) csv_path = argv[++i];
@@ -209,6 +212,10 @@ int main(int argc, char** argv) {
     if (trimsteps) {
         if (!have_box) { std::cerr << "--trimsteps needs --box\n"; return 2; }
         return run_trimsteps(svc, zone, box);
+    }
+    if (lane_steps) {
+        if (!have_box) { std::cerr << "--lane-steps needs --box\n"; return 2; }
+        return run_lane_steps(svc, zone, box);
     }
     if (refusals) {
         if (!have_box) { std::cerr << "--refusals needs --box\n"; return 2; }

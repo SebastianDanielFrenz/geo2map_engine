@@ -462,6 +462,16 @@ int main(int argc, char** argv) {
         std::cout << "entry " << ei << " way " << e.way_id << " stretch " << e.stretch.start_ref << ".." << e.stretch.end_ref
                   << " len " << p.reference.length_m << " m  closest " << best << " m at s=" << best_s << "  bridge=" << p.attributes.bridge
                   << " tunnel=" << p.attributes.tunnel << " prov=" << kProv[prov] << " lanes=" << p.attributes.lanes << '\n';
+        if (ei < tile->lane_surfaces.entries.size() && tile->lane_surfaces.entries[ei]) {
+            const auto& r = *tile->lane_surfaces.entries[ei];
+            std::cout << "   LS offset parts " << r.offset.size() << " open " << r.open.size() << " edge_band_mm " << r.edge_band_mm << "\n";
+            for (std::size_t b = 0; b < r.width.size(); ++b)
+                for (const auto& part : r.width[b]) {
+                    std::cout << "   LSW band " << b << " kind " << static_cast<int>(part.kind) << " rule " << static_cast<int>(part.rule) << " taper " << part.taper << " node " << part.node_id << " :";
+                    for (const auto& k : part.knots) std::cout << " (" << k.s_mm << "," << k.v_mm << "," << k.d_nm_per_m << ")";
+                    std::cout << "\n";
+                }
+        }
         for (const auto& u : tile->underpasses)
             if (u.entry_index == ei) std::cout << "   underpass deck " << u.start_m << " .. " << u.end_m << " depth_mm " << u.depth_mm << '\n';
         if (!way_filter) continue;

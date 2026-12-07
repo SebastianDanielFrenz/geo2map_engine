@@ -18,6 +18,7 @@ add_executable(g2m_world_tests
   test_ribbon_drape.cpp
   test_ribbon_lod.cpp
   test_merge_markings.cpp
+  test_ribbon_lane_count.cpp
   test_gore_ribbons.cpp
   test_road_tier_ribbons.cpp
   test_buildings.cpp
