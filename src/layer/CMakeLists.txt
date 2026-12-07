@@ -71,6 +71,9 @@ set(G2M_LAYERS_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/places_rules.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/places_tile.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/derive_places.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/roads_overview_rules.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/roads_overview_tile.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/derive_roads_overview.cpp
   CACHE INTERNAL "g2m_layers sources (also compiled into the fuzz-instrumented copy, tests/fuzz_formats)"
 )
 
@@ -104,6 +107,8 @@ g2m_embed_json(${PROJECT_SOURCE_DIR}/data/field_rules/de.json field_rules_de.inc
 g2m_embed_json(${PROJECT_SOURCE_DIR}/data/soil_rules/default.json soil_rules_default.inc kSoilRulesDefault)
 # Places layer (map release): data/places_rules/default.json, hashed into the g2m.places layer config.
 g2m_embed_json(${PROJECT_SOURCE_DIR}/data/places_rules/default.json places_rules_default.inc kPlacesRulesDefault)
+# Roads overview layer (map release): data/roads_overview_rules/default.json, hashed into the g2m.roads.overview layer config.
+g2m_embed_json(${PROJECT_SOURCE_DIR}/data/roads_overview_rules/default.json roads_overview_rules_default.inc kRoadsOverviewRulesDefault)
 
 add_library(g2m_layers STATIC ${G2M_LAYERS_SOURCES})
 target_include_directories(g2m_layers PUBLIC ${PROJECT_SOURCE_DIR}/include)
