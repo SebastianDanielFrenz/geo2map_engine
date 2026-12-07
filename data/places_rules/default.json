@@ -1,0 +1,11 @@
+{
+  "format": "g2m.places_rules/1",
+  "source": "Kinds are the OSM place=* nodes of Key:place (city, town, village, suburb, hamlet). rank: 0 is the most important kind (a label priority, lower draws first); max_level: the highest tile level (4, 5 or 6; a higher level is a wider, more zoomed-out tile) whose tile still lists the kind, so a hamlet is listed at level 4 only and a city up to level 6. All numbers are [AS] choices for a regional overview map; the layer only serves them, the game decides what to draw.",
+  "kinds": [
+    { "place": "city",    "id": 0, "rank": 0, "max_level": 6 },
+    { "place": "town",    "id": 1, "rank": 1, "max_level": 6 },
+    { "place": "village", "id": 2, "rank": 2, "max_level": 5 },
+    { "place": "suburb",  "id": 3, "rank": 3, "max_level": 4 },
+    { "place": "hamlet",  "id": 4, "rank": 4, "max_level": 4 }
+  ]
+}

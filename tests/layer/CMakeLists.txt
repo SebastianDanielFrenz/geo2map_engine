@@ -70,6 +70,7 @@ add_executable(g2m_layer_tests
   test_road_underpass.cpp
   test_road_overpass.cpp
   test_rail_geom.cpp
+  test_places.cpp
   test_junction_gradient.cpp
   test_portal_continuity.cpp
   test_junction_dump.cpp
