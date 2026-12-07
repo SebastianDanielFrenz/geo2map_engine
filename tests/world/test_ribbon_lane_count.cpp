@@ -3,18 +3,23 @@
 // With lane surfaces on (encoding 11) the solved way's join ramp lives in its section-9 record, not in the base bands, so the
 // ribbon builder must read the record like the carve, the junctions and the envelope do (road_ribbons.cpp span_at).
 //
+// LC3 (paint): the edge lines are cut from the ribbon rows (width, u), so they follow the tapered bed; the interior lane dividers stay
+// at equal fractions of the counted span (a pre-existing rule): up to about 0.6 m off the solved lane boundaries at the node, 0 once the lanes are equal.
+//
 // Recorded sabotage (2026-12-07): span_at passes no record (carve_footprint(xs, s) and xs.boundaries_at, as before) -> LC1 fails
 // (the bed is 7.0 m up to the node and 10.5 m from it, a 3.5 m step).
 #include "road_fixture.h"
 
 #include "g2m/layer/road_geom_tile.h"
 #include "g2m/layer/road_rules.h"
+#include "g2m/world/road_paint.h"
 #include "g2m/world/road_ribbons.h"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -94,4 +99,29 @@ TEST_CASE("LC2 no lane-count change: a constant bed", "[world][road_ribbons][lan
     const auto tile = build(scene(false)); REQUIRE(tile);
     const auto ribbon = ribbons(*tile);
     for (const double dx : {-60.0, -20.0, -1.0, 1.0, 20.0, 60.0}) CHECK(std::abs(bed_width_at(ribbon, 500.0 + dx) - 7.0) < 0.05);
+}
+
+TEST_CASE("LC3 the paint edge lines follow the tapered bed: a constant 0.175 m inside its edge at -30 m, the node and +20 m", "[world][road_paint][lane_count]") {
+    const auto tile = build(scene(true)); REQUIRE(tile);
+    const auto ribbon = ribbons(*tile);
+    const auto paint = world::build_road_paint(ribbon);
+    CHECK(paint.complete);
+    for (const double x : {470.0, 480.0, 499.0, 501.0, 510.0, 520.0, 530.0}) {
+        std::vector<double> ys;
+        double lo = 1e9, hi = -1e9;
+        for (std::size_t i = 0; i < ribbon.vertices.size(); ++i) {
+            const auto& v = ribbon.vertices[i];
+            if (v.verge != 0 || std::abs(static_cast<double>(v.x) - x) > 0.4) continue;
+            lo = std::min(lo, static_cast<double>(v.y)); hi = std::max(hi, static_cast<double>(v.y));
+        }
+        for (std::size_t i = ribbon.vertices.size(); i < paint.mesh.vertices.size(); ++i) {
+            const auto& v = paint.mesh.vertices[i];
+            if (std::abs(static_cast<double>(v.x) - x) > 0.4) continue;
+            ys.push_back(static_cast<double>(v.y));
+        }
+        std::sort(ys.begin(), ys.end());
+        REQUIRE_FALSE(ys.empty());
+        CHECK(std::abs((ys.front() - lo) - 0.175) < 0.02);   // the edge line sits 0.175 m inside the bed edge, left and right
+        CHECK(std::abs((hi - ys.back()) - 0.175) < 0.02);
+    }
 }
